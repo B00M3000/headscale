@@ -9,6 +9,7 @@ import (
 	"time"
 
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
+	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/integration/dockertestutil"
 	"github.com/juanfont/headscale/integration/hsic"
 	"github.com/juanfont/headscale/integration/integrationutil"
@@ -28,7 +29,13 @@ func isSSHNoAccessStdError(stderr string) bool {
 		strings.Contains(stderr, "tailnet policy does not permit you to SSH")
 }
 
-func sshScenario(t *testing.T, policy *policyv2.Policy, testName string, clientsPerUser int) *Scenario {
+func sshScenario(
+	t *testing.T,
+	policy *policyv2.Policy,
+	testName string,
+	clientsPerUser int,
+	hsOpts ...hsic.Option,
+) *Scenario {
 	t.Helper()
 
 	spec := ScenarioSpec{
@@ -50,8 +57,10 @@ func sshScenario(t *testing.T, policy *policyv2.Policy, testName string, clients
 			tsic.WithExtraCommands("adduser ssh-it-user"),
 			tsic.WithDockerWorkdir("/"),
 		},
-		hsic.WithACLPolicy(policy),
-		hsic.WithTestName(testName),
+		append([]hsic.Option{
+			hsic.WithACLPolicy(policy),
+			hsic.WithTestName(testName),
+		}, hsOpts...)...,
 	)
 	require.NoError(t, err)
 
@@ -92,7 +101,8 @@ func TestSSHOneUserToAll(t *testing.T) {
 						new(policyv2.AutoGroupMember),
 						new(policyv2.AutoGroupTagged),
 					},
-					Users: []policyv2.SSHUser{policyv2.SSHUser("ssh-it-user")},
+					Users:     []policyv2.SSHUser{policyv2.SSHUser("ssh-it-user")},
+					AcceptEnv: []string{"HS_ACCEPTED"},
 				},
 			},
 		},
@@ -123,6 +133,7 @@ func TestSSHOneUserToAll(t *testing.T) {
 			}
 
 			assertSSHHostname(t, client, peer)
+			assertSSHAcceptEnv(t, client, peer)
 		}
 	}
 
@@ -268,6 +279,87 @@ func TestSSHNoSSHConfigured(t *testing.T) {
 			assertSSHPermissionDenied(t, client, peer)
 		}
 	}
+}
+
+// TestSSHRulesRemovedDeniesAccess verifies that removing every SSH rule
+// from the policy revokes SSH that worked before, on every client version.
+// The ACL stays open so the deny can only come from the SSH policy.
+// https://github.com/juanfont/headscale/issues/3508
+func TestSSHRulesRemovedDeniesAccess(t *testing.T) {
+	IntegrationSkip(t)
+
+	pol := &policyv2.Policy{
+		Groups: policyv2.Groups{
+			policyv2.Group("group:integration-test"): []policyv2.Username{policyv2.Username("user1@")},
+		},
+		ACLs: []policyv2.ACL{
+			{
+				Action:   "accept",
+				Protocol: "tcp",
+				Sources:  []policyv2.Alias{wildcard()},
+				Destinations: []policyv2.AliasWithPorts{
+					aliasWithPorts(wildcard(), tailcfg.PortRangeAny),
+				},
+			},
+		},
+		SSHs: []policyv2.SSH{
+			{
+				Action:  "accept",
+				Sources: policyv2.SSHSrcAliases{groupp("group:integration-test")},
+				Destinations: policyv2.SSHDstAliases{
+					new(policyv2.AutoGroupMember),
+					new(policyv2.AutoGroupTagged),
+				},
+				Users: []policyv2.SSHUser{policyv2.SSHUser("ssh-it-user")},
+			},
+		},
+	}
+
+	scenario := sshScenario(t, pol, "ssh-rmrules", len(MustTestVersions),
+		hsic.WithPolicyMode(types.PolicyModeDB),
+	)
+	defer scenario.ShutdownAssertNoPanics(t)
+
+	allClients, err := scenario.ListTailscaleClients()
+	requireNoErrListClients(t, err)
+
+	user1Clients, err := scenario.ListTailscaleClients("user1")
+	requireNoErrListClients(t, err)
+
+	headscale, err := scenario.Headscale()
+	require.NoError(t, err)
+
+	for _, client := range user1Clients {
+		for _, peer := range allClients {
+			if client.Hostname() == peer.Hostname() {
+				continue
+			}
+
+			assertSSHHostname(t, client, peer)
+		}
+	}
+
+	pol.SSHs = nil
+	err = headscale.SetPolicy(pol)
+	require.NoError(t, err)
+
+	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+		for _, client := range user1Clients {
+			for _, peer := range allClients {
+				if client.Hostname() == peer.Hostname() {
+					continue
+				}
+
+				result, stderr, err := doSSHWithoutRetry(t, client, peer)
+				assert.Error(ct, err, "%s -> %s", client.Hostname(), peer.Hostname())
+				assert.Empty(ct, result, "%s -> %s", client.Hostname(), peer.Hostname())
+				assert.True(ct, isSSHNoAccessStdError(stderr),
+					"%s -> %s: want SSH policy deny, stderr: %s",
+					client.Hostname(), peer.Hostname(), stderr)
+			}
+		}
+	}, integrationutil.PolicyPropagationTimeout, integrationutil.SlowPoll,
+		"SSH must be denied once every SSH rule is removed")
 }
 
 func TestSSHIsBlockedInACL(t *testing.T) {
@@ -489,6 +581,33 @@ func assertSSHHostname(t *testing.T, client TailscaleClient, peer TailscaleClien
 	require.Contains(t, peer.ContainerID(), strings.ReplaceAll(result, "\n", ""))
 }
 
+func assertSSHAcceptEnv(t *testing.T, client TailscaleClient, peer TailscaleClient) {
+	t.Helper()
+
+	peerFQDN, err := peer.FQDN()
+	require.NoError(t, err)
+
+	command := []string{
+		"env", "HS_ACCEPTED=yes", "HS_REJECTED=yes",
+		"/usr/bin/ssh", "-o StrictHostKeyChecking=no", "-o ConnectTimeout=1",
+		"-o SendEnv=HS_ACCEPTED", "-o SendEnv=HS_REJECTED",
+		"ssh-it-user@" + peerFQDN, "'env'",
+	}
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		stdout, stderr, err := client.Execute(command)
+		if !assert.NoError(c, err, "SSH stderr: %s", stderr) {
+			return
+		}
+
+		vars := strings.Split(strings.TrimSpace(stdout), "\n")
+		assert.Contains(c, vars, "HS_ACCEPTED=yes")
+		assert.NotContains(c, vars, "HS_REJECTED=yes")
+	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.FastPoll,
+		"SSH from %s to %s should forward only acceptEnv variables",
+		client.Hostname(), peer.Hostname())
+}
+
 func assertSSHPermissionDenied(t *testing.T, client TailscaleClient, peer TailscaleClient) {
 	t.Helper()
 
@@ -644,6 +763,20 @@ func doSSHCheck(
 ) chan sshCheckResult {
 	t.Helper()
 
+	return doSSHCheckWithTimeout(t, client, peer, 60*time.Second)
+}
+
+// doSSHCheckWithTimeout is like doSSHCheck but lets the caller extend how long
+// the blocking SSH command may run, for flows that hold the check open longer
+// (e.g. while the control plane restarts).
+func doSSHCheckWithTimeout(
+	t *testing.T,
+	client TailscaleClient,
+	peer TailscaleClient,
+	timeout time.Duration,
+) chan sshCheckResult {
+	t.Helper()
+
 	peerFQDN, _ := peer.FQDN()
 
 	command := []string{
@@ -663,7 +796,7 @@ func doSSHCheck(
 	go func() {
 		stdout, stderr, err := client.Execute(
 			command,
-			dockertestutil.ExecuteCommandTimeout(60*time.Second),
+			dockertestutil.ExecuteCommandTimeout(timeout),
 		)
 		ch <- sshCheckResult{stdout, stderr, err}
 	}()
@@ -1244,6 +1377,90 @@ func TestSSHCheckModeAutoApprove(t *testing.T) {
 				peer.ContainerID(),
 				strings.ReplaceAll(result, "\n", ""),
 			)
+		}
+	}
+}
+
+// TestSSHCheckModeSessionLossReDelegates reproduces the failure in
+// https://github.com/juanfont/headscale/issues/3305 with a real client: an SSH
+// connection in check mode is pending a verdict when the control plane
+// restarts, which drops the in-memory auth cache so the session the client is
+// still polling for is gone. The client must recover — the server re-delegates
+// a fresh check rather than dead-ending the now-defunct auth_id — and once that
+// fresh check is approved the SSH connection completes.
+func TestSSHCheckModeSessionLossReDelegates(t *testing.T) {
+	IntegrationSkip(t)
+
+	scenario := sshScenario(t, sshCheckPolicy(), "ssh-sessionloss", 1)
+	defer scenario.ShutdownAssertNoPanics(t)
+
+	allClients, err := scenario.ListTailscaleClients()
+	requireNoErrListClients(t, err)
+
+	user1Clients, err := scenario.ListTailscaleClients("user1")
+	requireNoErrListClients(t, err)
+
+	headscale, err := scenario.Headscale()
+	require.NoError(t, err)
+
+	err = scenario.WaitForTailscaleSync()
+	requireNoErrSync(t, err)
+
+	_, err = scenario.ListTailscaleClientsFQDNs()
+	requireNoErrListFQDN(t, err)
+
+	for _, client := range user1Clients {
+		for _, peer := range allClients {
+			if client.Hostname() == peer.Hostname() {
+				continue
+			}
+
+			// Start SSH — blocks waiting for the check verdict while the
+			// pending auth session sits in the control plane's cache. Allow a
+			// generous window: the flow spans a full control-plane restart.
+			sshResult := doSSHCheckWithTimeout(t, client, peer, 120*time.Second)
+
+			firstAuthID := findSSHCheckAuthID(t, headscale)
+
+			// Restart the control plane: the in-memory auth cache is dropped
+			// (the on-disk database and keys persist), so the auth_id the
+			// client is still polling for no longer exists.
+			err := headscale.Restart()
+			require.NoError(t, err, "restarting headscale should succeed")
+
+			err = scenario.WaitForTailscaleSync()
+			requireNoErrSync(t, err)
+
+			// The client keeps polling the now-missing auth_id; with the fix the
+			// server re-delegates a fresh session instead of returning an error
+			// the client cannot recover from. A new auth_id only appears if the
+			// re-delegation happened.
+			secondAuthID := findNewSSHCheckAuthID(t, headscale, firstAuthID)
+			require.NotEqual(t, firstAuthID, secondAuthID,
+				"a lost session under an active check must re-delegate with a new auth_id")
+
+			// Approve the re-delegated session; the SSH connection must now
+			// complete instead of hanging until it times out.
+			_, err = headscale.Execute(
+				[]string{
+					"headscale", "auth", "approve",
+					"--auth-id", secondAuthID,
+				},
+			)
+			require.NoError(t, err)
+
+			select {
+			case result := <-sshResult:
+				require.NoError(t, result.err,
+					"SSH should succeed after re-delegation recovers the lost session")
+				require.Contains(
+					t,
+					peer.ContainerID(),
+					strings.ReplaceAll(result.stdout, "\n", ""),
+				)
+			case <-time.After(90 * time.Second):
+				t.Fatal("SSH did not complete after session-loss re-delegation")
+			}
 		}
 	}
 }

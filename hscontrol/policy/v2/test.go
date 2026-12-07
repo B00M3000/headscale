@@ -204,8 +204,8 @@ func (pm *PolicyManager) RunTests() error {
 		return nil
 	}
 
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
 
 	results := runPolicyTests(pm.pol, pm.filter, pm.users, pm.nodes)
 	if results.AllPassed {
@@ -329,6 +329,15 @@ func resolveTestSource(src string, pol *Policy, users []types.User, nodes views.
 	alias, err := parseAlias(src)
 	if err != nil {
 		return nil, fmt.Errorf("invalid alias: %w", err)
+	}
+
+	// Rules tolerate unregistered users; a test naming one must still
+	// fail (SaaS: policytest-src-unknown-user-email).
+	if u, ok := alias.(*Username); ok {
+		_, err := u.resolveUser(users)
+		if err != nil {
+			return nil, fmt.Errorf("resolving: %w", err)
+		}
 	}
 
 	addrs, err := alias.Resolve(pol, users, nodes)

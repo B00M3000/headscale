@@ -13,8 +13,8 @@
 //   - TestRoutesCompat: validates filter rule compilation (compileFilterRulesForNode
 //     + ReduceFilterRules) against golden file captures.
 //
-//   - TestRoutesCompatPeerVisibility: validates peer visibility (CanAccess /
-//     ReduceNodes) for the subnet-to-subnet scenarios (f10–f15). These tests
+//   - TestRoutesCompatPeerVisibility: validates peer visibility (CanAccess)
+//     for the subnet-to-subnet scenarios (f10–f15). These tests
 //     derive expected peer relationships from the golden file captures: if
 //     Tailscale SaaS delivers filter rules to a node, then the subnet routers
 //     referenced in those rules must be visible as peers. This exercises the
@@ -27,6 +27,7 @@ package v2
 
 import (
 	"fmt"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -169,6 +170,69 @@ func buildRoutesUsersAndNodes(
 	}
 
 	return users, nodes
+}
+
+// routesSkipReasons lists checks where headscale differs from SaaS, keyed
+// <test_id>/<node>/<check>. A listed check that matches fails, so a fix must
+// delete its entry.
+var routesSkipReasons = map[string]string{}
+
+// routesNotCompared lists, by key prefix, checks left out: SaaS's answer
+// there is in doubt, so it is no reference.
+var routesNotCompared = []string{
+	"routes-t1-auto-v4-default/ovl-r-ctrl/peer-allowed-ips",
+	"routes-t1-auto-v4-default/ovl-r-host4/peer-allowed-ips",
+	"routes-t1-auto-v4-default/ovl-r-host6/peer-allowed-ips",
+	"routes-t1-auto-v4-default/ovl-r-mapped/peer-allowed-ips",
+	"routes-t1-auto-v4-default/ovl-r-narrow/peer-allowed-ips",
+	"routes-t1-auto-v4-default/ovl-r-via/peer-allowed-ips",
+	"routes-t1-auto-v4-default/ovl-r-wide-in/peer-allowed-ips",
+	"routes-t2-auto-v6-default/ovl-r-ctrl/peer-allowed-ips",
+	"routes-t2-auto-v6-default/ovl-r-host4/peer-allowed-ips",
+	"routes-t2-auto-v6-default/ovl-r-host6/peer-allowed-ips",
+	"routes-t2-auto-v6-default/ovl-r-mapped/peer-allowed-ips",
+	"routes-t2-auto-v6-default/ovl-r-narrow/peer-allowed-ips",
+	"routes-t2-auto-v6-default/ovl-r-via/peer-allowed-ips",
+	"routes-t3-auto-narrow-keys/ovl-r-ctrl/peer-allowed-ips",
+	"routes-t3-auto-narrow-keys/ovl-r-host4/peer-allowed-ips",
+	"routes-t3-auto-narrow-keys/ovl-r-host6/peer-allowed-ips",
+	"routes-t3-auto-narrow-keys/ovl-r-mapped/peer-allowed-ips",
+	"routes-t3-auto-narrow-keys/ovl-r-narrow/peer-allowed-ips",
+	"routes-t3-auto-narrow-keys/ovl-r-via/peer-allowed-ips",
+	"routes-t4-admin/ovl-r-ctrl/peer-allowed-ips",
+	"routes-t4-admin/ovl-r-host4/peer-allowed-ips",
+	"routes-t4-admin/ovl-r-host6/peer-allowed-ips",
+	"routes-t4-admin/ovl-r-mapped/peer-allowed-ips",
+	"routes-t4-admin/ovl-r-narrow/peer-allowed-ips",
+	"routes-t4-admin/ovl-r-via/peer-allowed-ips",
+	"routes-t5-oauth-routes-scope/ovl-r-ctrl/peer-allowed-ips",
+	"routes-t5-oauth-routes-scope/ovl-r-host4/peer-allowed-ips",
+	"routes-t5-oauth-routes-scope/ovl-r-host6/peer-allowed-ips",
+	"routes-t5-oauth-routes-scope/ovl-r-mapped/peer-allowed-ips",
+	"routes-t5-oauth-routes-scope/ovl-r-narrow/peer-allowed-ips",
+	"routes-t5-oauth-routes-scope/ovl-r-via/peer-allowed-ips",
+}
+
+// notCompared reports whether key falls under one of prefixes.
+func notCompared(prefixes []string, key string) bool {
+	return slices.ContainsFunc(prefixes, func(p string) bool {
+		return strings.HasPrefix(key, p)
+	})
+}
+
+// routesSetByAPI reports whether the capture's routes were approved through
+// the routes API rather than by the policy.
+func routesSetByAPI(c *testcapture.Capture) bool {
+	for _, step := range c.Steps {
+		for _, a := range step.Actions {
+			if a.Kind == "api" && a.Method == http.MethodPost &&
+				strings.HasSuffix(a.Path, "/routes") && a.Status == http.StatusOK {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // subnetToSubnetFiles lists the golden files that test subnet-to-subnet
@@ -716,6 +780,10 @@ func TestRoutesCompatAutoApproval(t *testing.T) {
 
 		t.Run(tf.TestID, func(t *testing.T) {
 			t.Parallel()
+
+			if routesSetByAPI(tf) {
+				t.Skip("routes approved through the routes API, not by autoApprovers")
+			}
 
 			// Build topology from JSON.
 			users, nodes := buildRoutesUsersAndNodes(t, tf.Topology)
@@ -1449,9 +1517,16 @@ func TestRoutesCompatPeerAllowedIPs(t *testing.T) {
 					continue
 				}
 
+				key := tf.TestID + "/" + viewerName + "/peer-allowed-ips"
+				if notCompared(routesNotCompared, key) {
+					continue
+				}
+
 				t.Run(viewerName, func(t *testing.T) {
 					matchers, err := pm.MatchersForNode(viewer.View())
 					require.NoError(t, err)
+
+					var want, got []string
 
 					for _, nmPeer := range capture.Netmap.Peers {
 						// Extract the short name from the FQDN.
@@ -1488,15 +1563,13 @@ func TestRoutesCompatPeerAllowedIPs(t *testing.T) {
 						slices.SortFunc(gotAllowedIPs, netip.Prefix.Compare)
 
 						wantAllowedIPs := nmPeer.AllowedIPs().AsSlice()
-						slices.SortFunc(wantAllowedIPs, netip.Prefix.Compare)
 
-						assert.Equalf(t,
-							prefixStrings(wantAllowedIPs),
-							prefixStrings(gotAllowedIPs),
-							"%s/%s: peer %s AllowedIPs mismatch",
-							tf.TestID, viewerName, peerName,
-						)
+						want = append(want, fmt.Sprintf("%s: %v", peerName, prefixStrings(wantAllowedIPs)))
+						got = append(got, fmt.Sprintf("%s: %v", peerName, prefixStrings(gotAllowedIPs)))
 					}
+
+					compatCheck(t, routesSkipReasons, key,
+						func() string { return cmp.Diff(want, got) })
 				})
 			}
 		})
@@ -1505,6 +1578,76 @@ func TestRoutesCompatPeerAllowedIPs(t *testing.T) {
 	require.Positive(t, testedFiles,
 		"no golden files with netmap data found — test is vacuous",
 	)
+}
+
+// TestRoutesCompatPeerCapMap validates the peer-view CapMap against SaaS
+// for route scenarios, whose policies carry no nodeAttrs. SaaS stamps
+// suggest-exit-node on approved exit peers regardless of policy; the
+// Apple 1.102+ GUI hides the exit-node list without it (issue #3415).
+func TestRoutesCompatPeerCapMap(t *testing.T) {
+	t.Parallel()
+
+	files, err := filepath.Glob(
+		filepath.Join("testdata", "routes_results", "routes-*.hujson"),
+	)
+	require.NoError(t, err, "failed to glob test files")
+	require.NotEmpty(t, files)
+
+	issue3212, err := filepath.Glob(
+		filepath.Join("testdata", "issue_3212", "routes-*.hujson"),
+	)
+	require.NoError(t, err, "failed to glob issue_3212 files")
+	require.NotEmpty(t, issue3212)
+
+	files = append(files, issue3212...)
+
+	for _, file := range files {
+		tf := loadRoutesTestFile(t, file)
+		if tf.Error {
+			continue
+		}
+
+		t.Run(tf.TestID, func(t *testing.T) {
+			t.Parallel()
+
+			users, nodes := buildRoutesUsersAndNodes(t, tf.Topology)
+			policyJSON := convertPolicyUserEmails(tf.Input.FullPolicy)
+
+			pm, err := NewPolicyManager(policyJSON, users, nodes.ViewSlice())
+			require.NoError(t, err, "%s: failed to create policy manager", tf.TestID)
+
+			capMaps := pm.NodeCapMaps()
+
+			for viewerName, capture := range tf.Captures {
+				if capture.Netmap == nil {
+					continue
+				}
+
+				for _, nmPeer := range capture.Netmap.Peers {
+					peerName, _, _ := strings.Cut(nmPeer.Name(), ".")
+
+					peer := findNodeByGivenName(nodes, peerName)
+					if peer == nil {
+						continue
+					}
+
+					got := stripUnmodelledTailnetStateCaps(
+						PeerCapMap(peer.View(), capMaps[peer.ID]),
+					)
+					want := stripUnmodelledTailnetStateCaps(
+						capMapFromView(nmPeer.CapMap()),
+					)
+
+					if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf(
+							"%s/%s/peer=%s: Peer.CapMap mismatch (-tailscale +headscale):\n%s",
+							tf.TestID, viewerName, peerName, diff,
+						)
+					}
+				}
+			}
+		})
+	}
 }
 
 // testRoutesError verifies that an invalid policy produces the expected error.

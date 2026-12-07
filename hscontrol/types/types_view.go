@@ -256,18 +256,38 @@ func (v NodeView) DeletedAt() views.ValuePointer[time.Time] {
 	return views.ValuePointerOf(v.ж.DeletedAt)
 }
 
+// IsOnline caches [Node.ShouldBeOnline]; read it through [Node.Online].
+// Every writer must derive it, so online means the same thing everywhere.
 func (v NodeView) IsOnline() views.ValuePointer[bool] { return views.ValuePointerOf(v.ж.IsOnline) }
 
 // Unhealthy excludes the node from primary route election while
 // online. Written by the HA prober. Runtime-only.
 func (v NodeView) Unhealthy() bool { return v.ж.Unhealthy }
 
-// SessionEpoch identifies a poll session. Connect bumps it; a
-// Disconnect carrying a stale value is dropped, so a deferred
-// disconnect from a previous session cannot overwrite a newer
-// Connect. Runtime-only.
+// ActiveSessions counts live poll sessions for this node.
+// [State.Connect] increments it and every session release
+// ([State.Disconnect]) decrements it. Releasing the last session
+// takes the node offline; expiry can take it offline while sessions
+// remain. Never persisted, like SessionEpoch.
+func (v NodeView) ActiveSessions() int { return v.ж.ActiveSessions }
+
+// SessionEpoch identifies a poll session generation; Connect bumps
+// it. It complements ActiveSessions rather than duplicating it:
+// the epoch is monotonic, which the HA prober needs to detect that
+// a probe target reconnected mid-cycle — a refcount can return to
+// its old value, a generation cannot. poll.go also uses the epoch
+// returned by Connect as a "Connect ran" sentinel for its cleanup,
+// and Disconnect logs it. Runtime-only.
 func (v NodeView) SessionEpoch() uint64 { return v.ж.SessionEpoch }
-func (v NodeView) String() string       { return v.ж.String() }
+
+// CapVer is the capability version from the node's latest MapRequest,
+// sent to peers as [tailcfg.Node.Cap]. Clients gate peer protocol
+// features on it (e.g. hybrid WireGuard handshakes), so peers must see
+// the node's own version, never the viewer's. 0 until the node sends a
+// MapRequest, which clients read as "nothing new supported".
+// Runtime-only.
+func (v NodeView) CapVer() tailcfg.CapabilityVersion { return v.ж.CapVer }
+func (v NodeView) String() string                    { return v.ж.String() }
 
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _NodeViewNeedsRegeneration = Node(struct {
@@ -295,7 +315,9 @@ var _NodeViewNeedsRegeneration = Node(struct {
 	DeletedAt      *time.Time
 	IsOnline       *bool
 	Unhealthy      bool
+	ActiveSessions int
 	SessionEpoch   uint64
+	CapVer         tailcfg.CapabilityVersion
 }{})
 
 // View returns a read-only view of PreAuthKey.

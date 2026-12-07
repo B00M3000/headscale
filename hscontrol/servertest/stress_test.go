@@ -83,6 +83,9 @@ func TestStressConnectDisconnect(t *testing.T) {
 		for range 10 {
 			h.Client(1).Disconnect(t)
 			h.Client(1).Reconnect(t)
+			// Only a session that reached Connect ends the grace period; under
+			// load, ten cancelled-early polls outlast it and the node goes offline.
+			h.Client(1).WaitForPeers(t, 1, 10*time.Second)
 		}
 
 		// Give the monitor a moment to catch up, then stop it.
@@ -121,7 +124,7 @@ func TestStressConnectDisconnect(t *testing.T) {
 
 		deleteChange, err := srv.State().DeleteNode(nv)
 		require.NoError(t, err)
-		srv.App.Change(deleteChange)
+		srv.App.Change(deleteChange...)
 
 		// c2 should see c1 disappear.
 		c2.WaitForCondition(t, "deleted node gone", 10*time.Second,
@@ -624,10 +627,20 @@ func TestStressChurn(t *testing.T) {
 				servertest.WithUser(user))
 		}
 
-		// Wait for the new set to converge.
-		for _, c := range clients {
-			c.WaitForPeers(t, n-1, 30*time.Second)
-		}
+		// Old disconnected peers can satisfy the count before replacements
+		// arrive. Wait for every replacement identity to stay visible.
+		requireNetmapHolds(t, func(tt require.TestingT) {
+			for _, client := range clients {
+				for _, peer := range clients {
+					if client == peer {
+						continue
+					}
+
+					_, found := client.PeerByName(peer.Name)
+					assert.True(tt, found, "%s must see replacement %s", client.Name, peer.Name)
+				}
+			}
+		})
 
 		servertest.AssertSymmetricVisibility(t, clients)
 	})

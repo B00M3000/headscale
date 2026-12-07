@@ -128,8 +128,8 @@ func (pm *PolicyManager) RunSSHTests() error {
 		return nil
 	}
 
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
 
 	cache := make(map[types.NodeID]*tailcfg.SSHPolicy)
 	results := runSSHPolicyTests(pm.pol, pm.users, pm.nodes, cache)
@@ -398,6 +398,14 @@ func resolveSSHTestSource(
 ) ([]netip.Addr, uint, error) {
 	if src == nil {
 		return nil, 0, nil
+	}
+
+	// Mirrors resolveTestSource: an unregistered user fails the test.
+	if u, ok := src.(*Username); ok {
+		_, err := u.resolveUser(users)
+		if err != nil {
+			return nil, 0, fmt.Errorf("resolving: %w", err)
+		}
 	}
 
 	addrs, err := src.Resolve(pol, users, nodes)
