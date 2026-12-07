@@ -1007,14 +1007,27 @@ func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Reque
 	}
 
 	var dnsReq tailcfg.SetDNSRequest
-	if err := json.NewDecoder(req.Body).Decode(&dnsReq); err != nil {
+
+	err := json.NewDecoder(req.Body).Decode(&dnsReq)
+	if err != nil {
 		httpError(writer, NewHTTPError(http.StatusBadRequest, "invalid SetDNSRequest body", err))
+		return
+	}
+
+	if rejectUnsupported(writer, dnsReq.Version, ns.machineKey, dnsReq.NodeKey) {
 		return
 	}
 
 	nv, err := ns.getAndValidateNode(dnsReq.NodeKey)
 	if err != nil {
 		httpError(writer, err)
+		return
+	}
+
+	// An expired node must re-authenticate before it may prove control of
+	// its name to a certificate authority.
+	if nv.IsExpired() {
+		httpError(writer, NewHTTPError(http.StatusForbidden, "node is expired", nil))
 		return
 	}
 
@@ -1055,7 +1068,8 @@ func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Reque
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.WriteHeader(http.StatusOK)
 
-	if err := json.NewEncoder(writer).Encode(tailcfg.SetDNSResponse{}); err != nil {
+	err = json.NewEncoder(writer).Encode(tailcfg.SetDNSResponse{})
+	if err != nil {
 		log.Error().Caller().Err(err).Msg("noise set-dns handler: failed to encode SetDNSResponse")
 	}
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/juanfont/headscale/hscontrol/capver"
+	"github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/rs/zerolog"
@@ -1864,4 +1865,230 @@ func TestSSHActionFollowUp_ReleasesConsumedSession(t *testing.T) {
 
 	_, ok = f.ns.headscale.state.GetAuthCacheEntry(authID)
 	require.False(t, ok, "a consumed verdict must release its admission slot")
+}
+
+// setDNSValue is a well-formed ACME DNS-01 TXT value: the unpadded base64url
+// SHA-256 of a key authorization.
+const setDNSValue = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+
+const setDNSBaseDomain = "tailnet.example.com"
+
+// setDNSFixture is a server with per-node HTTPS certificates enabled and three
+// nodes: self (expires in the future), other (never expires) and expired.
+type setDNSFixture struct {
+	app                  *Headscale
+	acme                 *dns.ACMEChallengeServer
+	self, other, expired *types.Node
+}
+
+func newSetDNSFixture(t *testing.T) *setDNSFixture {
+	t.Helper()
+
+	app := createTestApp(t, func(cfg *types.Config) {
+		cfg.BaseDomain = setDNSBaseDomain
+	})
+	// Not started: the handler only stores records, so no listener is needed.
+	app.acmeDNS = dns.NewACMEChallengeServer(setDNSBaseDomain, "", "")
+
+	user := app.state.CreateUserForTest("set-dns-user")
+	past := time.Now().Add(-time.Hour)
+	future := time.Now().Add(time.Hour)
+
+	return &setDNSFixture{
+		app:     app,
+		acme:    app.acmeDNS,
+		self:    putSetDNSNode(t, app, user, "self-node", &future),
+		other:   putSetDNSNode(t, app, user, "other-node", nil),
+		expired: putSetDNSNode(t, app, user, "expired-node", &past),
+	}
+}
+
+// putSetDNSNode stores a node named name, so its FQDN is
+// name.setDNSBaseDomain, whose key expires at expiry (nil: never).
+func putSetDNSNode(t *testing.T, app *Headscale, user *types.User, name string, expiry *time.Time) *types.Node {
+	t.Helper()
+
+	node := app.state.CreateNodeForTest(user, name)
+	node.GivenName = name
+	node.Expiry = expiry
+	app.state.PutNodeInStoreForTest(*node)
+
+	return node
+}
+
+// noise is the Noise session of node's machine.
+func (f *setDNSFixture) noise(node *types.Node) *noiseServer {
+	return &noiseServer{headscale: f.app, machineKey: node.MachineKey}
+}
+
+// request is the challenge record node publishes for its own name.
+func (f *setDNSFixture) request(node *types.Node) tailcfg.SetDNSRequest {
+	return tailcfg.SetDNSRequest{
+		Version: tailcfg.CurrentCapabilityVersion,
+		NodeKey: node.NodeKey,
+		Name:    "_acme-challenge." + node.GivenName + "." + setDNSBaseDomain,
+		Type:    "TXT",
+		Value:   setDNSValue,
+	}
+}
+
+// serveSetDNS posts body to [noiseServer.SetDNSHandler]. body is any so a
+// [json.RawMessage] can carry a request that fails to decode.
+func serveSetDNS(t *testing.T, ns *noiseServer, body any) *httptest.ResponseRecorder {
+	t.Helper()
+
+	payload, err := json.Marshal(body)
+	require.NoError(t, err)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/machine/set-dns", bytes.NewReader(payload))
+	rec := httptest.NewRecorder()
+
+	require.NotPanics(t, func() {
+		ns.SetDNSHandler(rec, req)
+	})
+
+	return rec
+}
+
+// TestSetDNSHandler covers /machine/set-dns, which publishes the ACME DNS-01
+// challenge behind `tailscale cert`. The Noise endpoint accepts any machine
+// key, so the handler is what keeps a node to its own name, and keeps expired
+// nodes and unsupported clients from obtaining certificates.
+func TestSetDNSHandler(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// send serves one request, the self node's own challenge unless the
+		// case changes it.
+		send     func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder
+		wantCode int
+		// wantPublished: the self node's challenge is published afterwards.
+		// Otherwise no node's challenge may be.
+		wantPublished bool
+	}{
+		{
+			name: "own challenge is published",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				return serveSetDNS(t, f.noise(f.self), f.request(f.self))
+			},
+			wantCode:      http.StatusOK,
+			wantPublished: true,
+		},
+		{
+			name: "name matches in any case with a trailing dot",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				req := f.request(f.self)
+				req.Name = strings.ToUpper(req.Name) + "."
+
+				return serveSetDNS(t, f.noise(f.self), req)
+			},
+			wantCode:      http.StatusOK,
+			wantPublished: true,
+		},
+		{
+			name: "unsupported client version is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				req := f.request(f.self)
+				req.Version = capver.MinSupportedCapabilityVersion - 1
+
+				return serveSetDNS(t, f.noise(f.self), req)
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "expired node is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				return serveSetDNS(t, f.noise(f.expired), f.request(f.expired))
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "another node's name is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				req := f.request(f.self)
+				req.Name = f.request(f.other).Name
+
+				return serveSetDNS(t, f.noise(f.self), req)
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "another node's key from this machine is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				return serveSetDNS(t, f.noise(f.self), f.request(f.other))
+			},
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name: "unknown node key is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				req := f.request(f.self)
+				req.NodeKey = key.NewNode().Public()
+
+				return serveSetDNS(t, f.noise(f.self), req)
+			},
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name: "non-TXT record is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				req := f.request(f.self)
+				req.Type = "A"
+
+				return serveSetDNS(t, f.noise(f.self), req)
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "empty value is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				req := f.request(f.self)
+				req.Value = ""
+
+				return serveSetDNS(t, f.noise(f.self), req)
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "malformed body is rejected",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				return serveSetDNS(t, f.noise(f.self), json.RawMessage(`{"Version":"not a number"}`))
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "https certificates disabled",
+			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				f.app.acmeDNS = nil
+
+				return serveSetDNS(t, f.noise(f.self), f.request(f.self))
+			},
+			wantCode: http.StatusNotImplemented,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newSetDNSFixture(t)
+			rec := tc.send(t, f)
+
+			require.Equal(t, tc.wantCode, rec.Code, "body=%q", rec.Body.String())
+
+			if tc.wantCode == http.StatusOK {
+				// The client fails on an empty body.
+				var resp tailcfg.SetDNSResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			}
+
+			for _, node := range []*types.Node{f.self, f.other, f.expired} {
+				got := f.acme.TXT(f.request(node).Name)
+				if tc.wantPublished && node == f.self {
+					assert.Equal(t, []string{setDNSValue}, got)
+				} else {
+					assert.Empty(t, got, "no challenge may be published for %s", node.GivenName)
+				}
+			}
+		})
+	}
 }
