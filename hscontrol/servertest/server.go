@@ -5,6 +5,8 @@
 package servertest
 
 import (
+	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,8 +16,10 @@ import (
 	hscontrol "github.com/juanfont/headscale/hscontrol"
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util"
 	"tailscale.com/net/memnet"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/dnstype"
 )
 
 // TestServer is an in-process Headscale control server suitable for
@@ -43,6 +47,9 @@ type serverConfig struct {
 	nodeExpiry       time.Duration
 	batcherWorkers   int
 	taildropEnabled  bool
+	logTailEnabled   bool
+	magicDNSDomain   string
+	dnsResolvers     []string
 }
 
 func defaultServerConfig() *serverConfig {
@@ -65,6 +72,13 @@ func WithBufferedChanSize(n int) ServerOption {
 	return func(c *serverConfig) { c.bufferedChanSize = n }
 }
 
+// WithBatcherWorkers sets the number of batcher worker goroutines.
+// Defaults to 1 for deterministic tests; pass
+// [types.DefaultBatcherWorkers] to match production concurrency.
+func WithBatcherWorkers(n int) ServerOption {
+	return func(c *serverConfig) { c.batcherWorkers = n }
+}
+
 // WithEphemeralTimeout sets the ephemeral node inactivity timeout.
 func WithEphemeralTimeout(d time.Duration) ServerOption {
 	return func(c *serverConfig) { c.ephemeralTimeout = d }
@@ -82,6 +96,24 @@ func WithNodeExpiry(d time.Duration) ServerOption {
 // always-on baseline.
 func WithTaildropEnabled(enabled bool) ServerOption {
 	return func(c *serverConfig) { c.taildropEnabled = enabled }
+}
+
+// WithMagicDNS enables MagicDNS under domain, so map responses carry a
+// [tailcfg.DNSConfig].
+func WithMagicDNS(domain string) ServerOption {
+	return func(c *serverConfig) { c.magicDNSDomain = domain }
+}
+
+// WithDNSResolvers sets the global DNS resolvers, so map responses carry a
+// [tailcfg.DNSConfig].
+func WithDNSResolvers(addrs ...string) ServerOption {
+	return func(c *serverConfig) { c.dnsResolvers = addrs }
+}
+
+// WithLogTailEnabled sets logtail.enabled, so the server leaves client log
+// uploads alone instead of telling clients to disable them.
+func WithLogTailEnabled() ServerOption {
+	return func(c *serverConfig) { c.logTailEnabled = true }
 }
 
 // NewServer creates and starts a Headscale test server.
@@ -123,11 +155,28 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 			Mode: types.PolicyModeDB,
 		},
 		Taildrop: types.TaildropConfig{Enabled: sc.taildropEnabled},
+		LogTail:  types.LogTailConfig{Enabled: sc.logTailEnabled},
 		Tuning: types.Tuning{
+			// Small fixtures rarely fill a batch; bound their write latency.
+			NodeStoreBatchTimeout:          10 * time.Millisecond,
 			BatchChangeDelay:               sc.batchDelay,
 			BatcherWorkers:                 sc.batcherWorkers,
 			NodeMapSessionBufferedChanSize: sc.bufferedChanSize,
 		},
+	}
+
+	if sc.magicDNSDomain != "" || len(sc.dnsResolvers) > 0 {
+		cfg.TailcfgDNSConfig = &tailcfg.DNSConfig{}
+	}
+
+	if sc.magicDNSDomain != "" {
+		cfg.BaseDomain = sc.magicDNSDomain
+		cfg.TailcfgDNSConfig.Proxied = true
+		cfg.TailcfgDNSConfig.Domains = []string{sc.magicDNSDomain}
+	}
+
+	for _, addr := range sc.dnsResolvers {
+		cfg.TailcfgDNSConfig.Resolvers = append(cfg.TailcfgDNSConfig.Resolvers, &dnstype.Resolver{Addr: addr})
 	}
 
 	app, err := hscontrol.NewHeadscale(&cfg)
@@ -137,7 +186,7 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 
 	// Set a minimal DERP map so MapResponse generation works.
 	app.GetState().SetDERPMap(&tailcfg.DERPMap{
-		Regions: map[int]*tailcfg.DERPRegion{
+		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 			900: {
 				RegionID:   900,
 				RegionCode: "test",
@@ -224,6 +273,34 @@ func (s *TestServer) CreateUser(tb testing.TB, name string) *types.User {
 	}
 
 	return u
+}
+
+// ApproveAuth registers the pending login authID to user, as
+// `headscale auth register` does.
+func (s *TestServer) ApproveAuth(_ context.Context, authID, user string) error {
+	id, err := types.AuthIDFromString(authID)
+	if err != nil {
+		return fmt.Errorf("servertest: ApproveAuth: %w", err)
+	}
+
+	u, err := s.st.GetUserByName(user)
+	if err != nil {
+		return fmt.Errorf("servertest: ApproveAuth: %w", err)
+	}
+
+	node, nodeChange, err := s.st.HandleNodeFromAuthPath(id, types.UserID(u.ID), nil, util.RegisterMethodCLI)
+	if err != nil {
+		return fmt.Errorf("servertest: ApproveAuth: %w", err)
+	}
+
+	routeChange, err := s.st.AutoApproveRoutes(node)
+	if err != nil {
+		return fmt.Errorf("servertest: ApproveAuth: %w", err)
+	}
+
+	s.App.Change(nodeChange, routeChange)
+
+	return nil
 }
 
 // CreatePreAuthKey creates a reusable pre-auth key for the given user.

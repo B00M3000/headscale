@@ -1,8 +1,10 @@
 package state
 
 import (
+	"fmt"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
@@ -84,11 +86,10 @@ func TestConnectDisconnectOrdinaryNodeNoRuntimeRecompute(t *testing.T) {
 	})
 
 	t.Run("disconnect", func(t *testing.T) {
-		// Connect first so Disconnect's epoch check passes.
+		// Connect acquired a session in the connect subtest too; drain to the
+		// last release, which is the one that marks the node offline.
 		_, epoch := s.Connect(nodeID)
-
-		cs, err := s.Disconnect(nodeID, epoch)
-		require.NoError(t, err)
+		cs := drainSessions(t, s, nodeID, epoch)
 
 		assert.True(t, hasPeerPatch(cs),
 			"Disconnect should still emit a lightweight offline peer patch")
@@ -125,9 +126,7 @@ func TestConnectDisconnectRelayTargetTriggersRecompute(t *testing.T) {
 
 	t.Run("disconnect", func(t *testing.T) {
 		_, epoch := s.Connect(nodeID)
-
-		cs, err := s.Disconnect(nodeID, epoch)
-		require.NoError(t, err)
+		cs := drainSessions(t, s, nodeID, epoch)
 
 		assert.NotEmpty(t, runtimePeerComputationReasons(cs),
 			"relay-target node disconnect must trigger a runtime peer recompute")
@@ -158,9 +157,7 @@ func TestConnectDisconnectSubnetRouterForcesRecompute(t *testing.T) {
 
 	t.Run("disconnect", func(t *testing.T) {
 		_, epoch := s.Connect(nodeID)
-
-		cs, err := s.Disconnect(nodeID, epoch)
-		require.NoError(t, err)
+		cs := drainSessions(t, s, nodeID, epoch)
 
 		assert.True(t, forcesPeerRecompute(cs),
 			"subnet router disconnect must force a peer recompute")
@@ -207,10 +204,130 @@ func TestConnectDisconnectSubnetRouterEmitsPolicyChangeNotFull(t *testing.T) {
 
 	t.Run("disconnect", func(t *testing.T) {
 		_, epoch := s.Connect(nodeID)
-
-		cs, err := s.Disconnect(nodeID, epoch)
-		require.NoError(t, err)
+		cs := drainSessions(t, s, nodeID, epoch)
 
 		assertRecomputeNotFull(t, cs)
 	})
+}
+
+// drainSessions releases poll sessions on nodeID until the node goes
+// offline, returning the changes from the final release (the one that
+// emits the offline notifications). Fails the test if the node is
+// still online after releasing as many sessions as Connect calls could
+// plausibly have acquired.
+func drainSessions(t *testing.T, s *State, nodeID types.NodeID, epoch uint64) []change.Change {
+	t.Helper()
+
+	// Arbitrary upper bound: comfortably above the number of Connect
+	// calls any test here makes. It only guards against looping
+	// forever when the node never goes offline.
+	const maxSessions = 16
+
+	for range maxSessions {
+		cs, err := s.Disconnect(nodeID, epoch)
+		require.NoError(t, err)
+
+		if len(cs) > 0 {
+			return cs
+		}
+	}
+
+	t.Fatalf("node %d still online after releasing %d sessions", nodeID, maxSessions)
+
+	return nil
+}
+
+// TestDisconnectOutOfOrderSessionsCannotStrandNodeOnline reproduces the
+// server side of the relogin flake at the state level: a cancelled map
+// request whose handler runs late acquires a session (and the newest
+// epoch) after the real session's Connect, then releases without taking
+// the node offline because the real session is still live. The real
+// session's release — carrying the older epoch — must still take the
+// node offline. Under the old epoch-equality gate it was rejected as
+// stale and the node stayed online forever.
+func TestDisconnectOutOfOrderSessionsCannotStrandNodeOnline(t *testing.T) {
+	_, s, nodeID := persistTestSetup(t)
+	t.Cleanup(func() { _ = s.Close() })
+
+	_, liveGen := s.Connect(nodeID)
+	_, zombieGen := s.Connect(nodeID)
+	require.Greater(t, zombieGen, liveGen, "late session must hold the newer epoch")
+
+	// The zombie session dies first; another session is live, so the node
+	// must stay online and no offline changes may be emitted.
+	cs, err := s.Disconnect(nodeID, zombieGen)
+	require.NoError(t, err)
+	assert.Empty(t, cs, "release with another live session must not emit changes")
+
+	nv, ok := s.GetNodeByID(nodeID)
+	require.True(t, ok)
+
+	online, known := nv.IsOnline().GetOk()
+	require.True(t, known)
+	assert.True(t, online, "node must stay online while the real session lives")
+
+	// The real session releases last, with the older epoch. This must take
+	// the node offline.
+	cs, err = s.Disconnect(nodeID, liveGen)
+	require.NoError(t, err)
+	assert.True(t, hasPeerPatch(cs), "final release must emit the offline peer patch")
+
+	for _, c := range cs {
+		assert.Empty(t, c.PeersChanged,
+			"disconnect must not fan out a whole-peer update, got %+v", c)
+	}
+
+	nv, ok = s.GetNodeByID(nodeID)
+	require.True(t, ok)
+
+	online, known = nv.IsOnline().GetOk()
+	require.True(t, known)
+	assert.False(t, online, "node must be offline after its last session is released")
+}
+
+func TestExpiredNodeSessionAccounting(t *testing.T) {
+	for _, expiry := range []*time.Time{nil, new(time.Time{}), new(time.Now().Add(time.Hour))} {
+		t.Run(fmt.Sprint(expiry), func(t *testing.T) {
+			_, s, id := persistTestSetup(t)
+			t.Cleanup(func() { _ = s.Close() })
+
+			_, first := s.Connect(id)
+			past := time.Now()
+			node, _, err := s.SetNodeExpiry(id, &past)
+			require.NoError(t, err)
+			require.False(t, node.IsOnline().Get())
+			require.Equal(t, 1, node.ActiveSessions())
+
+			changes, second := s.Connect(id)
+			require.Greater(t, second, first)
+
+			for _, c := range changes {
+				for _, patch := range c.PeerPatches {
+					if patch.Online != nil {
+						require.False(t, *patch.Online)
+					}
+				}
+			}
+
+			node, ok := s.GetNodeByID(id)
+			require.True(t, ok)
+			require.False(t, node.IsOnline().Get())
+			require.Equal(t, 2, node.ActiveSessions())
+
+			_, err = s.Disconnect(id, second)
+			require.NoError(t, err)
+
+			node, _, err = s.SetNodeExpiry(id, expiry)
+			require.NoError(t, err)
+			require.True(t, node.IsOnline().Get(), "restoring a key with a live session restores online state")
+			require.Equal(t, 1, node.ActiveSessions())
+
+			_, err = s.Disconnect(id, first)
+			require.NoError(t, err)
+			node, _, err = s.SetNodeExpiry(id, expiry)
+			require.NoError(t, err)
+			require.False(t, node.IsOnline().Get(), "restoring expiry cannot connect a disconnected node")
+			require.Zero(t, node.ActiveSessions())
+		})
+	}
 }

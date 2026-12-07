@@ -154,6 +154,12 @@ func (s *ACMEChallengeServer) txt(name string) []string {
 	return values
 }
 
+// TXT returns the live TXT values published for name, which may be in any
+// case and with or without the trailing dot.
+func (s *ACMEChallengeServer) TXT(name string) []string {
+	return s.txt(dns.CanonicalName(name))
+}
+
 // Start binds the UDP and TCP listeners and launches a background goroutine
 // that evicts expired records. It returns once both listeners are bound, or
 // an error if either fails to bind (for example, insufficient privileges to
