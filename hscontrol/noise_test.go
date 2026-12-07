@@ -1970,6 +1970,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "own challenge is published",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				return serveSetDNS(t, f.noise(f.self), f.request(f.self))
 			},
 			wantCode:      http.StatusOK,
@@ -1978,6 +1980,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "name matches in any case with a trailing dot",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				req := f.request(f.self)
 				req.Name = strings.ToUpper(req.Name) + "."
 
@@ -1989,6 +1993,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "unsupported client version is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				req := f.request(f.self)
 				req.Version = capver.MinSupportedCapabilityVersion - 1
 
@@ -1999,6 +2005,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "expired node is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				return serveSetDNS(t, f.noise(f.expired), f.request(f.expired))
 			},
 			wantCode: http.StatusForbidden,
@@ -2006,6 +2014,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "another node's name is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				req := f.request(f.self)
 				req.Name = f.request(f.other).Name
 
@@ -2016,6 +2026,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "another node's key from this machine is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				return serveSetDNS(t, f.noise(f.self), f.request(f.other))
 			},
 			wantCode: http.StatusNotFound,
@@ -2023,6 +2035,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "unknown node key is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				req := f.request(f.self)
 				req.NodeKey = key.NewNode().Public()
 
@@ -2033,6 +2047,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "non-TXT record is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				req := f.request(f.self)
 				req.Type = "A"
 
@@ -2043,6 +2059,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "empty value is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				req := f.request(f.self)
 				req.Value = ""
 
@@ -2053,6 +2071,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "malformed body is rejected",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				return serveSetDNS(t, f.noise(f.self), json.RawMessage(`{"Version":"not a number"}`))
 			},
 			wantCode: http.StatusBadRequest,
@@ -2060,6 +2080,8 @@ func TestSetDNSHandler(t *testing.T) {
 		{
 			name: "https certificates disabled",
 			send: func(t *testing.T, f *setDNSFixture) *httptest.ResponseRecorder {
+				t.Helper()
+
 				f.app.acmeDNS = nil
 
 				return serveSetDNS(t, f.noise(f.self), f.request(f.self))
