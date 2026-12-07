@@ -1,10 +1,13 @@
 package state
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/juanfont/headscale/hscontrol/db"
+	"github.com/juanfont/headscale/hscontrol/types/change"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,4 +40,43 @@ func TestRenameNodeRejectsNameExceedingFQDNLimit(t *testing.T) {
 	// A short, valid name is still accepted.
 	_, _, err = s.RenameNode(node.ID, "short")
 	require.NoError(t, err)
+}
+
+// TestRenameNodeQueuesSelfRefreshForCertDomains proves a rename queues a self
+// refresh when dns.https_certs is enabled. The node's FQDN is its
+// DNSConfig.CertDomains and policy changes no longer resend DNSConfig, so
+// without the refresh a renamed node keeps its old certificate domain until it
+// reconnects. With https_certs disabled a rename queues nothing, as upstream.
+func TestRenameNodeQueuesSelfRefreshForCertDomains(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("https_certs=%t", enabled), func(t *testing.T) {
+			dbPath := t.TempDir() + "/headscale.db"
+			cfg := persistTestConfig(dbPath)
+			cfg.DNSConfig.HTTPSCerts.Enabled = enabled
+
+			database, err := db.NewHeadscaleDatabase(cfg)
+			require.NoError(t, err)
+
+			user := database.CreateUserForTest("rename-user")
+			node := database.CreateRegisteredNodeForTest(user, "rename-node")
+			require.NoError(t, database.Close())
+
+			s, err := NewState(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() })
+
+			// Start from an empty queue.
+			s.DrainSelfRefreshes()
+
+			_, _, err = s.RenameNode(node.ID, "renamed-node")
+			require.NoError(t, err)
+
+			got := s.DrainSelfRefreshes()
+			if enabled {
+				assert.Equal(t, []change.Change{change.SelfUpdate(node.ID)}, got)
+			} else {
+				assert.Empty(t, got)
+			}
+		})
+	}
 }

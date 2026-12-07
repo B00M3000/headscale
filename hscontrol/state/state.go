@@ -207,8 +207,9 @@ type State struct {
 	// caller snapshot or resurrected by an update racing with deletion.
 	persistMu sync.Mutex
 
-	// selfRefresh holds nodes whose NextDNS device metadata changed, drained
-	// by [State.DrainSelfRefreshes].
+	// selfRefresh holds nodes whose own DNSConfig inputs changed (NextDNS
+	// device metadata, or a rename behind CertDomains), drained by
+	// [State.DrainSelfRefreshes].
 	selfRefresh   []types.NodeID
 	selfRefreshMu sync.Mutex
 
@@ -1201,7 +1202,21 @@ func (s *State) RenameNode(nodeID types.NodeID, newName string) (types.NodeView,
 		}
 	}
 
-	return s.persistNodeAndRefreshPolicy(view)
+	nv, c, err := s.persistNodeAndRefreshPolicy(view)
+	if err != nil {
+		return nv, c, err
+	}
+
+	// With dns.https_certs the node's FQDN is its DNSConfig.CertDomains, and
+	// policy changes no longer resend DNSConfig, so without a self refresh
+	// the renamed node keeps its old certificate domain until it reconnects.
+	if s.cfg.DNSConfig.HTTPSCerts.Enabled {
+		s.selfRefreshMu.Lock()
+		s.selfRefresh = append(s.selfRefresh, nodeID)
+		s.selfRefreshMu.Unlock()
+	}
+
+	return nv, c, nil
 }
 
 // BackfillNodeIPs assigns IP addresses to nodes that don't have them.
