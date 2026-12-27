@@ -1,5 +1,54 @@
 # CHANGELOG
 
+## Unreleased (fork, based on 0.30.0-beta.1)
+
+**Minimum supported Tailscale client version: v1.86.0**
+
+This fork is Headscale 0.30.0-beta.1 with one addition, the embedded DNS server. Everything in the 0.30.0 section below applies too, including its upgrade checklist.
+
+### Embedded DNS server
+
+`tailscale cert` and HTTPS with `tailscale serve` work without a DNS host. The new `embedded` provider of `dns.challenge.provider` makes Headscale the public nameserver of `dns.base_domain`, which must be delegated to it. See the [DNS documentation](./docs/ref/dns.md#embedded-dns-server) for setup and limitations.
+
+### Migrate from `dns.https_certs`
+
+`dns.https_certs` from the 0.29 releases of this fork is removed, and Headscale does not start while the configuration file has it. `nameserver` is now required and must be outside `dns.base_domain`. Before, it defaulted to `ns.` below `dns.base_domain`, a name that strict resolvers could not look up.
+
+| Before                        | After                                                                          |
+| ----------------------------- | ------------------------------------------------------------------------------ |
+| `dns.https_certs.enabled`     | `dns.certificates.enabled` and `dns.challenge.provider.name: embedded`         |
+| `dns.https_certs.listen_addr` | `dns.challenge.provider.listen_addr`                                           |
+| `dns.https_certs.nameserver`  | `dns.challenge.provider.nameserver`, required and outside of `dns.base_domain` |
+
+```yaml
+# before
+dns:
+  base_domain: ts.example.com
+  https_certs:
+    enabled: true
+    listen_addr: ":53"
+    nameserver: ns1.example.com
+
+# after
+dns:
+  base_domain: ts.example.com
+  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      listen_addr: ":53"
+      nameserver: ns1.example.com
+```
+
+If you never set `nameserver`, or set it to a name inside `dns.base_domain`:
+
+1. Pick a name in the parent zone, such as `ns1.example.com`, and add an `A` record with the public address of the Headscale server.
+1. Point the `NS` record of `dns.base_domain` in the parent zone to that name.
+1. Set `dns.challenge.provider.nameserver` to it.
+
+The environment variables change the same way: set `HEADSCALE_DNS_CERTIFICATES_ENABLED`, `HEADSCALE_DNS_CHALLENGE_PROVIDER_NAME`, `HEADSCALE_DNS_CHALLENGE_PROVIDER_LISTEN_ADDR` and `HEADSCALE_DNS_CHALLENGE_PROVIDER_NAMESERVER`. Headscale only warns about the old variables, so certificates stay off until you set the new ones.
+
 ## 0.30.0 (202x-xx-xx)
 
 **Minimum supported Tailscale client version: v1.86.0**
