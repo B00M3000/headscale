@@ -67,7 +67,7 @@ func query(t *testing.T, network, addr, name string, qtype uint16) *dns.Msg {
 func txtValues(t *testing.T, m *dns.Msg) []string {
 	t.Helper()
 
-	var values []string
+	values := make([]string, 0, len(m.Answer))
 
 	for _, rr := range m.Answer {
 		txt, ok := rr.(*dns.TXT)
@@ -80,18 +80,18 @@ func txtValues(t *testing.T, m *dns.Msg) []string {
 	return values
 }
 
-func challengeTXT(name, value string) []libdns.Record {
-	return []libdns.Record{libdns.TXT{Name: name, TTL: ChallengeTTL, Text: value}}
+// challengeTXT is the record of embeddedName, relative to its zone.
+func challengeTXT(value string) []libdns.Record {
+	return []libdns.Record{
+		libdns.TXT{Name: "_acme-challenge.laptop", TTL: ChallengeTTL, Text: value},
+	}
 }
 
 // TestEmbeddedServes asks the server over UDP and TCP, as a resolver does.
 func TestEmbeddedServes(t *testing.T) {
 	tstest.ResourceCheck(t)
 
-	const (
-		zone     = embeddedZone + "."
-		relative = "_acme-challenge.laptop"
-	)
+	const zone = embeddedZone + "."
 
 	e, addr := startEmbedded(t)
 
@@ -108,7 +108,7 @@ func TestEmbeddedServes(t *testing.T) {
 
 			assert.Empty(t, txts(embeddedName))
 
-			_, err := e.AppendRecords(t.Context(), zone, challengeTXT(relative, "one"))
+			_, err := e.AppendRecords(t.Context(), zone, challengeTXT("one"))
 			require.NoError(t, err)
 			assert.Equal(
 				t,
@@ -123,15 +123,15 @@ func TestEmbeddedServes(t *testing.T) {
 			)
 
 			// A wildcard order needs both at once.
-			_, err = e.AppendRecords(t.Context(), zone, challengeTXT(relative, "two"))
+			_, err = e.AppendRecords(t.Context(), zone, challengeTXT("two"))
 			require.NoError(t, err)
 			assert.ElementsMatch(t, []string{"one", "two"}, txts(embeddedName))
 
-			_, err = e.DeleteRecords(t.Context(), zone, challengeTXT(relative, "one"))
+			_, err = e.DeleteRecords(t.Context(), zone, challengeTXT("one"))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"two"}, txts(embeddedName))
 
-			_, err = e.DeleteRecords(t.Context(), zone, challengeTXT(relative, "two"))
+			_, err = e.DeleteRecords(t.Context(), zone, challengeTXT("two"))
 			require.NoError(t, err)
 			assert.Empty(t, txts(embeddedName))
 
@@ -176,7 +176,7 @@ func TestEmbeddedEmptyAnswers(t *testing.T) {
 	_, err := e.AppendRecords(
 		t.Context(),
 		embeddedZone+".",
-		challengeTXT("_acme-challenge.laptop", "one"),
+		challengeTXT("one"),
 	)
 	require.NoError(t, err)
 
@@ -211,7 +211,7 @@ func TestEmbeddedTruncates(t *testing.T) {
 		_, err := e.AppendRecords(
 			t.Context(),
 			embeddedZone+".",
-			challengeTXT("_acme-challenge.laptop", fmt.Sprintf("%043d", i)),
+			challengeTXT(fmt.Sprintf("%043d", i)),
 		)
 		require.NoError(t, err)
 	}
@@ -282,7 +282,7 @@ func TestEmbeddedRefusesRecords(t *testing.T) {
 	_, err := new(Embedded).AppendRecords(
 		t.Context(),
 		embeddedZone+".",
-		challengeTXT("_acme-challenge.laptop", "one"),
+		challengeTXT("one"),
 	)
 	require.ErrorIs(t, err, errEmbeddedNotServing)
 }
@@ -292,15 +292,13 @@ func TestEmbeddedRefusesRecords(t *testing.T) {
 func TestEmbeddedDeletesExactly(t *testing.T) {
 	e, addr := startEmbedded(t)
 
-	const relative = "_acme-challenge.laptop"
-
 	zone := embeddedZone + "."
 
-	_, err := e.AppendRecords(t.Context(), zone, challengeTXT(relative, "one"))
+	_, err := e.AppendRecords(t.Context(), zone, challengeTXT("one"))
 	require.NoError(t, err)
 
 	for _, value := range []string{"", "two"} {
-		deleted, err := e.DeleteRecords(t.Context(), zone, challengeTXT(relative, value))
+		deleted, err := e.DeleteRecords(t.Context(), zone, challengeTXT(value))
 		require.NoError(t, err)
 		assert.Empty(t, deleted)
 	}

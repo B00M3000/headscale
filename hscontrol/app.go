@@ -201,19 +201,11 @@ func NewHeadscale(ctx context.Context, cfg *types.Config) (_ *Headscale, err err
 	}
 
 	if cfg.DNSConfig.Certificates.Enabled {
-		propagationTimeout := cfg.DNSConfig.Challenge.PropagationTimeout
-		// The embedded server serves a value once it is stored. Checking that
-		// from here asks for its public address, which often cannot be reached
-		// from behind the same NAT, and would fail a working setup.
-		if _, ok := provider.(*dns.Embedded); ok {
-			propagationTimeout = 0
-		}
-
 		app.challenges = dns.NewChallenges(
 			provider,
 			cfg.DNSConfig.CertificateZone(),
 			cfg.DNSConfig.Challenge.ResolverAddrs(),
-			propagationTimeout,
+			propagationTimeout(cfg, provider),
 		)
 	}
 
@@ -314,6 +306,18 @@ func NewHeadscale(ctx context.Context, cfg *types.Config) (_ *Headscale, err err
 	}
 
 	return &app, nil
+}
+
+// propagationTimeout is how long to wait for a challenge record of provider
+// to be visible. The embedded server serves a value once it is stored.
+// Checking that from here asks for its public address, which often cannot be
+// reached from behind the same NAT, and would fail a working setup.
+func propagationTimeout(cfg *types.Config, provider dns.Provider) time.Duration {
+	if _, ok := provider.(*dns.Embedded); ok {
+		return 0
+	}
+
+	return cfg.DNSConfig.Challenge.PropagationTimeout
 }
 
 func readOrCreatePrivateKey(path string) (*key.MachinePrivate, error) {

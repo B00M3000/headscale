@@ -631,10 +631,11 @@ func (h *Headscale) startTLS(ctx context.Context) (*tlsBundle, func(), error) {
 }
 
 // startEmbeddedDNS serves dns.base_domain when the embedded provider answers
-// the challenges of node certificates. failed is nil otherwise.
+// the challenges of node certificates. The channel, nil otherwise, gets the
+// error of a listener that stops by itself. The function stops the server.
 func (h *Headscale) startEmbeddedDNS(
 	ctx context.Context,
-) (failed <-chan error, stop func(), err error) {
+) (<-chan error, func(), error) {
 	embedded, ok := h.cfg.DNSProvider().(*dns.Embedded)
 	if !ok || h.challenges == nil {
 		return nil, func() {}, nil
@@ -643,7 +644,7 @@ func (h *Headscale) startEmbeddedDNS(
 	zone := h.cfg.DNSConfig.BaseDomain
 
 	// Validate did not see a nameserver read from a file.
-	err = embedded.CheckNameserver(zone)
+	err := embedded.CheckNameserver(zone)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dns.challenge.provider: %w", err)
 	}

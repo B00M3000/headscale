@@ -112,13 +112,13 @@ func (e *Embedded) CheckNameserver(zone string) error {
 	return nil
 }
 
-// Start serves zone on UDP and TCP. Its error is one of binding them. failed
-// gets the error of a listener that stops by itself. stop ends both and
-// waits for the queries being answered, until its context ends.
+// Start serves zone on UDP and TCP. Its error is one of binding them. The
+// channel gets the error of a listener that stops by itself. The function
+// ends both and waits for the queries being answered, until its context ends.
 func (e *Embedded) Start(
 	ctx context.Context,
 	zone string,
-) (failed <-chan error, stop func(context.Context), err error) {
+) (<-chan error, func(context.Context), error) {
 	var lc net.ListenConfig
 
 	udp, err := lc.ListenPacket(ctx, "udp", e.Addr())
