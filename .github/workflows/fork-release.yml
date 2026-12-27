@@ -117,22 +117,24 @@ jobs:
         env:
           KO_DEFAULTBASEIMAGE: gcr.io/distroless/base-debian13
         run: |
-          nix develop --fallback --command -- ko build ./cmd/headscale \
+          nix develop --fallback --command -- ko build \
             --bare \
             --platform=linux/amd64,linux/arm64 \
             --tags="${IMAGE_TAGS}" \
             --image-label="org.opencontainers.image.source=${IMAGE_SOURCE}" \
             --image-label="org.opencontainers.image.version=${RELEASE_TAG}" \
-            --image-annotation="org.opencontainers.image.source=${IMAGE_SOURCE}"
+            --image-annotation="org.opencontainers.image.source=${IMAGE_SOURCE}" \
+            ./cmd/headscale
 
       - name: Build and push debug image
         env:
           KO_DEFAULTBASEIMAGE: gcr.io/distroless/base-debian13:debug
         run: |
-          nix develop --fallback --command -- ko build ./cmd/headscale \
+          nix develop --fallback --command -- ko build \
             --bare \
             --platform=linux/amd64,linux/arm64 \
             --tags="${DEBUG_IMAGE_TAGS}" \
             --image-label="org.opencontainers.image.source=${IMAGE_SOURCE}" \
             --image-label="org.opencontainers.image.version=${RELEASE_TAG}" \
-            --image-annotation="org.opencontainers.image.source=${IMAGE_SOURCE}"
+            --image-annotation="org.opencontainers.image.source=${IMAGE_SOURCE}" \
+            ./cmd/headscale
