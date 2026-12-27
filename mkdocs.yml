@@ -175,6 +175,7 @@ nav:
           - Build from source: setup/install/source.md
           - Development builds: setup/install/main.md
       - Upgrade: setup/upgrade.md
+      - Upgrade this fork to 0.30: setup/upgrade-fork-0.30.md
   - Usage:
       - Getting started: usage/getting-started.md
       - Connect a node:

@@ -5,6 +5,14 @@ what the code cannot tell you. Directories with their own rules carry a nested
 `AGENTS.md`: `hscontrol/db/` (migrations), `integration/`, `tools/bump/`
 (version pins), `.github/` (Actions lock).
 
+## Deploying this fork
+
+This is a fork: Headscale itself answers the DNS challenges of node
+certificates (the `embedded` provider). To write or migrate a `config.yaml` for
+it, or to move a server from 0.29 to 0.30, follow
+`docs/setup/upgrade-fork-0.30.md`. A 0.29 `config.yaml` with `dns.https_certs`
+stops 0.30 from starting.
+
 ## Commands
 
 ```bash
