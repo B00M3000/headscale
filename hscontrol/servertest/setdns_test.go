@@ -1,14 +1,18 @@
 package servertest_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"net"
 	"slices"
 	"testing"
 	"time"
 
+	hsdns "github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/dns/dnstest"
 	"github.com/juanfont/headscale/hscontrol/servertest"
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
@@ -93,4 +97,62 @@ func TestSetDNS(t *testing.T) {
 			return nm != nil &&
 				slices.Equal(nm.DNS.CertDomains, []string{"notebook." + domain})
 		})
+}
+
+// TestSetDNSEmbedded: a value the client publishes is answered over DNS by
+// headscale itself, as the CA asks for it, as soon as SetDNS returns.
+func TestSetDNSEmbedded(t *testing.T) {
+	t.Parallel()
+
+	const domain = "ts.example.com"
+
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, ln.Close())
+
+	addr := ln.Addr().String()
+	provider := &hsdns.Embedded{ListenAddr: addr, Nameserver: "ns1.example.com"}
+
+	// Serve starts it otherwise, and does not run here.
+	_, stop, err := provider.Start(t.Context(), domain)
+	require.NoError(t, err)
+	t.Cleanup(func() { stop(context.Background()) })
+
+	srv := servertest.NewServer(
+		t,
+		servertest.WithMagicDNS(domain),
+		servertest.WithCertificates(provider),
+	)
+	laptop := servertest.NewClient(
+		t,
+		srv,
+		"laptop",
+		servertest.WithUser(srv.CreateUser(t, "cert-user")),
+	)
+
+	sum := sha256.Sum256([]byte("laptop"))
+	req := tailcfg.SetDNSRequest{
+		NodeKey: laptop.Direct().GetPersist().PrivateNodeKey().Public(),
+		Name:    "_acme-challenge.laptop." + domain,
+		Type:    "TXT",
+		Value:   base64.RawURLEncoding.EncodeToString(sum[:]),
+	}
+	// An error unless the server answers 200.
+	require.NoError(t, laptop.Direct().SetDNS(t.Context(), &req))
+
+	for _, network := range []string{"udp", "tcp"} {
+		client := dns.Client{Net: network}
+
+		res, _, err := client.ExchangeContext(
+			t.Context(),
+			new(dns.Msg).SetQuestion(req.Name+".", dns.TypeTXT),
+			addr,
+		)
+		require.NoError(t, err)
+		require.Len(t, res.Answer, 1, network)
+
+		txt, ok := res.Answer[0].(*dns.TXT)
+		require.True(t, ok)
+		assert.Equal(t, []string{req.Value}, txt.Txt, network)
+	}
 }

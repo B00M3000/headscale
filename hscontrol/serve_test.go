@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/juanfont/headscale/hscontrol/config"
 	"github.com/juanfont/headscale/hscontrol/types"
+	miekgdns "github.com/miekg/dns"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
@@ -1089,4 +1090,123 @@ func TestServeStopsThePolicyWatch(t *testing.T) {
 			"hscontrol.(*Headscale).startPolicyWatch",
 		),
 	)
+}
+
+// embeddedDNSConfig is serveTestConfig with node certificates from the
+// embedded DNS provider on addr.
+func embeddedDNSConfig(t *testing.T, addr string) *types.Config {
+	t.Helper()
+
+	cfg := serveTestConfig(t, "127.0.0.1:0")
+	cfg.DNSConfig.MagicDNS = true
+	cfg.DNSConfig.BaseDomain = "ts.example.com"
+	cfg.DNSConfig.Certificates.Enabled = true
+	cfg.DNSConfig.Challenge.ProviderSettings = map[string]any{
+		"name":        "embedded",
+		"listen_addr": addr,
+		"nameserver":  "ns1.example.com",
+	}
+
+	return cfg
+}
+
+// TestServeEmbeddedDNS: the DNS server answers while Serve runs, from the
+// provider the challenges are published through, and stops with it.
+func TestServeEmbeddedDNS(t *testing.T) {
+	checkResources(t)
+
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))
+	cfg := embeddedDNSConfig(t, addr)
+
+	app, stop := startServe(t, cfg)
+
+	const name = "_acme-challenge.laptop.ts.example.com."
+
+	// The default propagation timeout would look the zone up on public
+	// resolvers and fail.
+	require.Positive(t, cfg.DNSConfig.Challenge.PropagationTimeout)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	require.NoError(t, app.challenges.Present(ctx, 1, name, "value"))
+
+	for _, network := range []string{"udp", "tcp"} {
+		client := miekgdns.Client{Net: network}
+
+		res, _, err := client.ExchangeContext(
+			ctx,
+			new(miekgdns.Msg).SetQuestion(name, miekgdns.TypeTXT),
+			addr,
+		)
+		require.NoError(t, err)
+		require.Len(t, res.Answer, 1, network)
+		assert.Contains(t, res.Answer[0].String(), `"value"`)
+	}
+
+	removed := logged(t, "removing ACME challenge record")
+
+	require.NoError(t, stop())
+
+	// Logged when the provider refuses a delete, as it does once stopped.
+	select {
+	case <-removed:
+		t.Error("the DNS server stopped before its records were removed")
+	default:
+	}
+
+	// Its address binds again.
+	udp, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp", addr)
+	require.NoError(t, err)
+	require.NoError(t, udp.Close())
+}
+
+// TestServeReturnsDNSBindError: a taken DNS address, on UDP or TCP, stops
+// startup with an error naming the setting.
+func TestServeReturnsDNSBindError(t *testing.T) {
+	udp, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	defer udp.Close()
+
+	tcp, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	defer tcp.Close()
+
+	for network, addr := range map[string]net.Addr{
+		"udp": udp.LocalAddr(),
+		"tcp": tcp.Addr(),
+	} {
+		t.Run(network, func(t *testing.T) {
+			checkResources(t)
+
+			cfg := embeddedDNSConfig(t, addr.String())
+
+			app, err := NewHeadscale(t.Context(), cfg)
+			require.NoError(t, err, "building the server binds nothing")
+
+			err = app.Serve(t.Context())
+			require.ErrorIs(t, err, syscall.EADDRINUSE)
+
+			var bindErr *types.ListenerBindError
+			require.ErrorAs(t, err, &bindErr)
+			assert.Equal(t, "dns.challenge.provider.listen_addr", bindErr.YAMLKey)
+			assert.Zero(t, openFiles(t, cfg.Database.Sqlite.Path), "database still open")
+		})
+	}
+}
+
+// TestServeRefusesANameserverFromAFileInTheZone: a check leaves the file
+// unread, so only startup can tell.
+func TestServeRefusesANameserverFromAFileInTheZone(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "nameserver")
+	require.NoError(t, os.WriteFile(file, []byte("ns.ts.example.com\n"), 0o600))
+
+	cfg := embeddedDNSConfig(t, "127.0.0.1:"+strconv.Itoa(freePort(t)))
+	cfg.DNSConfig.Challenge.ProviderSettings["nameserver"] = "file:" + file
+
+	app, err := NewHeadscale(t.Context(), cfg)
+	require.NoError(t, err)
+	require.ErrorContains(t, app.Serve(t.Context()), "nameserver")
 }

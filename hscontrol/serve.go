@@ -128,6 +128,14 @@ func (h *Headscale) Serve(ctx context.Context) (err error) {
 	// stops what started, in reverse. State closes last.
 	defer h.closeState(ctx)
 	defer h.closeOIDC()
+
+	// Before closeChallenges, which deletes records from it.
+	dnsFailed, stopDNS, err := h.startEmbeddedDNS(ctx)
+	if err != nil {
+		return err
+	}
+	defer stopDNS()
+
 	defer h.closeChallenges(ctx)
 
 	capver.CanOldCodeBeCleanedUp()
@@ -177,6 +185,17 @@ func (h *Headscale) Serve(ctx context.Context) (err error) {
 			err = werr
 		}
 	}()
+
+	if dnsFailed != nil {
+		errorGroup.Go(func() error {
+			select {
+			case err := <-dnsFailed:
+				return fmt.Errorf("embedded DNS server: %w", err)
+			case <-ctx.Done():
+				return nil
+			}
+		})
+	}
 
 	drain, releaseDrain := drainDeadline(ctx)
 	defer releaseDrain()
@@ -609,6 +628,42 @@ func (h *Headscale) startTLS(ctx context.Context) (*tlsBundle, func(), error) {
 			bundle.Stop()
 		}
 	}), nil
+}
+
+// startEmbeddedDNS serves dns.base_domain when the embedded provider answers
+// the challenges of node certificates. failed is nil otherwise.
+func (h *Headscale) startEmbeddedDNS(
+	ctx context.Context,
+) (failed <-chan error, stop func(), err error) {
+	embedded, ok := h.cfg.DNSProvider().(*dns.Embedded)
+	if !ok || h.challenges == nil {
+		return nil, func() {}, nil
+	}
+
+	zone := h.cfg.DNSConfig.BaseDomain
+
+	// Validate did not see a nameserver read from a file.
+	err = embedded.CheckNameserver(zone)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dns.challenge.provider: %w", err)
+	}
+
+	failed, stopServer, err := embedded.Start(ctx, zone)
+	if err != nil {
+		return nil, nil, &types.ListenerBindError{
+			Listener: "embedded DNS",
+			YAMLKey:  "dns.challenge.provider.listen_addr",
+			Addr:     embedded.Addr(),
+			Err:      err,
+		}
+	}
+
+	return failed, func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer cancel()
+
+		stopServer(ctx)
+	}, nil
 }
 
 // closeChallenges removes the ACME challenge records still pending, for at

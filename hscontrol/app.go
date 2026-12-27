@@ -201,11 +201,19 @@ func NewHeadscale(ctx context.Context, cfg *types.Config) (_ *Headscale, err err
 	}
 
 	if cfg.DNSConfig.Certificates.Enabled {
+		propagationTimeout := cfg.DNSConfig.Challenge.PropagationTimeout
+		// The embedded server serves a value once it is stored. Checking that
+		// from here asks for its public address, which often cannot be reached
+		// from behind the same NAT, and would fail a working setup.
+		if _, ok := provider.(*dns.Embedded); ok {
+			propagationTimeout = 0
+		}
+
 		app.challenges = dns.NewChallenges(
 			provider,
 			cfg.DNSConfig.CertificateZone(),
 			cfg.DNSConfig.Challenge.ResolverAddrs(),
-			cfg.DNSConfig.Challenge.PropagationTimeout,
+			propagationTimeout,
 		)
 	}
 
