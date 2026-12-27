@@ -1208,6 +1208,16 @@ func Warnings(c *types.Config) []string {
 		)
 	}
 
+	// Only node certificates use the embedded server, so it does not run
+	// without them.
+	if !c.DNSConfig.Certificates.Enabled &&
+		strings.EqualFold(c.DNSConfig.Challenge.ProviderName(), "embedded") {
+		warnings = append(
+			warnings,
+			"Warning: dns.challenge.provider is embedded, but dns.certificates.enabled is false: the embedded DNS server does not start and nodes cannot get certificates",
+		)
+	}
+
 	warnings = append(
 		warnings,
 		dns.ExtraRecordWarnings("dns.extra_records", c.DNSConfig.ExtraRecords)...)

@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/libdns/cloudflare"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/types/key"
 )
@@ -598,4 +600,37 @@ dns:
 
 	_, err = l.Config.DNSConfig.Challenge.NewProvider(keepSecret)
 	require.NoError(t, err)
+}
+
+// TestWarnEmbeddedDNSWithoutCertificates: the embedded DNS provider alone
+// starts nothing, which is not an error, so it is said.
+func TestWarnEmbeddedDNSWithoutCertificates(t *testing.T) {
+	const want = "the embedded DNS server does not start"
+
+	for _, tt := range []struct {
+		name     string
+		provider string
+		enabled  bool
+		want     bool
+	}{
+		{name: "certificates off", provider: "embedded", want: true},
+		{name: "name in another case", provider: "Embedded", want: true},
+		{name: "certificates on", provider: "embedded", enabled: true},
+		{name: "another provider", provider: "cloudflare"},
+		{name: "no provider"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var cfg types.Config
+
+			cfg.DNSConfig.Certificates.Enabled = tt.enabled
+			if tt.provider != "" {
+				cfg.DNSConfig.Challenge.ProviderSettings = map[string]any{
+					"name": tt.provider,
+				}
+			}
+
+			got := strings.Join(Warnings(&cfg), "\n")
+			assert.Equal(t, tt.want, strings.Contains(got, want), got)
+		})
+	}
 }
