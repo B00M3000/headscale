@@ -228,6 +228,66 @@ export HEADSCALE_DNS_CHALLENGE_PROVIDER_API_KEY=file:/run/secrets/gigahost-api-k
 Use `HEADSCALE_DNS_CHALLENGE_PROVIDER` to pass the whole provider as a JSON object. The `config` of `acmedns` is an
 object: set it there, or point `HEADSCALE_DNS_CHALLENGE_PROVIDER_CONFIG` to a JSON file with `file:<path>`.
 
+### Embedded DNS server
+
+The `embedded` provider needs no DNS host and no credentials. Headscale answers for `dns.base_domain` itself, and serves
+the challenge records of [node certificates](serve.md) from memory:
+
+```yaml title="config.yaml"
+dns:
+  magic_dns: true
+  base_domain: ts.example.com
+  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      listen_addr: ":53"
+      nameserver: ns1.example.com
+```
+
+- `nameserver` is the public name of the Headscale server. It is required and must be outside `dns.base_domain`:
+  Headscale does not serve its address, so nobody could look up a name inside.
+- `listen_addr` is the UDP and TCP address of the DNS server. The default is `:53`.
+
+1. In the parent zone, here `example.com`, delegate `dns.base_domain` to the nameserver and give the nameserver the
+   public address of the Headscale server. Do not add a DS record, as the answers are not signed with DNSSEC:
+
+    ```text
+    ts.example.com.   NS  ns1.example.com.
+    ns1.example.com.  A   203.0.113.10
+    ```
+
+1. Allow UDP and TCP port 53 from the internet to the Headscale server. Resolvers only use port 53. If Headscale listens
+   on another port, forward port 53 to it.
+
+1. Restart Headscale, then check from a machine outside of the tailnet that the delegation works. The answer is the
+   configured `nameserver`:
+
+    ```console
+    $ dig +short NS ts.example.com @9.9.9.9
+    ns1.example.com.
+    ```
+
+!!! warning "Limitations"
+
+    - Only Headscale answers for `dns.base_domain` on the internet, and it only knows the challenge records. Any other
+      public record at or below that domain stops working once it is delegated, so use a domain for the tailnet alone.
+      Inside of the tailnet, [MagicDNS](https://tailscale.com/docs/features/magicdns) answers as usual.
+    - It cannot be used for Headscale's own [TLS certificate](tls.md). Headscale refuses to start with
+      `tls.acme.challenge_type: DNS-01`; use `HTTP-01` or `TLS-ALPN-01` for it.
+    - `dns.certificates.zone` must be unset, or the same as `dns.base_domain`.
+    - `dns.challenge.propagation_timeout` and `dns.challenge.resolvers` have no effect. A record is visible as soon as
+      Headscale has it.
+
+!!! tip "Port 53"
+
+    - Another DNS server on the same host, such as systemd-resolved, may already use port 53 on a loopback address. Set
+      `listen_addr` to the address of the public network interface, for example `203.0.113.10:53`.
+    - A port below 1024 needs root or `CAP_NET_BIND_SERVICE`. The systemd unit of the Headscale packages grants it. The
+      NixOS module only does for the port in `listen_addr` of Headscale itself; add `"CAP_NET_BIND_SERVICE"` to both
+      `systemd.services.headscale.serviceConfig.AmbientCapabilities` and `CapabilityBoundingSet`.
+
 ### acme-dns
 
 [acme-dns](https://github.com/joohoi/acme-dns) serves challenge records from its own zone. Each certificate name needs
