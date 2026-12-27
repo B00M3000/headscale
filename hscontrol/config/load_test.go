@@ -93,6 +93,15 @@ func TestConfigSource(t *testing.T) {
 			errs: []string{"dns_config", "removed", "dns"},
 		},
 		{
+			name: "removed https_certs of the fork",
+			file: "dns:\n  https_certs:\n    enabled: true\n    listen_addr: :53\n",
+			errs: []string{
+				"dns.https_certs was removed",
+				"dns.certificates.enabled: true",
+				"dns.challenge.provider with name: embedded",
+			},
+		},
+		{
 			name: "all problems collected",
 			file: "grpc_listen_addr: x\nbogus: 1\n",
 			errs: []string{"grpc_listen_addr", "bogus"},
@@ -316,6 +325,17 @@ func TestConfigSource(t *testing.T) {
 			warns: []string{
 				"variable HEADSCALE_DNS_CONFIG_MAGIC_DNS was removed in 0.30; use HEADSCALE_DNS_MAGIC_DNS",
 				"variable HEADSCALE_DNS_CONFIG_NAMESERVERS was removed in 0.30; use HEADSCALE_DNS_NAMESERVERS_GLOBAL",
+			},
+		},
+		{
+			name: "removed https_certs env warns",
+			env: []string{
+				"HEADSCALE_DNS_HTTPS_CERTS_ENABLED=true",
+				"HEADSCALE_DNS_HTTPS_CERTS_NAMESERVER=ns1.example.com",
+			},
+			warns: []string{
+				"variable HEADSCALE_DNS_HTTPS_CERTS_ENABLED was removed in 0.30; use HEADSCALE_DNS_CERTIFICATES_ENABLED",
+				"variable HEADSCALE_DNS_HTTPS_CERTS_NAMESERVER was removed in 0.30; set nameserver in dns.challenge.provider",
 			},
 		},
 		{
@@ -4073,6 +4093,102 @@ tls:
     propagation_timeout: -1s
 `,
 			wantErr: "dns.challenge.propagation_timeout must not be negative",
+		},
+		{
+			name: "embedded",
+			yaml: base + `  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      nameserver: ns1.example.com
+`,
+			wantZone:     "ts.example.com",
+			wantProvider: "*dns.Embedded",
+		},
+		{
+			name: "embedded from env",
+			yaml: base,
+			env: map[string]string{
+				"HEADSCALE_DNS_CERTIFICATES_ENABLED":           "true",
+				"HEADSCALE_DNS_CHALLENGE_PROVIDER_NAME":        "embedded",
+				"HEADSCALE_DNS_CHALLENGE_PROVIDER_LISTEN_ADDR": "203.0.113.10:53",
+				"HEADSCALE_DNS_CHALLENGE_PROVIDER_NAMESERVER":  "ns1.example.com",
+			},
+			wantZone:     "ts.example.com",
+			wantProvider: "*dns.Embedded",
+		},
+		{
+			name: "embedded without nameserver",
+			yaml: base + `  challenge:
+    provider:
+      name: embedded
+`,
+			wantErr: "embedded: missing nameserver",
+		},
+		{
+			name: "embedded nameserver below base_domain",
+			yaml: base + `  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      nameserver: ns.ts.example.com
+`,
+			wantErr: "dns.challenge.provider.nameserver must be outside dns.base_domain",
+		},
+		{
+			name: "embedded nameserver is base_domain",
+			yaml: base + `  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      nameserver: TS.example.com.
+`,
+			wantErr: "dns.challenge.provider.nameserver must be outside dns.base_domain",
+		},
+		{
+			name: "embedded with a zone above base_domain",
+			yaml: base + `  certificates:
+    enabled: true
+    zone: example.com
+  challenge:
+    provider:
+      name: embedded
+      nameserver: ns1.example.com
+`,
+			wantErr: "dns.certificates.zone must be dns.base_domain with the embedded",
+		},
+		{
+			name: "embedded for headscale's own certificate",
+			yaml: base + `  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      nameserver: ns1.example.com
+tls:
+  acme:
+    hostname: headscale.example.com
+    challenge_type: DNS-01
+`,
+			wantErr: "tls.acme cannot use DNS-01 with the embedded DNS provider",
+		},
+		{
+			name: "embedded next to HTTP-01 for headscale's own certificate",
+			yaml: base + `  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      nameserver: ns1.example.com
+tls:
+  acme:
+    hostname: headscale.example.com
+`,
+			wantZone:     "ts.example.com",
+			wantProvider: "*dns.Embedded",
 		},
 	}
 

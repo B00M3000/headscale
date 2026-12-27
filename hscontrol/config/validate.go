@@ -1075,6 +1075,8 @@ func validatePrefixes(c *types.Config, v *configValidator) {
 func validateDNSProvider(c *types.Config, v *configValidator) {
 	ch := c.DNSConfig.Challenge
 	if ch.Provider != nil {
+		validateEmbeddedDNS(c, ch.Provider, v)
+
 		return
 	}
 
@@ -1110,6 +1112,8 @@ func validateDNSProvider(c *types.Config, v *configValidator) {
 	}
 
 	if err == nil {
+		validateEmbeddedDNS(c, provider, v)
+
 		return
 	}
 
@@ -1130,6 +1134,63 @@ func validateDNSProvider(c *types.Config, v *configValidator) {
 		See:     dnsDocsURL,
 		Cause:   err,
 	})
+}
+
+// validateEmbeddedDNS records ConfigErrors for challenges the embedded DNS
+// server cannot answer. It serves dns.base_domain and nothing else, to
+// anyone but clients, for which MagicDNS takes that domain over.
+func validateEmbeddedDNS(c *types.Config, provider dns.Provider, v *configValidator) {
+	embedded, ok := provider.(*dns.Embedded)
+	if !ok {
+		return
+	}
+
+	// Outside dns.base_domain the challenge cannot be answered. Inside it,
+	// clients could not reach a server by that name.
+	if acme := c.TLS.ACME; acme.Hostname != "" &&
+		acme.ChallengeType == types.DNS01ChallengeType {
+		v.Add(&types.ConfigError{
+			Reason: "tls.acme cannot use DNS-01 with the embedded DNS provider",
+			Current: []types.KV{
+				{Key: "tls.acme.hostname", Value: acme.Hostname},
+				{Key: "tls.acme.challenge_type", Value: string(acme.ChallengeType)},
+				{Key: "dns.base_domain", Value: c.DNSConfig.BaseDomain},
+			},
+			Hint: "the embedded provider only serves node certificates below dns.base_domain; set tls.acme.challenge_type to HTTP-01 or TLS-ALPN-01",
+			See:  dnsDocsURL,
+		})
+	}
+
+	base := strings.TrimSuffix(c.DNSConfig.BaseDomain, ".")
+	// Without a name to serve, validateCertificates reports it.
+	if !c.DNSConfig.Certificates.Enabled || base == "" {
+		return
+	}
+
+	if zone := strings.TrimSuffix(c.DNSConfig.CertificateZone(), "."); zone != base {
+		v.Add(&types.ConfigError{
+			Reason: "dns.certificates.zone must be dns.base_domain with the embedded DNS provider",
+			Current: []types.KV{
+				{Key: "dns.certificates.zone", Value: zone},
+				{Key: "dns.base_domain", Value: base},
+			},
+			Hint: "remove dns.certificates.zone, and delegate dns.base_domain to dns.challenge.provider.nameserver",
+			See:  dnsDocsURL,
+		})
+	}
+
+	err := embedded.CheckNameserver(base)
+	if err != nil {
+		v.Add(&types.ConfigError{
+			Reason: "dns.challenge.provider.nameserver must be outside dns.base_domain",
+			// Not the nameserver, as any provider setting may be a credential.
+			Current: []types.KV{{Key: "dns.base_domain", Value: base}},
+			Detail:  err.Error(),
+			Hint:    "use a name in the parent zone, e.g. ns1.example.com for the base_domain ts.example.com, with an A record for this server's public address",
+			See:     dnsDocsURL,
+			Cause:   err,
+		})
+	}
 }
 
 // Warnings are advisories about c that do not stop headscale.

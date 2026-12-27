@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -555,4 +556,46 @@ func TestPolicyRefusal(t *testing.T) {
 	}`,
 		string(got),
 	)
+}
+
+// TestCheckBindsNoDNSPort: checking a configuration builds the embedded DNS
+// provider, but binds nothing. The address is taken, on UDP and TCP, so
+// binding it would fail.
+func TestCheckBindsNoDNSPort(t *testing.T) {
+	udp, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	defer udp.Close()
+
+	addr := udp.LocalAddr().String()
+
+	tcp, err := new(net.ListenConfig).Listen(t.Context(), "tcp", addr)
+	require.NoError(t, err)
+
+	defer tcp.Close()
+
+	file := write(
+		t,
+		filepath.Join(t.TempDir(), "config.yaml"),
+		`server_url: https://headscale.example.com
+dns:
+  magic_dns: true
+  base_domain: ts.example.com
+  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      listen_addr: `+addr+`
+      nameserver: ns1.example.com
+`,
+	)
+
+	l, err := Load(file, true, nil)
+	require.NoError(t, err)
+	require.NoError(t, Validate(l.Config))
+	require.NotEmpty(t, Files(l.Config))
+
+	_, err = l.Config.DNSConfig.Challenge.NewProvider(keepSecret)
+	require.NoError(t, err)
 }

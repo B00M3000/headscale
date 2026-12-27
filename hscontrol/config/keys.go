@@ -223,6 +223,31 @@ var removedKeys = []removedKey{
 		New:   "dns.nameservers.split",
 		Since: "0.30",
 	},
+	// The fork's certificates before 0.30.
+	{
+		Old:   "dns.https_certs",
+		New:   "dns.certificates dns.challenge.provider",
+		Since: "0.30",
+		Hint: "set dns.certificates.enabled: true, and move listen_addr and nameserver to dns.challenge.provider with name: embedded; " +
+			"nameserver is now required and must be outside dns.base_domain",
+	},
+	{
+		Old:   "dns.https_certs.enabled",
+		New:   "dns.certificates.enabled",
+		Since: "0.30",
+	},
+	{
+		Old:   "dns.https_certs.listen_addr",
+		New:   "dns.challenge.provider",
+		Since: "0.30",
+		Hint:  "set listen_addr in dns.challenge.provider, next to name: embedded",
+	},
+	{
+		Old:   "dns.https_certs.nameserver",
+		New:   "dns.challenge.provider",
+		Since: "0.30",
+		Hint:  "set nameserver in dns.challenge.provider, next to name: embedded; it must be outside dns.base_domain",
+	},
 	{
 		Old:   "oidc.strip_email_domain",
 		Since: "0.26",

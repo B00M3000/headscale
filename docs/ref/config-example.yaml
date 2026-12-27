@@ -385,9 +385,11 @@ dns:
     # other keys are its settings. Keys are lowercased on load, at every depth;
     # two that differ only in case are an error. Any setting may be
     # `file:<path>` to read it from a file; a non-string one, such as acme-dns
-    # `config`, is the JSON in it. `headscale generate config --running` and
-    # `/debug/config` show `name` and `file:` references; every other setting is
-    # `<redacted>`, as any may be a credential. See [DNS-01 challenge
+    # `config`, is the JSON in it. `embedded` needs no DNS host: headscale
+    # answers for `dns.base_domain` itself, once that domain is delegated to it.
+    # `headscale generate config --running` and `/debug/config` show `name` and
+    # `file:` references; every other setting is `<redacted>`, as any may be a
+    # credential. See [DNS-01 challenge
     # provider](https://headscale.net/stable/ref/dns/#dns-01-challenge-provider)
     # to set a provider up, acme-dns included, and to set it from environment
     # variables.

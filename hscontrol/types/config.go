@@ -433,6 +433,8 @@ type DNSChallengeConfig struct {
 	// lowercased on load, at every depth; two that differ only in case
 	// are an error. Any setting may be `file:<path>` to read it from a
 	// file; a non-string one, such as acme-dns `config`, is the JSON in it.
+	// `embedded` needs no DNS host: headscale answers for
+	// `dns.base_domain` itself, once that domain is delegated to it.
 	// `headscale generate config --running` and `/debug/config`
 	// show `name` and `file:` references; every other setting is
 	// `<redacted>`, as any may be a credential. See
