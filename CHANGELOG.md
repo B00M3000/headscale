@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## Unreleased (fork, based on 0.30.0-beta.1)
+## 0.30.0-beta.1-fork.1 (202x-xx-xx)
 
 **Minimum supported Tailscale client version: v1.86.0**
 
