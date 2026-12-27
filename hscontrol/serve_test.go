@@ -1118,6 +1118,9 @@ func TestServeEmbeddedDNS(t *testing.T) {
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))
 	cfg := embeddedDNSConfig(t, addr)
 
+	// Before Serve, whose goroutines read the logger this replaces.
+	removed := logged(t, "removing ACME challenge record")
+
 	app, stop := startServe(t, cfg)
 
 	const name = "_acme-challenge.laptop.ts.example.com."
@@ -1143,8 +1146,6 @@ func TestServeEmbeddedDNS(t *testing.T) {
 		require.Len(t, res.Answer, 1, network)
 		assert.Contains(t, res.Answer[0].String(), `"value"`)
 	}
-
-	removed := logged(t, "removing ACME challenge record")
 
 	require.NoError(t, stop())
 
