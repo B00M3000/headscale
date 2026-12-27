@@ -33,6 +33,11 @@ workflows:
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
+    '.github/workflows/fork-release.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'docker/login-action@v4.8.0'
+        - 'mic92/hestia@v3.1.0'
+        - 'nixos/nix-installer-action@v1.1.1'
     '.github/workflows/gc.yml':
         - 'actions/checkout@v7.0.1'
         - 'mic92/hestia@v3.1.0'
