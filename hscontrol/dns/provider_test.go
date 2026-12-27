@@ -498,6 +498,48 @@ func TestNewProvider(t *testing.T) {
 			wantErr: ErrProviderConfig,
 		},
 		{
+			name:     "embedded",
+			provider: "embedded",
+			settings: map[string]any{
+				"listen_addr": "203.0.113.10:53",
+				"nameserver":  "ns1.example.com.",
+			},
+			want: &Embedded{
+				ListenAddr: "203.0.113.10:53",
+				Nameserver: "ns1.example.com.",
+			},
+		},
+		{
+			name:     "embedded with an address as nameserver",
+			provider: "embedded",
+			settings: map[string]any{"nameserver": "203.0.113.10"},
+			wantErr:  errEmbeddedNameserver,
+		},
+		{
+			name:     "embedded with a URL as nameserver",
+			provider: "embedded",
+			settings: map[string]any{"nameserver": "https://ns1.example.com"},
+			wantErr:  errEmbeddedNameserver,
+		},
+		{
+			name:     "embedded without a port",
+			provider: "embedded",
+			settings: map[string]any{
+				"listen_addr": "203.0.113.10",
+				"nameserver":  "ns1.example.com",
+			},
+			wantErr: errEmbeddedListenAddr,
+		},
+		{
+			name:     "embedded with only a port",
+			provider: "embedded",
+			settings: map[string]any{
+				"listen_addr": 53,
+				"nameserver":  "ns1.example.com",
+			},
+			wantErr: errEmbeddedListenAddr,
+		},
+		{
 			name:     "only a name",
 			provider: "gigahost",
 			settings: map[string]any{"name": "gigahost"},

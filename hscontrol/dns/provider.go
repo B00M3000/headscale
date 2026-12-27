@@ -78,6 +78,11 @@ var providers = map[string]struct {
 		build:    func() Provider { return new(digitalocean.Provider) },
 		required: []string{"auth_token"},
 	},
+	// Headscale serves the records itself.
+	"embedded": {
+		build:    func() Provider { return new(Embedded) },
+		required: []string{"nameserver"},
+	},
 	"gigahost": {
 		build:    func() Provider { return new(gigahost.Provider) },
 		required: []string{"api_key"},
