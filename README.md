@@ -1,3 +1,47 @@
+# Headscale fork: HTTPS certificates without a DNS host
+
+**This is an unofficial fork of [juanfont/headscale](https://github.com/juanfont/headscale).**
+It follows upstream's releases and adds one feature: an embedded DNS server that
+lets the nodes of your tailnet get HTTPS certificates.
+
+`tailscale cert` and HTTPS with `tailscale serve` need a public DNS record for
+every certificate. Upstream writes these records through the API of a DNS provider.
+In this fork, Headscale can answer for them itself:
+
+- You need no API access to a DNS host, and store no DNS credentials on the server.
+- You need a domain for the tailnet alone, delegated to your Headscale server, and
+  port 53 (UDP and TCP) open to it from the internet.
+
+```yaml
+dns:
+  base_domain: ts.example.com
+  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: embedded
+      nameserver: ns1.example.com
+```
+
+This is the configuration for 0.30. The 0.29 releases of this fork use other keys.
+
+- [Set up the embedded DNS server](./docs/ref/dns.md#embedded-dns-server)
+- [Upgrade this fork from 0.29 to 0.30](./docs/setup/upgrade-fork-0.30.md)
+- [What changed in this fork](./CHANGELOG.md)
+
+**Container images** are at
+[`ghcr.io/b00m3000/headscale`](https://github.com/B00M3000/headscale/pkgs/container/headscale).
+Tags are the upstream version with `-fork.N` added, such as `v0.29.9-fork.1`. `latest`
+is the newest stable release, never a pre-release. The `main` branch can be ahead of it.
+
+Upstream's maintainers do not support this fork. Please do not report problems with
+the embedded DNS server or these images to them.
+
+The rest of this page is upstream's README. Its links, chat and builds are those of
+upstream.
+
+---
+
 ![headscale logo](./docs/assets/logo/headscale3_header_stacked_left.png)
 
 ![ci](https://github.com/juanfont/headscale/actions/workflows/test.yml/badge.svg)
