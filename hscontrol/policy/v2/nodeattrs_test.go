@@ -1,17 +1,21 @@
 package v2
 
 import (
+	"bytes"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 )
 
 // nodeAttrsTestUsers returns a minimal user set: two passkey-style users on
@@ -19,8 +23,8 @@ import (
 // resolution is exercised across both.
 func nodeAttrsTestUsers() types.Users {
 	return types.Users{
-		{Model: gorm.Model{ID: 1}, Name: "alice", Email: "alice@example.com"},
-		{Model: gorm.Model{ID: 2}, Name: "bob", Email: "bob@example.org"},
+		{ID: 1, Name: "alice", Email: "alice@example.com"},
+		{ID: 2, Name: "bob", Email: "bob@example.org"},
 	}
 }
 
@@ -82,7 +86,7 @@ const nodeAttrsTagOwners = `"tag:server": ["alice@example.com"],
 func TestNodeAttrsCompile(t *testing.T) {
 	t.Parallel()
 
-	capMap := func(c tailcfg.NodeCapability) tailcfg.NodeCapMap {
+	capMap := func(c nodecap.Cap) tailcfg.NodeCapMap {
 		return tailcfg.NodeCapMap{c: nil}
 	}
 
@@ -105,18 +109,18 @@ func TestNodeAttrsCompile(t *testing.T) {
 			name:  "wildcard target hits every node",
 			extra: `"nodeAttrs": [{"target": ["*"], "attr": ["randomize-client-port"]}]`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
-				1: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				2: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				3: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				4: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				5: capMap(tailcfg.NodeAttrRandomizeClientPort),
+				1: capMap(nodecap.RandomizeClientPort),
+				2: capMap(nodecap.RandomizeClientPort),
+				3: capMap(nodecap.RandomizeClientPort),
+				4: capMap(nodecap.RandomizeClientPort),
+				5: capMap(nodecap.RandomizeClientPort),
 			},
 		},
 		{
 			name:  "user target hits only that user's untagged nodes",
 			extra: `"nodeAttrs": [{"target": ["alice@example.com"], "attr": ["randomize-client-port"]}]`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
-				1: capMap(tailcfg.NodeAttrRandomizeClientPort),
+				1: capMap(nodecap.RandomizeClientPort),
 			},
 		},
 		{
@@ -124,8 +128,8 @@ func TestNodeAttrsCompile(t *testing.T) {
 			extra: `"nodeAttrs": [{"target": ["tag:server"], "attr": ["drive:share", "drive:access"]}]`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
 				3: {
-					tailcfg.NodeAttrsTaildriveShare:  nil,
-					tailcfg.NodeAttrsTaildriveAccess: nil,
+					nodecap.TaildriveShare:  nil,
+					nodecap.TaildriveAccess: nil,
 				},
 			},
 		},
@@ -133,17 +137,17 @@ func TestNodeAttrsCompile(t *testing.T) {
 			name:  "autogroup:member hits untagged nodes only",
 			extra: `"nodeAttrs": [{"target": ["autogroup:member"], "attr": ["randomize-client-port"]}]`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
-				1: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				2: capMap(tailcfg.NodeAttrRandomizeClientPort),
+				1: capMap(nodecap.RandomizeClientPort),
+				2: capMap(nodecap.RandomizeClientPort),
 			},
 		},
 		{
 			name:  "autogroup:tagged hits tagged nodes only",
 			extra: `"nodeAttrs": [{"target": ["autogroup:tagged"], "attr": ["disable-captive-portal-detection"]}]`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
-				3: capMap(tailcfg.NodeAttrDisableCaptivePortalDetection),
-				4: capMap(tailcfg.NodeAttrDisableCaptivePortalDetection),
-				5: capMap(tailcfg.NodeAttrDisableCaptivePortalDetection),
+				3: capMap(nodecap.DisableCaptivePortalDetection),
+				4: capMap(nodecap.DisableCaptivePortalDetection),
+				5: capMap(nodecap.DisableCaptivePortalDetection),
 			},
 		},
 		{
@@ -153,14 +157,14 @@ func TestNodeAttrsCompile(t *testing.T) {
 				{"target": ["tag:server"], "attr": ["drive:share"]}
 			]`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
-				1: capMap(tailcfg.NodeAttrsTaildriveAccess),
-				2: capMap(tailcfg.NodeAttrsTaildriveAccess),
+				1: capMap(nodecap.TaildriveAccess),
+				2: capMap(nodecap.TaildriveAccess),
 				3: {
-					tailcfg.NodeAttrsTaildriveAccess: nil,
-					tailcfg.NodeAttrsTaildriveShare:  nil,
+					nodecap.TaildriveAccess: nil,
+					nodecap.TaildriveShare:  nil,
 				},
-				4: capMap(tailcfg.NodeAttrsTaildriveAccess),
-				5: capMap(tailcfg.NodeAttrsTaildriveAccess),
+				4: capMap(nodecap.TaildriveAccess),
+				5: capMap(nodecap.TaildriveAccess),
 			},
 		},
 		{
@@ -172,11 +176,11 @@ func TestNodeAttrsCompile(t *testing.T) {
 			name:  "top-level randomizeClientPort stamps every node",
 			extra: `"randomizeClientPort": true`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
-				1: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				2: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				3: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				4: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				5: capMap(tailcfg.NodeAttrRandomizeClientPort),
+				1: capMap(nodecap.RandomizeClientPort),
+				2: capMap(nodecap.RandomizeClientPort),
+				3: capMap(nodecap.RandomizeClientPort),
+				4: capMap(nodecap.RandomizeClientPort),
+				5: capMap(nodecap.RandomizeClientPort),
 			},
 		},
 		{
@@ -184,14 +188,14 @@ func TestNodeAttrsCompile(t *testing.T) {
 			extra: `"randomizeClientPort": true,
 				"nodeAttrs": [{"target": ["tag:server"], "attr": ["disable-captive-portal-detection"]}]`,
 			want: map[types.NodeID]tailcfg.NodeCapMap{
-				1: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				2: capMap(tailcfg.NodeAttrRandomizeClientPort),
+				1: capMap(nodecap.RandomizeClientPort),
+				2: capMap(nodecap.RandomizeClientPort),
 				3: {
-					tailcfg.NodeAttrRandomizeClientPort:           nil,
-					tailcfg.NodeAttrDisableCaptivePortalDetection: nil,
+					nodecap.RandomizeClientPort:           nil,
+					nodecap.DisableCaptivePortalDetection: nil,
 				},
-				4: capMap(tailcfg.NodeAttrRandomizeClientPort),
-				5: capMap(tailcfg.NodeAttrRandomizeClientPort),
+				4: capMap(nodecap.RandomizeClientPort),
+				5: capMap(nodecap.RandomizeClientPort),
 			},
 		},
 	}
@@ -288,12 +292,35 @@ func TestNodeAttrsIPPoolValidator(t *testing.T) {
 		prefix  string
 		wantErr error
 	}{
-		{name: "in cgnat", prefix: "100.81.0.0/16"},
-		{name: "outside cgnat", prefix: "10.0.0.0/8", wantErr: ErrNodeAttrsIPPoolOutOfRange},
-		{name: "less specific than cgnat", prefix: "100.0.0.0/8", wantErr: ErrNodeAttrsIPPoolOutOfRange},
-		{name: "whole cgnat overlaps reserved", prefix: "100.64.0.0/10", wantErr: ErrNodeAttrsIPPoolReserved},
-		{name: "overlaps quad100", prefix: "100.100.100.0/24", wantErr: ErrNodeAttrsIPPoolReserved},
-		{name: "overlaps ipn", prefix: "100.115.92.0/24", wantErr: ErrNodeAttrsIPPoolReserved},
+		{
+			name:   "in cgnat",
+			prefix: "100.81.0.0/16",
+		},
+		{
+			name:    "outside cgnat",
+			prefix:  "10.0.0.0/8",
+			wantErr: ErrNodeAttrsIPPoolOutOfRange,
+		},
+		{
+			name:    "less specific than cgnat",
+			prefix:  "100.0.0.0/8",
+			wantErr: ErrNodeAttrsIPPoolOutOfRange,
+		},
+		{
+			name:    "whole cgnat overlaps reserved",
+			prefix:  "100.64.0.0/10",
+			wantErr: ErrNodeAttrsIPPoolReserved,
+		},
+		{
+			name:    "overlaps quad100",
+			prefix:  "100.100.100.0/24",
+			wantErr: ErrNodeAttrsIPPoolReserved,
+		},
+		{
+			name:    "overlaps ipn",
+			prefix:  "100.115.92.0/24",
+			wantErr: ErrNodeAttrsIPPoolReserved,
+		},
 	}
 
 	for _, tt := range tests {
@@ -332,8 +359,12 @@ func TestNodesWithChangedCapMap(t *testing.T) {
 
 	initial := pm.NodesWithChangedCapMap()
 	slices.Sort(initial)
-	assert.Equal(t, []types.NodeID{3}, initial,
-		"first build reports every node with a non-empty CapMap")
+	assert.Equal(
+		t,
+		[]types.NodeID{3},
+		initial,
+		"first build reports every node with a non-empty CapMap",
+	)
 
 	// Swap targets: server loses the attr, client and prod gain it.
 	policyB := `{
@@ -350,17 +381,65 @@ func TestNodesWithChangedCapMap(t *testing.T) {
 
 	delta := pm.NodesWithChangedCapMap()
 	slices.Sort(delta)
-	assert.Equal(t, []types.NodeID{3, 4, 5}, delta,
-		"server lost the cap, client and prod gained it -- diff is the symmetric difference")
+	assert.Equal(
+		t,
+		[]types.NodeID{3, 4, 5},
+		delta,
+		"server lost the cap, client and prod gained it -- diff is the symmetric difference",
+	)
 
-	assert.Empty(t, pm.NodesWithChangedCapMap(),
-		"NodesWithChangedCapMap drains its buffer on read")
+	assert.Empty(
+		t,
+		pm.NodesWithChangedCapMap(),
+		"NodesWithChangedCapMap drains its buffer on read",
+	)
 
 	// Reload the same bytes. updateLocked still runs, but no node's
 	// CapMap hash should change.
 	_, err = pm.SetPolicy([]byte(policyB))
 	require.NoError(t, err)
 
-	assert.Empty(t, pm.NodesWithChangedCapMap(),
-		"reloading the same policy must not produce CapMap diffs")
+	assert.Empty(
+		t,
+		pm.NodesWithChangedCapMap(),
+		"reloading the same policy must not produce CapMap diffs",
+	)
+}
+
+// TestMalformedNextDNSAttrWarnsOnceAtLoad pins that a nextdns: attr whose
+// profile the resolver skips still loads and stays in the CapMap, as on
+// Tailscale SaaS, and is logged once per policy load. Not parallel: it swaps
+// the global logger and level.
+func TestMalformedNextDNSAttrWarnsOnceAtLoad(t *testing.T) {
+	var buf bytes.Buffer
+
+	prev, prevLevel := log.Logger, zerolog.GlobalLevel()
+	log.Logger = zerolog.New(&buf)
+
+	zerolog.SetGlobalLevel(zerolog.WarnLevel)
+
+	t.Cleanup(func() {
+		log.Logger = prev
+
+		zerolog.SetGlobalLevel(prevLevel)
+	})
+
+	users := nodeAttrsTestUsers()
+	nodes := nodeAttrsTestNodes(users)
+
+	pol := []byte(`{
+		"tagOwners": {` + nodeAttrsTagOwners + `},
+		"nodeAttrs": [{"target": ["*"], "attr": ["nextdns:a/b?c", "nextdns:abc123"]}]
+	}`)
+
+	pm, err := NewPolicyManager(pol, users, nodes.ViewSlice())
+	require.NoError(t, err)
+
+	// The write path reloads the bytes it just set.
+	_, err = pm.SetPolicy(pol)
+	require.NoError(t, err)
+
+	assert.Contains(t, pm.NodeCapMap(1), nodecap.Cap("nextdns:a/b?c"))
+	assert.Equal(t, 1, strings.Count(buf.String(), "nextdns:a/b?c"), buf.String())
+	assert.NotContains(t, buf.String(), "nextdns:abc123")
 }

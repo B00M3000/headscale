@@ -76,13 +76,20 @@ func TestConnectDisconnectOrdinaryNodeNoRuntimeRecompute(t *testing.T) {
 		cs, epoch := s.Connect(nodeID)
 		require.NotZero(t, epoch, "Connect should return a session epoch")
 
-		assert.True(t, hasPeerPatch(cs),
-			"Connect should still emit a lightweight online peer patch")
+		assert.True(
+			t,
+			hasPeerPatch(cs),
+			"Connect should still emit a lightweight online peer patch",
+		)
 
 		reasons := runtimePeerComputationReasons(cs)
-		assert.Empty(t, reasons,
+		assert.Empty(
+			t,
+			reasons,
 			"ordinary node connect must not trigger a runtime peer recompute; "+
-				"got RequiresRuntimePeerComputation changes: %v", reasons)
+				"got RequiresRuntimePeerComputation changes: %v",
+			reasons,
+		)
 	})
 
 	t.Run("disconnect", func(t *testing.T) {
@@ -91,13 +98,20 @@ func TestConnectDisconnectOrdinaryNodeNoRuntimeRecompute(t *testing.T) {
 		_, epoch := s.Connect(nodeID)
 		cs := drainSessions(t, s, nodeID, epoch)
 
-		assert.True(t, hasPeerPatch(cs),
-			"Disconnect should still emit a lightweight offline peer patch")
+		assert.True(
+			t,
+			hasPeerPatch(cs),
+			"Disconnect should still emit a lightweight offline peer patch",
+		)
 
 		reasons := runtimePeerComputationReasons(cs)
-		assert.Empty(t, reasons,
+		assert.Empty(
+			t,
+			reasons,
 			"ordinary node disconnect must not trigger a runtime peer recompute; "+
-				"got RequiresRuntimePeerComputation changes: %v", reasons)
+				"got RequiresRuntimePeerComputation changes: %v",
+			reasons,
+		)
 	})
 }
 
@@ -120,16 +134,22 @@ func TestConnectDisconnectRelayTargetTriggersRecompute(t *testing.T) {
 		cs, epoch := s.Connect(nodeID)
 		require.NotZero(t, epoch)
 
-		assert.NotEmpty(t, runtimePeerComputationReasons(cs),
-			"relay-target node connect must trigger a runtime peer recompute")
+		assert.NotEmpty(
+			t,
+			runtimePeerComputationReasons(cs),
+			"relay-target node connect must trigger a runtime peer recompute",
+		)
 	})
 
 	t.Run("disconnect", func(t *testing.T) {
 		_, epoch := s.Connect(nodeID)
 		cs := drainSessions(t, s, nodeID, epoch)
 
-		assert.NotEmpty(t, runtimePeerComputationReasons(cs),
-			"relay-target node disconnect must trigger a runtime peer recompute")
+		assert.NotEmpty(
+			t,
+			runtimePeerComputationReasons(cs),
+			"relay-target node disconnect must trigger a runtime peer recompute",
+		)
 	})
 }
 
@@ -151,16 +171,22 @@ func TestConnectDisconnectSubnetRouterForcesRecompute(t *testing.T) {
 		cs, epoch := s.Connect(nodeID)
 		require.NotZero(t, epoch)
 
-		assert.True(t, forcesPeerRecompute(cs),
-			"subnet router connect must force a peer recompute")
+		assert.True(
+			t,
+			forcesPeerRecompute(cs),
+			"subnet router connect must force a peer recompute",
+		)
 	})
 
 	t.Run("disconnect", func(t *testing.T) {
 		_, epoch := s.Connect(nodeID)
 		cs := drainSessions(t, s, nodeID, epoch)
 
-		assert.True(t, forcesPeerRecompute(cs),
-			"subnet router disconnect must force a peer recompute")
+		assert.True(
+			t,
+			forcesPeerRecompute(cs),
+			"subnet router disconnect must force a peer recompute",
+		)
 	})
 }
 
@@ -184,14 +210,19 @@ func TestConnectDisconnectSubnetRouterEmitsPolicyChangeNotFull(t *testing.T) {
 	assertRecomputeNotFull := func(t *testing.T, cs []change.Change) {
 		t.Helper()
 
-		assert.NotEmpty(t, runtimePeerComputationReasons(cs),
-			"subnet router must still drive a runtime peer recompute")
-		assert.True(t, hasPeerPatch(cs),
-			"subnet router should still emit the lightweight online/offline patch")
+		assert.NotEmpty(
+			t,
+			runtimePeerComputationReasons(cs),
+			"subnet router must still drive a runtime peer recompute",
+		)
 
 		for _, c := range cs {
-			assert.Falsef(t, c.IsFull(),
-				"subnet router recompute must be a PolicyChange, not a full update: %q", c.Reason)
+			assert.Falsef(
+				t,
+				c.IsFull(),
+				"subnet router recompute must be a PolicyChange, not a full update: %q",
+				c.Reason,
+			)
 		}
 	}
 
@@ -200,6 +231,11 @@ func TestConnectDisconnectSubnetRouterEmitsPolicyChangeNotFull(t *testing.T) {
 		require.NotZero(t, epoch)
 
 		assertRecomputeNotFull(t, cs)
+		assert.True(
+			t,
+			hasPeerPatch(cs),
+			"subnet router should still emit the lightweight online patch",
+		)
 	})
 
 	t.Run("disconnect", func(t *testing.T) {
@@ -207,7 +243,46 @@ func TestConnectDisconnectSubnetRouterEmitsPolicyChangeNotFull(t *testing.T) {
 		cs := drainSessions(t, s, nodeID, epoch)
 
 		assertRecomputeNotFull(t, cs)
+		assert.False(
+			t,
+			hasPeerPatch(cs),
+			"the recompute carries the offline state, so one frame moves the routes",
+		)
 	})
+}
+
+// TestReconnectWhileOnlineAnnouncesNothing pins that a stream which comes
+// back while an earlier session still holds the node online, as in the
+// reconnect grace, tells peers nothing and recomputes nothing, as on Tailscale
+// SaaS; once the node went offline, the next connect announces it again.
+func TestReconnectWhileOnlineAnnouncesNothing(t *testing.T) {
+	_, s, nodeID := persistTestSetup(t)
+	t.Cleanup(func() { _ = s.Close() })
+
+	route := netip.MustParsePrefix("10.0.0.0/24")
+	_, ok := s.nodeStore.UpdateNode(nodeID, func(n *types.Node) {
+		n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{route}}
+		n.ApprovedRoutes = []netip.Prefix{route}
+	})
+	require.True(t, ok)
+
+	cs, first := s.Connect(nodeID)
+	require.True(t, forcesPeerRecompute(cs))
+
+	cs, second := s.Connect(nodeID)
+	assert.Empty(t, cs, "a reconnect while online must change nothing peers see")
+
+	cs, err := s.Disconnect(nodeID, first)
+	require.NoError(t, err)
+	require.Empty(t, cs)
+
+	cs, err = s.Disconnect(nodeID, second)
+	require.NoError(t, err)
+	require.True(t, forcesPeerRecompute(cs))
+
+	cs, _ = s.Connect(nodeID)
+	assert.True(t, hasPeerPatch(cs), "a node that went offline must be announced online")
+	assert.True(t, forcesPeerRecompute(cs))
 }
 
 // drainSessions releases poll sessions on nodeID until the node goes
@@ -215,7 +290,12 @@ func TestConnectDisconnectSubnetRouterEmitsPolicyChangeNotFull(t *testing.T) {
 // emits the offline notifications). Fails the test if the node is
 // still online after releasing as many sessions as Connect calls could
 // plausibly have acquired.
-func drainSessions(t *testing.T, s *State, nodeID types.NodeID, epoch uint64) []change.Change {
+func drainSessions(
+	t *testing.T,
+	s *State,
+	nodeID types.NodeID,
+	epoch uint64,
+) []change.Change {
 	t.Helper()
 
 	// Arbitrary upper bound: comfortably above the number of Connect
@@ -273,8 +353,12 @@ func TestDisconnectOutOfOrderSessionsCannotStrandNodeOnline(t *testing.T) {
 	assert.True(t, hasPeerPatch(cs), "final release must emit the offline peer patch")
 
 	for _, c := range cs {
-		assert.Empty(t, c.PeersChanged,
-			"disconnect must not fan out a whole-peer update, got %+v", c)
+		assert.Empty(
+			t,
+			c.PeersChanged,
+			"disconnect must not fan out a whole-peer update, got %+v",
+			c,
+		)
 	}
 
 	nv, ok = s.GetNodeByID(nodeID)
@@ -319,15 +403,65 @@ func TestExpiredNodeSessionAccounting(t *testing.T) {
 
 			node, _, err = s.SetNodeExpiry(id, expiry)
 			require.NoError(t, err)
-			require.True(t, node.IsOnline().Get(), "restoring a key with a live session restores online state")
+			require.True(
+				t,
+				node.IsOnline().Get(),
+				"restoring a key with a live session restores online state",
+			)
 			require.Equal(t, 1, node.ActiveSessions())
 
 			_, err = s.Disconnect(id, first)
 			require.NoError(t, err)
 			node, _, err = s.SetNodeExpiry(id, expiry)
 			require.NoError(t, err)
-			require.False(t, node.IsOnline().Get(), "restoring expiry cannot connect a disconnected node")
+			require.False(
+				t,
+				node.IsOnline().Get(),
+				"restoring expiry cannot connect a disconnected node",
+			)
 			require.Zero(t, node.ActiveSessions())
 		})
 	}
+}
+
+// TestBackfillNodeIPsKeepsLiveSessions guards the IP backfill against
+// replacing NodeStore nodes with their database rows, which drops the
+// runtime-only session count and strands a connected node offline.
+func TestBackfillNodeIPsKeepsLiveSessions(t *testing.T) {
+	dbPath, s, nodeID := persistTestSetup(t)
+	require.NoError(t, s.Close())
+
+	// Dropping the IPv6 prefix gives the backfill work to do.
+	cfg := persistTestConfig(dbPath)
+	cfg.Prefixes.V6 = nil
+
+	s, err := NewState(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	_, firstGen := s.Connect(nodeID)
+	s.Connect(nodeID)
+
+	// Connected nodes carry the Hostinfo of their first MapRequest.
+	s.nodeStore.UpdateNode(nodeID, func(n *types.Node) {
+		n.Hostinfo = &tailcfg.Hostinfo{Hostname: "persist-node"}
+	})
+
+	changes, _, err := s.BackfillNodeIPs()
+	require.NoError(t, err)
+	require.NotEmpty(t, changes, "precondition: backfill must change the node")
+
+	nv, ok := s.GetNodeByID(nodeID)
+	require.True(t, ok)
+	assert.Len(t, nv.IPs(), 1, "backfill must drop the IPv6 address")
+
+	_, err = s.Disconnect(nodeID, firstGen)
+	require.NoError(t, err)
+
+	nv, ok = s.GetNodeByID(nodeID)
+	require.True(t, ok)
+
+	online, known := nv.IsOnline().GetOk()
+	require.True(t, known)
+	assert.True(t, online, "node must stay online while its second session lives")
 }

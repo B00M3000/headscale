@@ -38,34 +38,39 @@ CREATE UNIQUE INDEX idx_provider_identifier ON users(provider_identifier) WHERE 
 CREATE UNIQUE INDEX idx_name_provider_identifier ON users(name, provider_identifier);
 CREATE UNIQUE INDEX idx_name_no_provider_identifier ON users(name) WHERE provider_identifier IS NULL;
 
-CREATE TABLE pre_auth_keys(
+-- Unified store for every authenticatable secret (API keys, pre-auth keys,
+-- OAuth clients and access tokens), discriminated by kind. Only a hash of the
+-- secret is stored (SHA-256; legacy bcrypt/Argon2id until next use); identifier
+-- is the public lookup value, unique within a kind. Per-kind columns are sparse
+-- by design.
+CREATE TABLE credentials(
   id integer PRIMARY KEY AUTOINCREMENT,
-  key text,
-  prefix text,
+  kind text NOT NULL CHECK(kind IN ('api','authkey','oauth_client','oauth_token')),
+  identifier text,
   hash blob,
   user_id integer,
+  description text,
+  scopes text,
+  tags text,
   reusable numeric,
   ephemeral numeric DEFAULT false,
   used numeric DEFAULT false,
-  tags text,
-  expiration datetime,
-
-  created_at datetime,
-
-  CONSTRAINT fk_pre_auth_keys_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
-);
-CREATE UNIQUE INDEX idx_pre_auth_keys_prefix ON pre_auth_keys(prefix) WHERE prefix IS NOT NULL AND prefix != '';
-
-CREATE TABLE api_keys(
-  id integer PRIMARY KEY AUTOINCREMENT,
-  prefix text,
-  hash blob,
-  expiration datetime,
   last_seen datetime,
+  client_id text,
+  created_at datetime,
+  expiration datetime,
+  revoked datetime,
+  created_by_token numeric DEFAULT false,
+  created_by_user_id integer,
+  first_used datetime,
+  preapproved numeric NOT NULL DEFAULT false,
 
-  created_at datetime
+  CONSTRAINT fk_credentials_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL,
+  CONSTRAINT chk_credentials_hash CHECK(hash IS NOT NULL OR revoked IS NOT NULL),
+  CONSTRAINT chk_credentials_hash_format CHECK(hash IS NULL OR substr(CAST(hash AS TEXT), 1, 1) = '$')
 );
-CREATE UNIQUE INDEX idx_api_keys_prefix ON api_keys(prefix);
+CREATE UNIQUE INDEX idx_credentials_identifier ON credentials(kind, identifier);
+CREATE INDEX idx_credentials_user_id ON credentials(user_id);
 
 CREATE TABLE nodes(
   id integer PRIMARY KEY AUTOINCREMENT,
@@ -77,25 +82,33 @@ CREATE TABLE nodes(
   host_info text,
   ipv4 text,
   ipv6 text,
+  last_control_address text,
   hostname text,
   given_name varchar(63),
   -- user_id is NULL for tagged nodes (owned by tags, not a user).
   -- Only set for user-owned nodes (no tags).
   user_id integer,
   register_method text,
+  created_by_user_id integer,
   tags text,
   auth_key_id integer,
+  ephemeral numeric DEFAULT false,
   last_seen datetime,
   expiry datetime,
+  key_expiry_disabled numeric DEFAULT false,
   approved_routes text,
+  auto_approved_routes text,
+  approved numeric NOT NULL DEFAULT false,
 
   created_at datetime,
   updated_at datetime,
   deleted_at datetime,
 
   CONSTRAINT fk_nodes_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-  CONSTRAINT fk_nodes_auth_key FOREIGN KEY(auth_key_id) REFERENCES pre_auth_keys(id)
+  CONSTRAINT fk_nodes_auth_key FOREIGN KEY(auth_key_id) REFERENCES credentials(id)
 );
+CREATE INDEX idx_nodes_auth_key_id ON nodes(auth_key_id);
+CREATE INDEX idx_nodes_machine_key ON nodes(machine_key);
 
 CREATE TABLE policies(
   id integer PRIMARY KEY AUTOINCREMENT,

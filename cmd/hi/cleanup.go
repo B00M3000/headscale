@@ -33,7 +33,11 @@ func cleanupBeforeTest(ctx context.Context) error {
 }
 
 // cleanupAfterTest removes the test container and all associated integration test containers for the run.
-func cleanupAfterTest(ctx context.Context, cli *client.Client, containerID, runID string) error {
+func cleanupAfterTest(
+	ctx context.Context,
+	cli *client.Client,
+	containerID, runID string,
+) error {
 	// Remove the main test container
 	err := cli.ContainerRemove(ctx, containerID, container.RemoveOptions{
 		Force: true,
@@ -71,26 +75,8 @@ func killTestContainers(ctx context.Context) error {
 	removed := 0
 
 	for _, cont := range containers {
-		shouldRemove := false
-
-		for _, name := range cont.Names {
-			if strings.Contains(name, "headscale-test-suite") ||
-				strings.Contains(name, "hs-") ||
-				strings.Contains(name, "ts-") ||
-				strings.Contains(name, "derp-") {
-				shouldRemove = true
-				break
-			}
-		}
-
-		if shouldRemove {
-			// First kill the container if it's running
-			if cont.State == "running" {
-				_ = cli.ContainerKill(ctx, cont.ID, "KILL")
-			}
-
-			// Then remove the container with retry logic
-			if removeContainerWithRetry(ctx, cli, cont.ID) {
+		if isTestContainerName(cont.Names) {
+			if killAndRemove(ctx, cli, cont) {
 				removed++
 			}
 		}
@@ -129,13 +115,7 @@ func killTestContainersByRunID(ctx context.Context, runID string) error {
 	removed := 0
 
 	for _, cont := range containers {
-		// Kill the container if it's running
-		if cont.State == "running" {
-			_ = cli.ContainerKill(ctx, cont.ID, "KILL")
-		}
-
-		// Remove the container with retry logic
-		if removeContainerWithRetry(ctx, cli, cont.ID) {
+		if killAndRemove(ctx, cli, cont) {
 			removed++
 		}
 	}
@@ -173,20 +153,8 @@ func cleanupStaleTestContainers(ctx context.Context) error {
 
 	for _, cont := range containers {
 		// Only remove containers that look like test containers
-		shouldRemove := false
-
-		for _, name := range cont.Names {
-			if strings.Contains(name, "headscale-test-suite") ||
-				strings.Contains(name, "hs-") ||
-				strings.Contains(name, "ts-") ||
-				strings.Contains(name, "derp-") {
-				shouldRemove = true
-				break
-			}
-		}
-
-		if shouldRemove {
-			if removeContainerWithRetry(ctx, cli, cont.ID) {
+		if isTestContainerName(cont.Names) {
+			if killAndRemove(ctx, cli, cont) {
 				removed++
 			}
 		}
@@ -205,7 +173,11 @@ const (
 )
 
 // removeContainerWithRetry attempts to remove a container with exponential backoff retry logic.
-func removeContainerWithRetry(ctx context.Context, cli *client.Client, containerID string) bool {
+func removeContainerWithRetry(
+	ctx context.Context,
+	cli *client.Client,
+	containerID string,
+) bool {
 	expBackoff := backoff.NewExponentialBackOff()
 	expBackoff.InitialInterval = containerRemoveInitialInterval
 
@@ -221,6 +193,46 @@ func removeContainerWithRetry(ctx context.Context, cli *client.Client, container
 	}, backoff.WithBackOff(expBackoff), backoff.WithMaxElapsedTime(containerRemoveMaxElapsedTime))
 
 	return err == nil
+}
+
+// testContainerNamePrefixes are the name prefixes used by containers that the
+// integration test harness creates (headscale, tailscale, DERP, and k3s).
+var testContainerNamePrefixes = []string{"hs-", "ts-", "derp-", "k3s-"}
+
+// matchesTestContainerPrefix reports whether name belongs to an integration
+// test container, ignoring any leading "/" that Docker prefixes names with.
+func matchesTestContainerPrefix(name string) bool {
+	name = strings.TrimPrefix(name, "/")
+	for _, prefix := range testContainerNamePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isTestContainerName reports whether any of the container names belong to an
+// integration test container.
+func isTestContainerName(names []string) bool {
+	for _, name := range names {
+		if strings.Contains(name, "headscale-test-suite") ||
+			matchesTestContainerPrefix(name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// killAndRemove kills a running container then removes it with retry logic,
+// reporting whether the removal succeeded.
+func killAndRemove(ctx context.Context, cli *client.Client, cont container.Summary) bool {
+	if cont.State == "running" {
+		_ = cli.ContainerKill(ctx, cont.ID, "KILL")
+	}
+
+	return removeContainerWithRetry(ctx, cli, cont.ID)
 }
 
 // pruneDockerNetworks removes unused Docker networks.
@@ -274,7 +286,8 @@ func cleanOldImages(ctx context.Context) error {
 			}
 		}
 
-		if len(img.RepoTags) == 0 && time.Unix(img.Created, 0).Before(time.Now().Add(-7*24*time.Hour)) {
+		if len(img.RepoTags) == 0 &&
+			time.Unix(img.Created, 0).Before(time.Now().Add(-7*24*time.Hour)) {
 			shouldRemove = true
 		}
 
@@ -309,12 +322,20 @@ func cleanCacheVolume(ctx context.Context) error {
 
 	err = cli.VolumeRemove(ctx, volumeName, true)
 	if err != nil {
-		if errdefs.IsNotFound(err) { //nolint:staticcheck // SA1019: deprecated but functional
+		//nolint:staticcheck // SA1019: deprecated but functional
+		if errdefs.IsNotFound(err) {
 			fmt.Printf("Go module cache volume not found: %s\n", volumeName)
-		} else if errdefs.IsConflict(err) { //nolint:staticcheck // SA1019: deprecated but functional
-			fmt.Printf("Go module cache volume is in use and cannot be removed: %s\n", volumeName)
+		} else if errdefs.IsConflict(err) {
+			fmt.Printf(
+				"Go module cache volume is in use and cannot be removed: %s\n",
+				volumeName,
+			)
 		} else {
-			fmt.Printf("Failed to remove Go module cache volume %s: %v\n", volumeName, err)
+			fmt.Printf(
+				"Failed to remove Go module cache volume %s: %v\n",
+				volumeName,
+				err,
+			)
 		}
 	} else {
 		fmt.Printf("Removed Go module cache volume: %s\n", volumeName)
@@ -359,7 +380,11 @@ func cleanupSuccessfulTestArtifacts(logsDir string, verbose bool) error {
 				err := os.RemoveAll(fullPath)
 				if err != nil {
 					if verbose {
-						log.Printf("Warning: failed to remove directory %s: %v", name, err)
+						log.Printf(
+							"Warning: failed to remove directory %s: %v",
+							name,
+							err,
+						)
 					}
 				} else {
 					removedDirs++
@@ -404,8 +429,12 @@ func cleanupSuccessfulTestArtifacts(logsDir string, verbose bool) error {
 
 	if removedFiles > 0 || removedDirs > 0 {
 		const bytesPerMB = 1024 * 1024
-		log.Printf("Cleaned up %d files and %d directories (freed ~%.2f MB)",
-			removedFiles, removedDirs, float64(totalSize)/bytesPerMB)
+		log.Printf(
+			"Cleaned up %d files and %d directories (freed ~%.2f MB)",
+			removedFiles,
+			removedDirs,
+			float64(totalSize)/bytesPerMB,
+		)
 	}
 
 	return nil

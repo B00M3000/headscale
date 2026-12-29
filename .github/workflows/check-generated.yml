@@ -12,36 +12,63 @@ concurrency:
   group: ${{ github.workflow }}-$${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: nix develop --fallback --command bash -e {0}
+
+permissions:
+  contents: read
+
 jobs:
   check-generated:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - uses: actions/checkout@v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
       - name: Get changed files
         id: changed-files
-        uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        uses: dorny/paths-filter@v4.0.3
         with:
           filters: |
             files:
               - '*.nix'
               - 'go.*'
               - '**/*.go'
-              - '**/*.proto'
-              - 'buf.gen.yaml'
+              - '.tack/**'
               - 'tools/**'
-      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
+              - 'Makefile'
+              - 'cmd/gen-openapi/**'
+              - 'docs/ref/configuration-options.md'
+              - 'docs/ref/config-example.yaml'
+              - 'nix/options.generated.nix'
+              - 'docs/ref/api/headscale-v0.yaml'
+              - 'docs/ref/api/problems.md'
+              - 'docs/ref/cli.md'
+              - 'docs/ref/headscale.1'
+      - uses: NixOS/nix-installer-action@v1.1.1
         if: steps.changed-files.outputs.files == 'true'
-      - uses: nix-community/cache-nix-action@135667ec418502fa5a3598af6fb9eb733888ce6a # v6.1.3
+      - uses: Mic92/hestia@v3.1.0
         if: steps.changed-files.outputs.files == 'true'
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}
 
       - name: Run make generate
         if: steps.changed-files.outputs.files == 'true'
-        run: nix develop --command -- make generate
+        run: make generate
+
+      - name: Check the generated pages are mdformat-stable
+        if: steps.changed-files.outputs.files == 'true'
+        run: mdformat --check docs/ref/configuration-options.md docs/ref/api/problems.md docs/ref/cli.md
+
+      # The page has no date, which would change on every run.
+      - name: Lint the man page
+        if: steps.changed-files.outputs.files == 'true'
+        run: |
+          lint=$(mandoc -T lint docs/ref/headscale.1 2>&1 | grep -v 'WARNING: missing date' || true)
+          if [ -n "$lint" ]; then
+            echo "$lint"
+            exit 1
+          fi
 
       - name: Check for uncommitted changes
         if: steps.changed-files.outputs.files == 'true'
@@ -53,3 +80,24 @@ jobs:
           else
             echo "✅ All generated files are up to date."
           fi
+
+  # actions.lock is generated from GitHub, not from the tree, so it is
+  # verified upstream rather than regenerated and diffed.
+  actions-lock:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: NixOS/nix-installer-action@v1.1.1
+      # The flake's own nixpkgs, so the tack lock moves the version rather than
+      # a second pin someone has to remember.
+      - name: Verify actions.lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: nix shell --impure --expr '(import ./.tack { }).nixpkgs.legacyPackages.${builtins.currentSystem}.gh-actions-lock' --command gh-actions-lock --no-interactive --verify

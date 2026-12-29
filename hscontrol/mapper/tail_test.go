@@ -54,7 +54,6 @@ func TestTailNode(t *testing.T) {
 	tests := []struct {
 		name       string
 		node       *types.Node
-		dnsConfig  *tailcfg.DNSConfig
 		baseDomain string
 		want       *tailcfg.Node
 		wantErr    bool
@@ -65,20 +64,20 @@ func TestTailNode(t *testing.T) {
 				GivenName: "empty",
 				Hostinfo:  &tailcfg.Hostinfo{},
 			},
-			dnsConfig:  &tailcfg.DNSConfig{},
 			baseDomain: "",
 			want: &tailcfg.Node{
-				Name:              "empty",
-				StableID:          "0",
-				HomeDERP:          0,
-				Hostinfo:          hiview(tailcfg.Hostinfo{}),
-				MachineAuthorized: true,
+				Name:     "empty",
+				StableID: "0",
+				HomeDERP: 0,
+				Hostinfo: hiview(tailcfg.Hostinfo{}),
 
 				CapMap: tailcfg.NodeCapMap{
-					nodecap.Admin:                   []tailcfg.RawMessage{},
-					nodecap.SSH:                     []tailcfg.RawMessage{},
-					nodecap.FileSharing:             []tailcfg.RawMessage{},
-					nodecap.DefaultAutoUpdate:       []tailcfg.RawMessage{tailcfg.RawMessage("false")},
+					nodecap.Admin:       []tailcfg.RawMessage{},
+					nodecap.SSH:         []tailcfg.RawMessage{},
+					nodecap.FileSharing: []tailcfg.RawMessage{},
+					nodecap.DefaultAutoUpdate: []tailcfg.RawMessage{
+						tailcfg.RawMessage("false"),
+					},
 					nodecap.SSHEnvironmentVariables: []tailcfg.RawMessage{},
 				},
 			},
@@ -105,7 +104,7 @@ func TestTailNode(t *testing.T) {
 					Name: "mini",
 				},
 				Tags:     []string{},
-				AuthKey:  &types.PreAuthKey{},
+				AuthKey:  &types.Credential{},
 				LastSeen: &lastSeen,
 				Expiry:   &expire,
 				Hostinfo: &tailcfg.Hostinfo{
@@ -116,10 +115,13 @@ func TestTailNode(t *testing.T) {
 						netip.MustParsePrefix("172.0.0.0/10"),
 					},
 				},
-				ApprovedRoutes: []netip.Prefix{tsaddr.AllIPv4(), tsaddr.AllIPv6(), netip.MustParsePrefix("192.168.0.0/24")},
-				CreatedAt:      created,
+				ApprovedRoutes: []netip.Prefix{
+					tsaddr.AllIPv4(),
+					tsaddr.AllIPv6(),
+					netip.MustParsePrefix("192.168.0.0/24"),
+				},
+				CreatedAt: created,
 			},
-			dnsConfig:  &tailcfg.DNSConfig{},
 			baseDomain: "",
 			want: &tailcfg.Node{
 				ID:       0,
@@ -133,16 +135,13 @@ func TestTailNode(t *testing.T) {
 				),
 				KeyExpiry: expire,
 
-				Machine: mustMK(
-					"mkey:f08305b4ee4250b95a70f3b7504d048d75d899993c624a26d422c67af0422507",
-				),
 				DiscoKey: mustDK(
 					"discokey:cf7b0fd05da556fdc3bab365787b506fd82d64a70745db70e00e86c1b1c03084",
 				),
 				Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
 				AllowedIPs: []netip.Prefix{
-					tsaddr.AllIPv4(),
 					netip.MustParsePrefix("100.64.0.1/32"),
+					tsaddr.AllIPv4(),
 					netip.MustParsePrefix("192.168.0.0/24"),
 					tsaddr.AllIPv6(),
 				},
@@ -162,13 +161,13 @@ func TestTailNode(t *testing.T) {
 
 				Tags: []string{},
 
-				MachineAuthorized: true,
-
 				CapMap: tailcfg.NodeCapMap{
-					nodecap.Admin:                   []tailcfg.RawMessage{},
-					nodecap.SSH:                     []tailcfg.RawMessage{},
-					nodecap.FileSharing:             []tailcfg.RawMessage{},
-					nodecap.DefaultAutoUpdate:       []tailcfg.RawMessage{tailcfg.RawMessage("false")},
+					nodecap.Admin:       []tailcfg.RawMessage{},
+					nodecap.SSH:         []tailcfg.RawMessage{},
+					nodecap.FileSharing: []tailcfg.RawMessage{},
+					nodecap.DefaultAutoUpdate: []tailcfg.RawMessage{
+						tailcfg.RawMessage("false"),
+					},
 					nodecap.SSHEnvironmentVariables: []tailcfg.RawMessage{},
 				},
 			},
@@ -180,21 +179,21 @@ func TestTailNode(t *testing.T) {
 				GivenName: "minimal",
 				Hostinfo:  &tailcfg.Hostinfo{},
 			},
-			dnsConfig:  &tailcfg.DNSConfig{},
 			baseDomain: "example.com",
 			want: &tailcfg.Node{
 				// a node name should have a dot appended
-				Name:              "minimal.example.com.",
-				StableID:          "0",
-				HomeDERP:          0,
-				Hostinfo:          hiview(tailcfg.Hostinfo{}),
-				MachineAuthorized: true,
+				Name:     "minimal.example.com.",
+				StableID: "0",
+				HomeDERP: 0,
+				Hostinfo: hiview(tailcfg.Hostinfo{}),
 
 				CapMap: tailcfg.NodeCapMap{
-					nodecap.Admin:                   []tailcfg.RawMessage{},
-					nodecap.SSH:                     []tailcfg.RawMessage{},
-					nodecap.FileSharing:             []tailcfg.RawMessage{},
-					nodecap.DefaultAutoUpdate:       []tailcfg.RawMessage{tailcfg.RawMessage("false")},
+					nodecap.Admin:       []tailcfg.RawMessage{},
+					nodecap.SSH:         []tailcfg.RawMessage{},
+					nodecap.FileSharing: []tailcfg.RawMessage{},
+					nodecap.DefaultAutoUpdate: []tailcfg.RawMessage{
+						tailcfg.RawMessage("false"),
+					},
 					nodecap.SSHEnvironmentVariables: []tailcfg.RawMessage{},
 				},
 			},
@@ -210,9 +209,8 @@ func TestTailNode(t *testing.T) {
 			t.Parallel()
 
 			cfg := &types.Config{
-				BaseDomain:       tt.baseDomain,
-				TailcfgDNSConfig: tt.dnsConfig,
-				Taildrop:         types.TaildropConfig{Enabled: true},
+				DNSConfig: types.DNSConfig{BaseDomain: tt.baseDomain},
+				Taildrop:  types.TaildropConfig{Enabled: true},
 			}
 
 			// Stub primary-route lookup: tt.node owns its SubnetRoutes,
@@ -251,8 +249,9 @@ func TestTailNode(t *testing.T) {
 }
 
 // TestTailNodeBaselineGates focuses on the cfg-driven baseline cap
-// emission: cfg.Taildrop.Enabled gates [tailcfg.CapabilityFileSharing]
-// and cfg.AutoUpdate.Enabled controls the value of
+// emission: cfg.Taildrop.Enabled gates [tailcfg.CapabilityFileSharing],
+// cfg.DNSConfig.Certificates.Enabled gates [nodecap.HTTPS] and
+// cfg.AutoUpdate.Enabled controls the value of
 // [tailcfg.NodeAttrDefaultAutoUpdate]. Admin and SSH are unconditional
 // baseline.
 func TestTailNodeBaselineGates(t *testing.T) {
@@ -313,6 +312,21 @@ func TestTailNodeBaselineGates(t *testing.T) {
 			},
 		},
 		{
+			name: "certificates_on",
+			cfg: &types.Config{
+				DNSConfig: types.DNSConfig{
+					Certificates: types.CertificatesConfig{Enabled: true},
+				},
+			},
+			want: tailcfg.NodeCapMap{
+				nodecap.Admin:                   []tailcfg.RawMessage{},
+				nodecap.SSH:                     []tailcfg.RawMessage{},
+				nodecap.HTTPS:                   []tailcfg.RawMessage{},
+				nodecap.DefaultAutoUpdate:       autoUpdate(false),
+				nodecap.SSHEnvironmentVariables: []tailcfg.RawMessage{},
+			},
+		},
+		{
 			name: "taildrop_off_autoupdate_on",
 			cfg: &types.Config{
 				Taildrop:   types.TaildropConfig{Enabled: false},
@@ -331,7 +345,11 @@ func TestTailNodeBaselineGates(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			node := &types.Node{GivenName: "baseline-node", Hostinfo: &tailcfg.Hostinfo{}}
+			node := &types.Node{
+				Approved:  true,
+				GivenName: "baseline-node",
+				Hostinfo:  &tailcfg.Hostinfo{},
+			}
 
 			got, err := node.View().TailNode(
 				0,
@@ -359,7 +377,7 @@ func TestTailNodeBaselineGates(t *testing.T) {
 func TestTailNodeDisableIPv4(t *testing.T) {
 	t.Parallel()
 
-	const NodeAttrDisableIPv4 tailcfg.NodeCapability = "disable-ipv4"
+	const NodeAttrDisableIPv4 nodecap.Cap = "disable-ipv4"
 
 	v4 := iap("100.64.0.1")
 	v6Addr := netip.MustParseAddr("fd7a:115c:a1e0::1")
@@ -375,10 +393,16 @@ func TestTailNodeDisableIPv4(t *testing.T) {
 		wantAddrs   []netip.Prefix
 	}{
 		{
-			name:        "no-cap_emits_both_families",
-			hasCap:      false,
-			wantAllowed: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32"), netip.MustParsePrefix("fd7a:115c:a1e0::1/128")},
-			wantAddrs:   []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32"), netip.MustParsePrefix("fd7a:115c:a1e0::1/128")},
+			name:   "no-cap_emits_both_families",
+			hasCap: false,
+			wantAllowed: []netip.Prefix{
+				netip.MustParsePrefix("100.64.0.1/32"),
+				netip.MustParsePrefix("fd7a:115c:a1e0::1/128"),
+			},
+			wantAddrs: []netip.Prefix{
+				netip.MustParsePrefix("100.64.0.1/32"),
+				netip.MustParsePrefix("fd7a:115c:a1e0::1/128"),
+			},
 		},
 		{
 			name:        "cap_strips_own_ipv4",
@@ -390,11 +414,9 @@ func TestTailNodeDisableIPv4(t *testing.T) {
 			name:     "cap_keeps_advertised_subnet_route",
 			hasCap:   true,
 			approved: []netip.Prefix{subnet},
-			// AllowedIPs is sorted by netip.Prefix.Compare so IPv4
-			// sorts before IPv6.
 			wantAllowed: []netip.Prefix{
-				subnet,
 				netip.MustParsePrefix("fd7a:115c:a1e0::1/128"),
+				subnet,
 			},
 			wantPrimary: []netip.Prefix{subnet},
 			wantAddrs:   []netip.Prefix{netip.MustParsePrefix("fd7a:115c:a1e0::1/128")},
@@ -441,15 +463,27 @@ func TestTailNodeDisableIPv4(t *testing.T) {
 				return out
 			}
 
-			if diff := cmp.Diff(prefStrings(tt.wantAddrs), prefStrings(got.Addresses), cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(
+				prefStrings(tt.wantAddrs),
+				prefStrings(got.Addresses),
+				cmpopts.EquateEmpty(),
+			); diff != "" {
 				t.Errorf("Addresses (-want +got):\n%s", diff)
 			}
 
-			if diff := cmp.Diff(prefStrings(tt.wantAllowed), prefStrings(got.AllowedIPs), cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(
+				prefStrings(tt.wantAllowed),
+				prefStrings(got.AllowedIPs),
+				cmpopts.EquateEmpty(),
+			); diff != "" {
 				t.Errorf("AllowedIPs (-want +got):\n%s", diff)
 			}
 
-			if diff := cmp.Diff(prefStrings(tt.wantPrimary), prefStrings(got.PrimaryRoutes), cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(
+				prefStrings(tt.wantPrimary),
+				prefStrings(got.PrimaryRoutes),
+				cmpopts.EquateEmpty(),
+			); diff != "" {
 				t.Errorf("PrimaryRoutes (-want +got):\n%s", diff)
 			}
 		})

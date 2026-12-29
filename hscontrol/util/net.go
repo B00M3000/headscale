@@ -8,17 +8,24 @@ import (
 
 	"go4.org/netipx"
 	"tailscale.com/net/tsaddr"
+	"tailscale.com/types/views"
 )
 
-func GrpcSocketDialer(ctx context.Context, addr string) (net.Conn, error) {
+// SocketDialer dials a local unix-domain socket, letting the HTTP CLI client
+// reach the headscale API over its unix socket.
+func SocketDialer(ctx context.Context, addr string) (net.Conn, error) {
 	var d net.Dialer
 
 	return d.DialContext(ctx, "unix", addr)
 }
 
 func PrefixesToString(prefixes []netip.Prefix) []string {
-	ret := make([]string, 0, len(prefixes))
-	for _, prefix := range prefixes {
+	return PrefixViewToString(views.SliceOf(prefixes))
+}
+
+func PrefixViewToString(prefixes views.Slice[netip.Prefix]) []string {
+	ret := make([]string, 0, prefixes.Len())
+	for _, prefix := range prefixes.All() {
 		ret = append(ret, prefix.String())
 	}
 
@@ -26,13 +33,12 @@ func PrefixesToString(prefixes []netip.Prefix) []string {
 }
 
 func MustStringsToPrefixes(strings []string) []netip.Prefix {
-	ret := make([]netip.Prefix, 0, len(strings))
-	for _, str := range strings {
-		prefix := netip.MustParsePrefix(str)
-		ret = append(ret, prefix)
+	prefixes, err := StringToIPPrefix(strings)
+	if err != nil {
+		panic(err)
 	}
 
-	return ret
+	return prefixes
 }
 
 // TheInternet returns the [netipx.IPSet] for the Internet.
@@ -61,3 +67,25 @@ var TheInternet = sync.OnceValue(func() *netipx.IPSet {
 
 	return theInternetSet
 })
+
+// HasInternetDestination reports whether set contains any address in [TheInternet].
+// Exit routes provide a path; packet filters still restrict the permitted traffic.
+func HasInternetDestination(set *netipx.IPSet) bool {
+	return set.Overlaps(TheInternet())
+}
+
+// IPSetSubsetOf reports whether every prefix of candidate is contained in
+// container. A nil candidate or container returns false.
+func IPSetSubsetOf(candidate, container *netipx.IPSet) bool {
+	if candidate == nil || container == nil {
+		return false
+	}
+
+	for _, pref := range candidate.Prefixes() {
+		if !container.ContainsPrefix(pref) {
+			return false
+		}
+	}
+
+	return true
+}

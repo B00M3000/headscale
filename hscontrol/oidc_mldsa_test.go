@@ -87,11 +87,8 @@ func TestOIDCVerifyMLDSA(t *testing.T) {
 				t.Context(),
 				nil,
 				"https://headscale.example",
-				&types.OIDCConfig{
-					Issuer:       issuer,
-					ClientID:     clientID,
-					ClientSecret: "secret",
-				},
+				&types.OIDCConfig{Issuer: types.HTTPURL(issuer), ClientID: clientID},
+				"secret",
 			)
 			require.NoError(t, err)
 			t.Cleanup(a.authCache.Close)

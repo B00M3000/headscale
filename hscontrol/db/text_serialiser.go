@@ -38,7 +38,12 @@ func decodingError(name string, err error) error {
 // have a type that implements [encoding.TextUnmarshaler].
 type TextSerialiser struct{}
 
-func (TextSerialiser) Scan(ctx context.Context, field *schema.Field, dst reflect.Value, dbValue any) error {
+func (TextSerialiser) Scan(
+	ctx context.Context,
+	field *schema.Field,
+	dst reflect.Value,
+	dbValue any,
+) error {
 	fieldValue := reflect.New(field.FieldType)
 
 	// If the field is a pointer, we need to dereference it to get the actual type
@@ -47,57 +52,63 @@ func (TextSerialiser) Scan(ctx context.Context, field *schema.Field, dst reflect
 		fieldValue = fieldValue.Elem()
 	}
 
-	if dbValue != nil {
-		var bytes []byte
+	if dbValue == nil {
+		return nil
+	}
 
-		switch v := dbValue.(type) {
-		case []byte:
-			bytes = v
-		case string:
-			bytes = []byte(v)
-		default:
-			return fmt.Errorf("%w: %#v", errUnmarshalTextValue, dbValue)
+	var bytes []byte
+
+	switch v := dbValue.(type) {
+	case []byte:
+		bytes = v
+	case string:
+		bytes = []byte(v)
+	default:
+		return fmt.Errorf("%w: %#v", errUnmarshalTextValue, dbValue)
+	}
+
+	if !isTextUnmarshaler(fieldValue) {
+		return fmt.Errorf("%w: %T", errUnsupportedType, fieldValue.Interface())
+	}
+
+	maybeInstantiatePtr(fieldValue)
+	f := fieldValue.MethodByName("UnmarshalText")
+	args := []reflect.Value{reflect.ValueOf(bytes)}
+
+	ret := f.Call(args)
+	if !ret[0].IsNil() {
+		if err, ok := reflect.TypeAssert[error](ret[0]); ok {
+			return decodingError(field.Name, err)
 		}
+	}
 
-		if isTextUnmarshaler(fieldValue) {
-			maybeInstantiatePtr(fieldValue)
-			f := fieldValue.MethodByName("UnmarshalText")
-			args := []reflect.Value{reflect.ValueOf(bytes)}
-
-			ret := f.Call(args)
-			if !ret[0].IsNil() {
-				if err, ok := ret[0].Interface().(error); ok {
-					return decodingError(field.Name, err)
-				}
-			}
-
-			// If the underlying field is to a pointer type, we need to
-			// assign the value as a pointer to it.
-			// If it is not a pointer, we need to assign the value to the
-			// field.
-			dstField := field.ReflectValueOf(ctx, dst)
-			if dstField.Kind() == reflect.Pointer {
-				dstField.Set(fieldValue)
-			} else {
-				dstField.Set(fieldValue.Elem())
-			}
-
-			return nil
-		} else {
-			return fmt.Errorf("%w: %T", errUnsupportedType, fieldValue.Interface())
-		}
+	// If the underlying field is to a pointer type, we need to
+	// assign the value as a pointer to it.
+	// If it is not a pointer, we need to assign the value to the
+	// field.
+	dstField := field.ReflectValueOf(ctx, dst)
+	if dstField.Kind() == reflect.Pointer {
+		dstField.Set(fieldValue)
+	} else {
+		dstField.Set(fieldValue.Elem())
 	}
 
 	return nil
 }
 
-func (TextSerialiser) Value(ctx context.Context, field *schema.Field, dst reflect.Value, fieldValue any) (any, error) {
+func (TextSerialiser) Value(
+	ctx context.Context,
+	field *schema.Field,
+	dst reflect.Value,
+	fieldValue any,
+) (any, error) {
 	switch v := fieldValue.(type) {
 	case encoding.TextMarshaler:
 		// If the value is nil, we return nil, however, go nil values are not
 		// always comparable, particularly when reflection is involved:
 		// https://dev.to/arxeiss/in-go-nil-is-not-equal-to-nil-sometimes-jn8
-		if v == nil || (reflect.ValueOf(v).Kind() == reflect.Pointer && reflect.ValueOf(v).IsNil()) {
+		if v == nil ||
+			(reflect.ValueOf(v).Kind() == reflect.Pointer && reflect.ValueOf(v).IsNil()) {
 			return nil, nil //nolint:nilnil // intentional: nil value for GORM serializer
 		}
 

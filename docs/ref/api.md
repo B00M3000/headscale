@@ -1,73 +1,192 @@
 # API
 
-Headscale provides a [HTTP REST API](#rest-api) and a [gRPC interface](#grpc) which may be used to integrate a [web
-interface](integration/web-ui.md), [remote control Headscale](#setup-remote-control) or provide a base for custom
+Headscale provides a [HTTP REST API](#rest-api) which may be used to integrate a [web
+interface](integration/web-ui.md), [remote control Headscale](#remote-control) or provide a base for custom
 integration and tooling.
 
-Both interfaces require a valid API key before use. To create an API key, log into your Headscale server and generate
-one with the default expiration of 90 days:
+The API requires a valid API key before use. To create an API key, log into your Headscale server and generate
+one:
 
 ```shell
-headscale apikeys create
+headscale api keys create
 ```
 
 Copy the output of the command and save it for later. Please note that you can not retrieve an API key again. If the API
-key is lost, expire the old one, and create a new one.
+key is lost, delete the old one, and create a new one.
 
 To list the API keys currently associated with the server:
 
 ```shell
-headscale apikeys list
+headscale api keys list
 ```
 
-and to expire an API key:
+and to delete an API key, which stops it working at once:
 
 ```shell
-headscale apikeys expire --prefix <PREFIX>
+headscale api keys delete <PREFIX>
 ```
 
 ## REST API
 
-- API endpoint: `/api/v1`, e.g. `https://headscale.example.com/api/v1`
-- Documentation: `/swagger`, e.g. `https://headscale.example.com/swagger`
+- API endpoint: `/api/headscale/v0`, e.g. `https://headscale.example.com/api/headscale/v0`
+- Documentation: `/api/headscale/v0/docs`, e.g. `https://headscale.example.com/api/headscale/v0/docs`, and the
+  [OpenAPI document](api/headscale-v0.yaml) of this release
+- Errors: every error is a problem (RFC 9457) with a stable `code`, listed under [problem codes](api/problems.md)
 - Headscale Version: `/version`, e.g. `https://headscale.example.com/version`
 - Authenticate using HTTP Bearer authentication by sending the [API key](#api) with the HTTP `Authorization: Bearer <API_KEY>` header.
+- Go: use the package [`github.com/juanfont/headscale/client`](https://pkg.go.dev/github.com/juanfont/headscale/client),
+  as the CLI does. It sets up the generated client (`gen/client/headscale/v0`, which holds the types) with the version
+  check, a timeout for each request, the unix socket of a local server and the refusal of redirects; lists are walked
+  page by page, answers are decoded strictly and every refusal carries its typed problem.
+
+API v0 may change in any minor release; every change is in the changelog under "API v0", and a patch release does not
+break it. The legacy API at `/api/v1` is deprecated and removed in Headscale 0.33: the
+[changelog of 0.30](https://github.com/juanfont/headscale/blob/main/CHANGELOG.md#apiv1-is-deprecated-and-removed-in-033) takes each call to its v0 form.
 
 Start by [creating an API key](#api) and test it with the examples below. Read the API documentation provided by your
-Headscale server at `/swagger` for details.
+Headscale server at `/api/headscale/v0/docs` for details.
 
-=== "Get details for all users"
+=== "List users"
 
     ```console
     curl -H "Authorization: Bearer <API_KEY>" \
-        https://headscale.example.com/api/v1/user
+        https://headscale.example.com/api/headscale/v0/users
     ```
+
+    This is the first page. When the answer has `nextPageToken`, send it back as `?pageToken=` for the next one.
+    A user there for the whole walk comes on exactly one page, in ID order; one created or deleted meanwhile may come
+    or not.
 
 === "Get details for user 'bob'"
 
     ```console
     curl -H "Authorization: Bearer <API_KEY>" \
-        https://headscale.example.com/api/v1/user?name=bob
+        "https://headscale.example.com/api/headscale/v0/users?name=bob"
     ```
 
 === "Register a node"
 
     ```console
     curl -H "Authorization: Bearer <API_KEY>" \
-        --json '{"user": "<USER>", "authId": "AUTH_ID>"}' \
-        https://headscale.example.com/api/v1/auth/register
+        --json '{"userId": "<USER_ID>"}' \
+        "https://headscale.example.com/api/headscale/v0/auth-requests/<AUTH_ID>/register"
     ```
 
-## gRPC
+## Join nodes with an OAuth client
 
-The gRPC interface can be used to control a Headscale instance from a remote machine with the `headscale` binary.
+Headscale also serves a subset of the Tailscale-compatible API at `/api/v2`, which
+accepts **OAuth 2.0 client-credentials** in addition to API keys. The Tailscale
+client can use an OAuth client secret in place of an auth key: it exchanges the
+secret for an access token, mints a single-use tagged auth key and registers with
+it. This works anywhere the client takes an auth key: `tailscale up`, the
+container image, `tsnet` and the
+[`tailscale/github-action`](https://github.com/tailscale/github-action). One
+long-lived secret joins any number of nodes. A client keeps its newest 1000
+access tokens and minting more ends the oldest, so give a long-lived integration
+its own client.
+
+Create an OAuth client with the `auth_keys` scope and the tags its nodes get.
+Each tag must exist in the policy's `tagOwners`, or the create fails. The secret
+is shown once:
+
+```shell
+headscale api oauth-clients create auth_keys --tags tag:ci
+```
+
+Scopes apply to the whole tailnet, as in Tailscale: an `auth_keys` token can read
+and revoke auth keys of any tag, an `oauth_keys` token every OAuth client, and a
+`devices:core:read` token reads every device, routes included with `fields=all`.
+Keep the secret as safe as any credential that can revoke keys. Without
+`all=true`, a token lists only the auth keys made through a token, whatever their
+tags; with it, every valid auth key. An admin API key lists OAuth clients only
+with `all=true`. No listing holds a
+spent, expired or revoked key. Tags limit only the tags a token puts on keys, clients and devices, and
+which tagged devices it may retag. Deleting an OAuth client revokes its secret
+and its access tokens; auth keys, clients and nodes created with it stay until
+you remove them.
+
+Build the auth key from the secret:
+
+1. Swap the prefix: `hskey-client-…` becomes `tskey-client-…`. The client only
+   runs the exchange for `tskey-client-`; Headscale accepts both.
+1. Append `?baseURL=<your Headscale URL>`.
+1. Set `--advertise-tags`. Each tag must be one of the OAuth client's tags, or
+   owned by one of them.
+
+```text
+tskey-client-<id>-<secret>?baseURL=https://headscale.example.com
+```
+
+!!! warning
+
+    Without `baseURL` the client sends the secret to `https://api.tailscale.com`.
+
+### Attributes
+
+These are all the attributes the client understands; any other is an error.
+Order does not matter and an empty value means the default.
+
+| Attribute       | Default                     | Effect                                                                                                   |
+| --------------- | --------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `baseURL`       | `https://api.tailscale.com` | Where the exchange and key creation go. Your Headscale URL, no trailing slash.                           |
+| `ephemeral`     | `true`                      | Node is removed after it goes offline (`node.ephemeral.inactivity_timeout`). `false` to keep it.         |
+| `preauthorized` | `false`                     | `true` makes the key pre-approved: the node needs no [device approval](registration.md#device-approval). |
+
+Booleans take any Go `strconv.ParseBool` value (`true`, `false`, `1`, `0`, …).
+
+### Examples
+
+`tailscale up`, either as the auth key or via `--client-secret` (which also takes
+`file:/path/to/secret`):
+
+```shell
+tailscale up --login-server https://headscale.example.com --advertise-tags tag:ci \
+  --auth-key 'tskey-client-<id>-<secret>?baseURL=https://headscale.example.com&ephemeral=false'
+```
+
+Container image:
+
+```shell
+docker run -d --name tailscale \
+  -e TS_AUTHKEY='tskey-client-<id>-<secret>?baseURL=https://headscale.example.com' \
+  -e TS_EXTRA_ARGS='--login-server=https://headscale.example.com --advertise-tags=tag:ci' \
+  tailscale/tailscale
+```
+
+`tsnet` (`TS_CLIENT_SECRET` works too); import `tailscale.com/feature/oauthkey`:
+
+```go
+srv := &tsnet.Server{
+    ControlURL:    "https://headscale.example.com",
+    AuthKey:       "tskey-client-<id>-<secret>?baseURL=https://headscale.example.com",
+    AdvertiseTags: []string{"tag:ci"},
+}
+```
+
+GitHub Action, with the whole string stored as a repository secret:
+
+{% raw %}
+
+```yaml
+- uses: tailscale/github-action@v4
+  with:
+    authkey: ${{ secrets.HEADSCALE_AUTHKEY }}
+    args: --login-server=https://headscale.example.com --advertise-tags=tag:ci
+```
+
+{% endraw %}
+
+Use `authkey` even though upstream marks it deprecated: `oauth-secret` appends its
+own `?…` to the secret, which corrupts `baseURL`.
+
+## Remote control
+
+The `headscale` binary can control a Headscale instance from a remote machine over the HTTP API.
 
 ### Prerequisite
 
 - A workstation to run `headscale` (any supported platform, e.g. Linux).
-- A Headscale server with gRPC enabled.
-- Connections to the gRPC port (default: `50443`) are allowed.
-- Remote access requires an encrypted connection via TLS.
+- The Headscale server reachable over HTTP(S).
 - An [API key](#api) to authenticate with the Headscale server.
 
 ### Setup remote control
@@ -88,19 +207,20 @@ The gRPC interface can be used to control a Headscale instance from a remote mac
 
         ```yaml title="config.yaml"
         cli:
-            address: <HEADSCALE_ADDRESS>:<PORT>
+            address: <HEADSCALE_URL>
             api_key: <API_KEY>
         ```
 
     === "Environment variables"
 
         ```shell
-        export HEADSCALE_CLI_ADDRESS="<HEADSCALE_ADDRESS>:<PORT>"
+        export HEADSCALE_CLI_ADDRESS="<HEADSCALE_URL>"
         export HEADSCALE_CLI_API_KEY="<API_KEY>"
         ```
 
-    This instructs the `headscale` binary to connect to a remote instance at `<HEADSCALE_ADDRESS>:<PORT>`, instead of
-    connecting to the local instance.
+    This instructs the `headscale` binary to connect to a remote instance at `<HEADSCALE_URL>` (e.g.
+    `https://headscale.example.com`), instead of connecting to the local instance. A bare host without a scheme is
+    assumed to be `https`.
 
 1. Test the connection by listing all nodes:
 
@@ -113,15 +233,13 @@ The gRPC interface can be used to control a Headscale instance from a remote mac
 
 ### Behind a proxy
 
-It's possible to run the gRPC remote endpoint behind a reverse proxy, like Nginx, and have it run on the _same_ port as Headscale.
-
-While this is _not a supported_ feature, an example on how this can be set up on
-[NixOS is shown here](https://github.com/kradalby/dotfiles/blob/4489cdbb19cddfbfae82cd70448a38fde5a76711/machines/headscale.oracldn/headscale.nix#L61-L91).
+The remote CLI uses the same HTTP API as everything else, so it works through the reverse proxy already in front of
+Headscale with no extra setup.
 
 ### Troubleshooting
 
-- Make sure you have the _same_ Headscale version on your server and workstation.
-- Ensure that connections to the gRPC port are allowed.
+- Make sure you have the _same_ Headscale version on your server and workstation: the CLI refuses a server of
+  another major or minor version.
 - Verify that your TLS certificate is valid and trusted.
 - If you don't have access to a trusted certificate (e.g. from Let's Encrypt), either:
     - Add your self-signed certificate to the trust store of your OS _or_

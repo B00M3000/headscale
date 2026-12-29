@@ -2,8 +2,10 @@ package state
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNodeStoreDebugString(t *testing.T) {
@@ -15,7 +17,12 @@ func TestNodeStoreDebugString(t *testing.T) {
 		{
 			name: "empty nodestore",
 			setupFn: func() *NodeStore {
-				return NewNodeStore(nil, allowAllPeersFunc, TestBatchSize, TestBatchTimeout)
+				return NewNodeStore(
+					nil,
+					allowAllPeersFunc,
+					TestBatchSize,
+					TestBatchTimeout,
+				)
 			},
 			contains: []string{
 				"=== NodeStore Debug Information ===",
@@ -30,7 +37,12 @@ func TestNodeStoreDebugString(t *testing.T) {
 				node1 := createTestNode(1, 1, "user1", "node1")
 				node2 := createTestNode(2, 2, "user2", "node2")
 
-				store := NewNodeStore(nil, allowAllPeersFunc, TestBatchSize, TestBatchTimeout)
+				store := NewNodeStore(
+					nil,
+					allowAllPeersFunc,
+					TestBatchSize,
+					TestBatchTimeout,
+				)
 				store.Start()
 
 				_ = store.PutNode(node1)
@@ -57,22 +69,41 @@ func TestNodeStoreDebugString(t *testing.T) {
 			debugStr := store.DebugString()
 
 			for _, expected := range tt.contains {
-				assert.Contains(t, debugStr, expected,
-					"Debug string should contain: %s\nActual debug:\n%s", expected, debugStr)
+				assert.Contains(
+					t,
+					debugStr,
+					expected,
+					"Debug string should contain: %s\nActual debug:\n%s",
+					expected,
+					debugStr,
+				)
 			}
 		})
 	}
 }
 
+// TestDebugRegistrationCache: the cache reports the expiration NewState
+// chose, the default for zero.
 func TestDebugRegistrationCache(t *testing.T) {
-	// Create a minimal NodeStore for testing debug methods
-	store := NewNodeStore(nil, allowAllPeersFunc, TestBatchSize, TestBatchTimeout)
+	tests := []struct {
+		name string
+		set  time.Duration
+		want time.Duration
+	}{
+		{name: "configured", set: 20 * time.Minute, want: 20 * time.Minute},
+		{name: "zero is the default", set: 0, want: 15 * time.Minute},
+	}
 
-	debugStr := store.DebugString()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := persistTestConfig(t.TempDir() + "/headscale.db")
+			cfg.Tuning.RegisterCacheExpiration = tt.set
 
-	// Should contain basic debug information
-	assert.Contains(t, debugStr, "=== NodeStore Debug Information ===")
-	assert.Contains(t, debugStr, "Total Nodes: 0")
-	assert.Contains(t, debugStr, "Users with Nodes: 0")
-	assert.Contains(t, debugStr, "NodeKey Index: 0 entries")
+			s, err := NewState(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+			assert.Equal(t, tt.want.String(), s.DebugRegistrationCache()["expiration"])
+		})
+	}
 }

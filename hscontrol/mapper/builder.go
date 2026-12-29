@@ -1,14 +1,13 @@
 package mapper
 
 import (
+	"cmp"
 	"errors"
-	"fmt"
 	"net/netip"
 	"slices"
-	"sort"
+	"strings"
 	"time"
 
-	"github.com/juanfont/headscale/hscontrol/policy"
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
@@ -65,29 +64,37 @@ func (b *MapResponseBuilder) hasErrors() bool {
 	return len(b.errs) > 0
 }
 
+// node looks up the requesting node, recording ErrNodeNotFoundMapper on miss.
+func (b *MapResponseBuilder) node() (types.NodeView, bool) {
+	nv, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	if !ok {
+		b.addError(ErrNodeNotFoundMapper)
+	}
+
+	return nv, ok
+}
+
 // WithCapabilityVersion sets the capability version for the response.
-func (b *MapResponseBuilder) WithCapabilityVersion(capVer tailcfg.CapabilityVersion) *MapResponseBuilder {
+func (b *MapResponseBuilder) WithCapabilityVersion(
+	capVer tailcfg.CapabilityVersion,
+) *MapResponseBuilder {
 	b.capVer = capVer
 	return b
 }
 
 // WithSelfNode adds the requesting node to the response.
 func (b *MapResponseBuilder) WithSelfNode() *MapResponseBuilder {
-	nv, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	nv, ok := b.node()
 	if !ok {
-		b.addError(ErrNodeNotFoundMapper)
 		return b
 	}
 
-	_, matchers := b.mapper.state.Filter()
-
 	tailnode, err := nv.TailNode(
 		b.capVer,
-		func(id types.NodeID) []netip.Prefix {
-			// Self node: include own primaries + exit routes (no via steering for self).
-			primaries := policy.ReduceRoutes(nv, b.mapper.state.GetNodePrimaryRoutes(id), matchers)
-
-			return slices.Concat(primaries, nv.ExitRoutes())
+		func(types.NodeID) []netip.Prefix {
+			// A router holds every route it is approved for, whatever
+			// its own policy reaches.
+			return nv.AllApprovedRoutes()
 		},
 		b.mapper.cfg,
 		b.mapper.state.NodeCapMap(nv.ID()),
@@ -96,6 +103,28 @@ func (b *MapResponseBuilder) WithSelfNode() *MapResponseBuilder {
 		b.addError(err)
 		return b
 	}
+
+	if nv.IsTagged() {
+		tailnode.User = taggedSelfUserID(nv.ID())
+	}
+
+	// PrimaryRoutes is what the router serves: the routes it is primary
+	// for, under the rule its peers get them by.
+	tailnode.PrimaryRoutes = slices.DeleteFunc(
+		b.mapper.state.GetNodePrimaryRoutes(nv.ID()),
+		func(p netip.Prefix) bool { return !b.mapper.cfg.ServesRoute(p) },
+	)
+
+	// As on Tailscale SaaS, only a node's own entry is authorised, and an
+	// expired node's stays so and unmarked; the client reads its expiry from
+	// the past KeyExpiry.
+	tailnode.MachineAuthorized = nv.Approved()
+	tailnode.Expired = false
+
+	// As on Tailscale SaaS. A client knows its own version and connection.
+	tailnode.Cap, tailnode.Online, tailnode.LastSeen = 0, nil, nil
+
+	tailnode.Hostinfo = types.SelfHostinfo(tailnode.Hostinfo)
 
 	b.resp.Node = tailnode
 
@@ -137,9 +166,8 @@ func (b *MapResponseBuilder) WithDebugConfig() *MapResponseBuilder {
 
 // WithSSHPolicy adds SSH policy configuration for the requesting node.
 func (b *MapResponseBuilder) WithSSHPolicy() *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
-		b.addError(ErrNodeNotFoundMapper)
 		return b
 	}
 
@@ -163,28 +191,63 @@ func (b *MapResponseBuilder) WithSSHPolicy() *MapResponseBuilder {
 
 // WithDNSConfig adds DNS configuration for the requesting node.
 func (b *MapResponseBuilder) WithDNSConfig() *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
-		b.addError(ErrNodeNotFoundMapper)
 		return b
 	}
 
-	b.resp.DNSConfig = generateDNSConfig(b.mapper.cfg, node, b.mapper.state.NodeCapMap(node.ID()))
+	// A device that waits for approval is not part of the tailnet and
+	// learns none of its names or resolvers.
+	if !node.Approved() {
+		b.resp.DNSConfig = &tailcfg.DNSConfig{}
+
+		return b
+	}
+
+	b.resp.DNSConfig = generateDNSConfig(
+		b.mapper.cfg,
+		node,
+		b.mapper.state.NodeCapMap(node.ID()),
+	)
 
 	return b
 }
 
 // WithUserProfiles adds user profiles for the requesting node and given peers.
-func (b *MapResponseBuilder) WithUserProfiles(peers views.Slice[types.NodeView]) *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+func (b *MapResponseBuilder) WithUserProfiles(
+	peers views.Slice[types.NodeView],
+) *MapResponseBuilder {
+	node, ok := b.node()
 	if !ok {
-		b.addError(ErrNodeNotFoundMapper)
 		return b
 	}
 
 	b.resp.UserProfiles = generateUserProfiles(node, peers)
 
+	if node.IsTagged() {
+		fqdn, err := node.GetFQDN(b.mapper.cfg.DNSConfig.BaseDomain)
+		if err != nil {
+			b.addError(err)
+			return b
+		}
+
+		b.resp.UserProfiles = append(b.resp.UserProfiles, tailcfg.UserProfile{
+			ID:          taggedSelfUserID(node.ID()),
+			LoginName:   strings.TrimSuffix(fqdn, "."),
+			DisplayName: node.GivenName(),
+		})
+	}
+
 	return b
+}
+
+// taggedSelfUserID is the user a tagged node sees itself as: its own, as on
+// SaaS, past every real user ID. Clients take a peer with their own user ID for
+// a device of the same owner, so with the shared tagged-devices ID every tagged
+// peer looked like one: a file target, and a reader of its debug endpoints.
+func taggedSelfUserID(id types.NodeID) tailcfg.UserID {
+	//nolint:gosec // node IDs fit in int64
+	return tailcfg.UserID(types.TaggedDevicesUserID) + 1 + tailcfg.UserID(id)
 }
 
 // WithPacketFilters adds packet filter rules based on policy.
@@ -193,9 +256,8 @@ func (b *MapResponseBuilder) WithUserProfiles(peers views.Slice[types.NodeView])
 // For autogroup:self policies, it returns per-node compiled rules.
 // For global policies, it returns the global filter reduced for this node.
 func (b *MapResponseBuilder) WithPacketFilters() *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
-		b.addError(ErrNodeNotFoundMapper)
 		return b
 	}
 
@@ -217,7 +279,9 @@ func (b *MapResponseBuilder) WithPacketFilters() *MapResponseBuilder {
 }
 
 // WithPeers adds full peer list with policy filtering (for full map response).
-func (b *MapResponseBuilder) WithPeers(peers views.Slice[types.NodeView]) *MapResponseBuilder {
+func (b *MapResponseBuilder) WithPeers(
+	peers views.Slice[types.NodeView],
+) *MapResponseBuilder {
 	tailPeers, err := b.buildTailPeers(peers)
 	if err != nil {
 		b.addError(err)
@@ -230,7 +294,9 @@ func (b *MapResponseBuilder) WithPeers(peers views.Slice[types.NodeView]) *MapRe
 }
 
 // WithPeerChanges adds changed peers with policy filtering (for incremental updates).
-func (b *MapResponseBuilder) WithPeerChanges(peers views.Slice[types.NodeView]) *MapResponseBuilder {
+func (b *MapResponseBuilder) WithPeerChanges(
+	peers views.Slice[types.NodeView],
+) *MapResponseBuilder {
 	tailPeers, err := b.buildTailPeers(peers)
 	if err != nil {
 		b.addError(err)
@@ -245,7 +311,9 @@ func (b *MapResponseBuilder) WithPeerChanges(peers views.Slice[types.NodeView]) 
 // buildTailPeers converts [views.Slice] of [types.NodeView] to a sorted slice of
 // [tailcfg.Node]. The peers come from the NodeStore peer map, which already
 // decided visibility; only each peer's routes are filtered by policy here.
-func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) ([]*tailcfg.Node, error) {
+func (b *MapResponseBuilder) buildTailPeers(
+	peers views.Slice[types.NodeView],
+) ([]*tailcfg.Node, error) {
 	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
 	if !ok {
 		return nil, ErrNodeNotFoundMapper
@@ -259,10 +327,10 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 		return nil, err
 	}
 
-	// Snapshot the per-node policy CapMap once per peer-list build
-	// instead of locking the policy manager per peer. The per-call
-	// path used to take pm.mu N times for an N-peer response.
-	allCapMaps := b.mapper.state.NodeCapMaps()
+	// Snapshot these peers' policy caps under one policy-manager lock.
+	peerCapMaps := b.mapper.state.NodeCapMapsForPeers(peers)
+
+	_, ipv4Disabled := b.mapper.state.NodeCapMap(node.ID())[types.NodeAttrDisableIPv4]
 
 	// Build tail nodes with per-peer via-aware route function.
 	tailPeers := make([]*tailcfg.Node, 0, peers.Len())
@@ -275,16 +343,16 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 		// filtering side-effect inside TailNode survives.
 		tn, err := peer.TailNode(peer.CapVer(), func(_ types.NodeID) []netip.Prefix {
 			return b.mapper.state.RoutesForPeer(node, peer, matchers)
-		}, b.mapper.cfg, allCapMaps[peer.ID()])
+		}, b.mapper.cfg, peerCapMaps[peer.ID()])
 		if err != nil {
 			// One peer with invalid data (e.g. an empty or over-long
 			// GivenName that fails GetFQDN) must not blank out the map for
 			// every node that can see it. Drop the offending peer, log it
 			// with the identity an operator needs to fix it, and keep
 			// building from the remaining valid peers.
-			fix := fmt.Sprintf("headscale nodes rename %d <name>", peer.ID())
+			fix := types.RenameNodeCommand(peer.ID())
 			if errors.Is(err, types.ErrExpiryOutOfRange) {
-				fix = fmt.Sprintf("headscale nodes expire --identifier %d", peer.ID())
+				fix = types.ExpireNodeCommand(peer.ID())
 			}
 
 			log.Warn().Caller().
@@ -292,8 +360,12 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 				Uint64(zf.NodeID, peer.ID().Uint64()).
 				Str(zf.NodeHostname, peer.Hostname()).
 				Uint64("map.viewer.node.id", b.nodeID.Uint64()).
-				Msgf("dropping peer %d from map response: invalid node data; "+
-					"fix with `%s`", peer.ID(), fix)
+				Msgf(
+					"dropping peer %d from map response: invalid node data; "+
+						"fix with `%s`",
+					peer.ID(),
+					fix,
+				)
 
 			continue
 		}
@@ -307,21 +379,47 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 		// the peer satisfies the cap's emission condition; every other
 		// cap stays off the peer view, leaving CapMap empty for most
 		// peers. [policyv2.PeerCapMap] encodes those conditions.
-		tn.CapMap = policyv2.PeerCapMap(peer, allCapMaps[peer.ID()])
+		tn.CapMap = policyv2.PeerCapMap(peer, peerCapMaps[peer.ID()])
+		tn.Hostinfo = types.PeerHostinfo(tn.Hostinfo)
+
+		// A disable-ipv4 holder sees its peers over IPv6 only, as on SaaS, so
+		// their 100.x addresses stay off its interface. Routes stay.
+		if ipv4Disabled {
+			ownIPv4 := func(p netip.Prefix) bool {
+				return p.Addr().Is4() && slices.Contains(tn.Addresses, p)
+			}
+			tn.AllowedIPs = slices.DeleteFunc(tn.AllowedIPs, ownIPv4)
+			tn.Addresses = slices.DeleteFunc(
+				tn.Addresses,
+				func(p netip.Prefix) bool { return p.Addr().Is4() },
+			)
+		}
+
+		// As on Tailscale SaaS, a connected expired peer shows online, but
+		// without the endpoints and home DERP region that would reach it.
+		if peer.IsExpired() {
+			if peer.ActiveSessions() > 0 {
+				tn.Online, tn.LastSeen = new(true), nil
+			}
+
+			tn.Endpoints, tn.HomeDERP = nil, 0
+		}
 
 		tailPeers = append(tailPeers, tn)
 	}
 
 	// Peers is always returned sorted by Node.ID.
-	sort.SliceStable(tailPeers, func(x, y int) bool {
-		return tailPeers[x].ID < tailPeers[y].ID
+	slices.SortStableFunc(tailPeers, func(a, b *tailcfg.Node) int {
+		return cmp.Compare(a.ID, b.ID)
 	})
 
 	return tailPeers, nil
 }
 
 // WithPingRequest adds a PingRequest to the response.
-func (b *MapResponseBuilder) WithPingRequest(pr *tailcfg.PingRequest) *MapResponseBuilder {
+func (b *MapResponseBuilder) WithPingRequest(
+	pr *tailcfg.PingRequest,
+) *MapResponseBuilder {
 	b.resp.PingRequest = pr
 	return b
 }
@@ -329,7 +427,9 @@ func (b *MapResponseBuilder) WithPingRequest(pr *tailcfg.PingRequest) *MapRespon
 // WithPeerChangedPatch adds peer change patches. A patch whose key expiry
 // cannot be encoded is left out, as [MapResponseBuilder.buildTailPeers] leaves
 // out its peer, so it cannot fail the whole response.
-func (b *MapResponseBuilder) WithPeerChangedPatch(changes []*tailcfg.PeerChange) *MapResponseBuilder {
+func (b *MapResponseBuilder) WithPeerChangedPatch(
+	changes []*tailcfg.PeerChange,
+) *MapResponseBuilder {
 	for _, pc := range changes {
 		if pc.KeyExpiry != nil {
 			_, err := types.ValidateExpiry(*pc.KeyExpiry)
@@ -345,7 +445,9 @@ func (b *MapResponseBuilder) WithPeerChangedPatch(changes []*tailcfg.PeerChange)
 }
 
 // WithPeersRemoved adds removed peer IDs.
-func (b *MapResponseBuilder) WithPeersRemoved(removedIDs ...types.NodeID) *MapResponseBuilder {
+func (b *MapResponseBuilder) WithPeersRemoved(
+	removedIDs ...types.NodeID,
+) *MapResponseBuilder {
 	tailscaleIDs := make([]tailcfg.NodeID, 0, len(removedIDs))
 	for _, id := range removedIDs {
 		tailscaleIDs = append(tailscaleIDs, id.NodeID())
@@ -362,8 +464,9 @@ func (b *MapResponseBuilder) Build() (*tailcfg.MapResponse, error) {
 		return nil, multierr.New(b.errs...)
 	}
 
-	// Dumps show the generated response; an unchanged SSHPolicy is
-	// dropped later, per connection, before it reaches the wire.
+	// Dumps show the generated response; [generateMapResponse] drops it
+	// if it is left empty, and an unchanged SSHPolicy is dropped later,
+	// per connection, before it reaches the wire.
 	if debugDumpMapResponsePath != "" {
 		writeDebugMapResponse(b.resp, b.debugType, b.nodeID)
 	}

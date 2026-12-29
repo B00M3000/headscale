@@ -10,13 +10,14 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
-	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"google.golang.org/protobuf/types/known/timestamppb"
 	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
 )
@@ -41,7 +42,7 @@ const (
 // Tagged nodes don't belong to a real user - the tag is their identity.
 // This special user ID is used when rendering tagged nodes in the Tailscale protocol.
 var TaggedDevices = User{
-	Model:       gorm.Model{ID: TaggedDevicesUserID},
+	ID:          TaggedDevicesUserID,
 	Name:        "tagged-devices",
 	DisplayName: "Tagged Devices",
 }
@@ -94,6 +95,7 @@ type User struct {
 	// same as RegistrationMethod, without authkey.
 	Provider string
 
+	// TODO(kradalby): See if we can fill in Gravatar here.
 	ProfilePicURL string
 }
 
@@ -144,16 +146,159 @@ func (u *User) Display() string {
 	return cmp.Or(u.DisplayName, u.Username())
 }
 
-// TODO(kradalby): See if we can fill in Gravatar here.
-func (u *User) profilePicURL() string {
-	return u.ProfilePicURL
+// FromIdentityProvider reports whether an identity provider owns the user.
+// The provider identifier decides it, as it decides the unique index on the
+// name; Provider is a label that older rows can lack.
+func (u *User) FromIdentityProvider() bool {
+	return u.ProviderIdentifier.Valid
+}
+
+// Username returns the user's login name via the view; see [User.Username].
+func (v UserView) Username() string {
+	if !v.Valid() {
+		return ""
+	}
+
+	return v.ж.Username()
+}
+
+// FromIdentityProvider reports it via the view; see [User.FromIdentityProvider].
+func (v UserView) FromIdentityProvider() bool {
+	return v.Valid() && v.ж.FromIdentityProvider()
+}
+
+// Display returns the user's display name via the view; see [User.Display].
+func (v UserView) Display() string {
+	if !v.Valid() {
+		return ""
+	}
+
+	return v.ж.Display()
+}
+
+var (
+	ErrUserEmailInvalid         = errors.New("email is not an email address")
+	ErrUserProfilePicURLInvalid = errors.New(
+		"profile picture URL is not an absolute http or https URL",
+	)
+	ErrUserTextInvalid = errors.New(
+		"text has a control or bidirectional formatting character",
+	)
+
+	ErrUsernameTooShort = errors.New(
+		"username must be at least 2 characters long",
+	)
+	ErrUsernameMustStartLetterOrDigit = errors.New(
+		"username must start with a letter or a digit 0-9",
+	)
+	ErrUsernameTooManyAt = errors.New(
+		"username cannot contain more than one '@'",
+	)
+	ErrUsernameInvalidChar = errors.New("username contains invalid character")
+)
+
+// ValidateUsername checks the name of a user, counted in runes: at least 2
+// characters, starting with a letter or a digit 0-9, of letters, digits, '-',
+// '.', '_' and at most one '@'. Names left DNS long ago, so a digit may lead;
+// only ASCII ones, as no Tailscale rule allows others and narrowing later
+// would break stored names.
+func ValidateUsername(username string) error {
+	first, width := utf8.DecodeRuneInString(username)
+	if width == len(username) {
+		return ErrUsernameTooShort
+	}
+
+	if !unicode.IsLetter(first) && (first < '0' || first > '9') {
+		return ErrUsernameMustStartLetterOrDigit
+	}
+
+	atCount := 0
+
+	for _, char := range username {
+		switch {
+		case unicode.IsLetter(char),
+			unicode.IsDigit(char),
+			char == '-',
+			char == '.',
+			char == '_':
+			// Valid characters
+		case char == '@':
+			atCount++
+			if atCount > 1 {
+				return ErrUsernameTooManyAt
+			}
+		default:
+			return fmt.Errorf("%w: '%c'", ErrUsernameInvalidChar, char)
+		}
+	}
+
+	return nil
+}
+
+// ValidateUserText refuses a text of a user that could change how a terminal
+// or a page shows what follows it: a control character, and the
+// bidirectional embedding, override and isolate characters. Every peer and
+// the admin's terminal show these texts.
+func ValidateUserText(s string) error {
+	for _, r := range s {
+		if unicode.IsControl(r) || (r >= '\u202a' && r <= '\u202e') ||
+			(r >= '\u2066' && r <= '\u2069') {
+			return ErrUserTextInvalid
+		}
+	}
+
+	return nil
+}
+
+// ValidateEmail checks the email of a local user: empty, or one bare
+// address. A name or comment around it ("Alice <a@b>") is refused, because
+// the policy matches the stored text.
+func ValidateEmail(email string) error {
+	if email == "" {
+		return nil
+	}
+
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Name != "" || addr.Address != email {
+		return ErrUserEmailInvalid
+	}
+
+	return nil
+}
+
+// ValidateProfilePicURL checks the picture URL of a local user: empty, or an
+// absolute http or https URL with a host and no user info. Clients show it
+// as an image, so a relative path or another scheme such as javascript: is
+// refused, and so is a credential in the URL. An IP literal is a host: a
+// self-hosted setup may serve its pictures from one.
+func ValidateProfilePicURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil {
+		return ErrUserProfilePicURLInvalid
+	}
+
+	return nil
+}
+
+// CreatedAt returns when the user was created.
+func (v UserView) CreatedAt() time.Time {
+	if !v.Valid() {
+		return time.Time{}
+	}
+
+	return v.ж.CreatedAt
 }
 
 func (u *User) TailscaleUser() tailcfg.User {
 	return tailcfg.User{
 		ID:            tailcfg.UserID(u.ID), //nolint:gosec // UserID is bounded
 		DisplayName:   u.Display(),
-		ProfilePicURL: u.profilePicURL(),
+		ProfilePicURL: u.ProfilePicURL,
 		Created:       u.CreatedAt,
 	}
 }
@@ -171,11 +316,12 @@ func (u UserView) ID() uint {
 
 func (u *User) TailscaleLogin() tailcfg.Login {
 	return tailcfg.Login{
-		ID:            tailcfg.LoginID(u.ID), //nolint:gosec // safe conversion for user ID
+		//nolint:gosec // safe conversion for user ID
+		ID:            tailcfg.LoginID(u.ID),
 		Provider:      u.Provider,
 		LoginName:     u.Username(),
 		DisplayName:   u.Display(),
-		ProfilePicURL: u.profilePicURL(),
+		ProfilePicURL: u.ProfilePicURL,
 	}
 }
 
@@ -188,34 +334,12 @@ func (u *User) TailscaleUserProfile() tailcfg.UserProfile {
 		ID:            tailcfg.UserID(u.ID), //nolint:gosec // UserID is bounded
 		LoginName:     u.Username(),
 		DisplayName:   u.Display(),
-		ProfilePicURL: u.profilePicURL(),
+		ProfilePicURL: u.ProfilePicURL,
 	}
 }
 
 func (u UserView) TailscaleUserProfile() tailcfg.UserProfile {
 	return u.ж.TailscaleUserProfile()
-}
-
-func (u *User) Proto() *v1.User {
-	// Use Name if set, otherwise fall back to Username() which provides
-	// a display-friendly identifier (Email > ProviderIdentifier > ID).
-	// This ensures OIDC users (who typically have empty Name) display
-	// their email, while CLI users retain their original Name.
-	name := u.Name
-	if name == "" {
-		name = u.Username()
-	}
-
-	return &v1.User{
-		Id:            uint64(u.ID),
-		Name:          name,
-		CreatedAt:     timestamppb.New(u.CreatedAt),
-		DisplayName:   u.DisplayName,
-		Email:         u.Email,
-		ProviderId:    u.ProviderIdentifier.String,
-		Provider:      u.Provider,
-		ProfilePicUrl: u.ProfilePicURL,
-	}
 }
 
 // MarshalZerologObject implements [zerolog.LogObjectMarshaler] for safe logging.
@@ -354,6 +478,13 @@ func (c *OIDCClaims) Identifier() string {
 	return CleanIdentifier(result)
 }
 
+// IdentifierKeepsSubject reports whether the stored key preserves the subject.
+// Refusing altered subjects avoids changing existing provider identifiers.
+func (c *OIDCClaims) IdentifierKeepsSubject() bool {
+	return c.Identifier() == CleanIdentifier(c.Iss)+"/"+
+		(&url.URL{Path: c.Sub, RawPath: c.Sub}).EscapedPath()
+}
+
 // CleanIdentifier cleans a potentially malformed identifier by removing double slashes
 // while preserving protocol specifications like http://. This function will:
 // - Trim all whitespace from the beginning and end of the identifier
@@ -376,19 +507,7 @@ func CleanIdentifier(identifier string) string {
 	u, err := url.Parse(identifier)
 	if err == nil && u.Scheme != "" {
 		// Clean path by removing empty segments and whitespace within segments
-		parts := strings.FieldsFunc(u.Path, func(c rune) bool { return c == '/' })
-		for i, part := range parts {
-			parts[i] = strings.TrimSpace(part)
-		}
-		// Remove empty parts after trimming
-		cleanParts := make([]string, 0, len(parts))
-		for _, part := range parts {
-			if part != "" {
-				cleanParts = append(cleanParts, part)
-			}
-		}
-
-		if len(cleanParts) == 0 {
+		if cleanParts := cleanSlashSegments(u.Path); len(cleanParts) == 0 {
 			u.Path = ""
 		} else {
 			u.Path = "/" + strings.Join(cleanParts, "/")
@@ -400,21 +519,27 @@ func CleanIdentifier(identifier string) string {
 	}
 
 	// Handle non-URL identifiers
-	parts := strings.FieldsFunc(identifier, func(c rune) bool { return c == '/' })
-	// Clean whitespace from each part
-	cleanParts := make([]string, 0, len(parts))
-	for _, part := range parts {
-		trimmed := strings.TrimSpace(part)
-		if trimmed != "" {
-			cleanParts = append(cleanParts, trimmed)
-		}
-	}
-
+	cleanParts := cleanSlashSegments(identifier)
 	if len(cleanParts) == 0 {
 		return ""
 	}
 
 	return strings.Join(cleanParts, "/")
+}
+
+// cleanSlashSegments splits s on '/', trims whitespace from each segment, and
+// returns the non-empty segments.
+func cleanSlashSegments(s string) []string {
+	parts := strings.FieldsFunc(s, func(c rune) bool { return c == '/' })
+
+	cleanParts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			cleanParts = append(cleanParts, part)
+		}
+	}
+
+	return cleanParts
 }
 
 type OIDCUserInfo struct {
@@ -432,12 +557,14 @@ type OIDCUserInfo struct {
 // FromClaim overrides a [User] from OIDC claims.
 // All fields will be updated, except for the ID.
 func (u *User) FromClaim(claims *OIDCClaims, emailVerifiedRequired bool) {
-	err := util.ValidateUsername(claims.Username)
+	err := ValidateUsername(claims.Username)
 	if err == nil {
 		u.Name = claims.Username
 	} else {
 		log.Debug().Caller().Err(err).Msgf("username %s is not valid", claims.Username)
 	}
+
+	u.Email = ""
 
 	if claims.EmailVerified || !FlexibleBoolean(emailVerifiedRequired) {
 		_, err = mail.ParseAddress(claims.Email)

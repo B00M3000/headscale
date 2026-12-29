@@ -1,10 +1,12 @@
 package v2
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"net/netip"
 	"slices"
@@ -16,8 +18,11 @@ import (
 	"github.com/juanfont/headscale/hscontrol/policy/matcher"
 	"github.com/juanfont/headscale/hscontrol/policy/policyutil"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog/log"
+	"github.com/tailscale/hujson"
 	"go4.org/netipx"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
@@ -29,6 +34,61 @@ import (
 // ErrInvalidTagOwner is returned when a tag owner is not an [Alias] type.
 var ErrInvalidTagOwner = errors.New("tag owner is not an Alias")
 
+// ErrPolicyEmpty is returned by [PolicyManager.SetPolicy] for a zero-length policy.
+var ErrPolicyEmpty = errors.New(`policy is empty, use "{}" to allow all`)
+
+// ErrPolicyNotObject is a policy text whose value is not an object, such as
+// null, a list or a string.
+var ErrPolicyNotObject = errors.New("the policy must be an object, such as {}")
+
+// ErrPolicyNUL is a policy text with a NUL byte, which PostgreSQL cannot
+// store, even in a comment.
+var ErrPolicyNUL = errors.New(
+	"the text has a NUL byte, which a policy cannot hold; remove it",
+)
+
+// CheckPolicyText is what the text b is as a policy, the one answer that
+// start-up, a reload, the watch of the file and a write of API v0 give for
+// the same bytes: [ErrPolicyNUL], placed, for a text with a NUL byte,
+// [ErrPolicyEmpty] for a text that is empty or only white space,
+// [ErrPolicyNotObject], placed, for a value that is not an object, nil
+// otherwise. A text that does not parse is nil here; the parse says why. The
+// older APIs keep taking null, which installs no policy.
+func CheckPolicyText(b []byte) error {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		line, col := lineColumn(b, i)
+
+		return &placedError{
+			err:     ErrPolicyNUL,
+			message: ErrPolicyNUL.Error(),
+			line:    line,
+			column:  col,
+		}
+	}
+
+	ast, err := hujson.Parse(bytes.Clone(b))
+	if err != nil {
+		if len(bytes.TrimSpace(b)) == 0 {
+			return ErrPolicyEmpty
+		}
+
+		return nil
+	}
+
+	if ast.Value.Kind() == '{' {
+		return nil
+	}
+
+	line, col := lineColumn(b, ast.StartOffset)
+
+	return &placedError{
+		err:     ErrPolicyNotObject,
+		message: ErrPolicyNotObject.Error(),
+		line:    line,
+		column:  col,
+	}
+}
+
 type PolicyManager struct {
 	// RWMutex, not Mutex, so concurrent map generation does not serialise on
 	// reads. The per-node caches are xsync.Maps so a read can fill them without
@@ -37,6 +97,14 @@ type PolicyManager struct {
 	pol   *Policy
 	users []types.User
 	nodes views.Slice[types.NodeView]
+	// nodesByID indexes nodes; see [PolicyManager.cacheableLocked].
+	nodesByID map[types.NodeID]types.NodeView
+
+	// resolvedPol is pol with its tags indexed and its groups resolved
+	// against users and nodes, see [Policy.withNodesByTag] and
+	// [Policy.withResolvedGroups]. Readers that resolve aliases on demand
+	// go through it; pol itself is what is hashed.
+	resolvedPol *Policy
 
 	filterHash deephash.Sum
 	filter     []tailcfg.FilterRule
@@ -62,11 +130,21 @@ type PolicyManager struct {
 	// Lazy map of SSH policies
 	sshPolicyMap *xsync.Map[types.NodeID, *tailcfg.SSHPolicy]
 
+	// sshRules are the SSH rules with sources and destinations
+	// pre-resolved, shared by every node's policy in sshPolicyMap so
+	// the principal lists exist once rather than once per rule and
+	// node. They are reset to nil wherever sshPolicyMap is cleared
+	// and filled by the first SSHPolicy call after that; sshRulesMu
+	// serialises that fill between readers of mu.
+	sshRulesMu sync.Mutex
+	sshRules   []compiledSSHRule
+
 	// compiledGrants are the grants with sources pre-resolved.
 	// The single source of truth for filter compilation. Both
 	// global and per-node filter rules are derived from these.
 	compiledGrants []compiledGrant
 	userNodeIdx    userNodeIndex
+	ownerIdx       ownerIndex
 
 	// Lazy map of per-node filter rules (reduced, for packet filters)
 	filterRulesMap *xsync.Map[types.NodeID, []tailcfg.FilterRule]
@@ -90,8 +168,16 @@ type PolicyManager struct {
 	nodeAttrsHashes  map[types.NodeID]deephash.Sum
 	nodeAttrsChanged []types.NodeID
 
-	// Skip the policy lock when no node-attribute refresh is pending.
+	// nodesGen counts SetNodes calls that reported a change, so a caller
+	// can tell the policy moved even when another goroutine (the
+	// NodeStore writer) applied the SetNodes.
+	nodesGen atomic.Uint64
+
+	// nodeAttrsPending mirrors len(nodeAttrsChanged) > 0 so the drain,
+	// called on every dispatched change, skips pm.mu when idle.
 	nodeAttrsPending atomic.Bool
+
+	routerSession func(types.NodeID) (time.Time, bool)
 }
 
 // filterAndPolicy combines the compiled filter rules with policy content for hashing.
@@ -102,43 +188,47 @@ type filterAndPolicy struct {
 	Policy *Policy
 }
 
-// validateUserReferences surfaces ambiguous user@ tokens at policy load so
-// duplicate DB rows fail loudly instead of silently dropping rules.
+// validateUserReferences reports ambiguous user@ tokens so writes can refuse them.
 // Missing-user tokens stay tolerant. Empty users → no-op for
 // syntax-only checks.
 func validateUserReferences(pol *Policy, users types.Users) error {
-	if pol == nil || len(users) == 0 {
-		return nil
-	}
-
 	var errs []error
 
-	check := func(u *Username) {
-		if u == nil {
+	for u, matches := range ambiguousUsers(pol, users) {
+		_, err := u.resolveUser(users)
+		errs = append(
+			errs,
+			&ambiguousUserError{err: err, token: string(*u), users: matches},
+		)
+	}
+
+	return multierr.New(errs...)
+}
+
+// ambiguousUsers yields every place pol names a user that more than one of
+// users matches, with those users.
+func ambiguousUsers(pol *Policy, users types.Users) iter.Seq2[*Username, types.Users] {
+	return func(yield func(*Username, types.Users) bool) {
+		if pol == nil || len(users) == 0 {
 			return
 		}
 
-		_, err := u.resolveUser(users)
-		if err != nil && errors.Is(err, ErrMultipleUsersFound) {
-			errs = append(errs, err)
-		}
-	}
+		pol.walkUsernames(func(u *Username) bool {
+			matches := u.matches(users)
 
-	checkAlias := func(a Alias) {
-		if u, ok := a.(*Username); ok {
-			check(u)
-		}
+			return len(matches) < 2 || yield(u, matches)
+		})
 	}
+}
 
-	checkOwner := func(o Owner) {
-		if u, ok := o.(*Username); ok {
-			check(u)
-		}
-	}
+// walkUsernames calls fn with every user token in pol that names users,
+// until fn returns false.
+func (pol *Policy) walkUsernames(fn func(*Username) bool) {
+	ok := true
 
-	checkAutoApprover := func(aa AutoApprover) {
-		if u, ok := aa.(*Username); ok {
-			check(u)
+	check := func(v any) {
+		if u, isUser := v.(*Username); ok && isUser && u != nil {
+			ok = fn(u)
 		}
 	}
 
@@ -150,47 +240,86 @@ func validateUserReferences(pol *Policy, users types.Users) error {
 
 	for _, owners := range pol.TagOwners {
 		for _, o := range owners {
-			checkOwner(o)
+			check(o)
 		}
 	}
 
 	for _, approvers := range pol.AutoApprovers.Routes {
 		for _, aa := range approvers {
-			checkAutoApprover(aa)
+			check(aa)
 		}
 	}
 
 	for _, aa := range pol.AutoApprovers.ExitNode {
-		checkAutoApprover(aa)
+		check(aa)
 	}
 
 	for _, acl := range pol.ACLs {
 		for _, src := range acl.Sources {
-			checkAlias(src)
+			check(src)
 		}
 
 		for _, dst := range acl.Destinations {
-			checkAlias(dst.Alias)
+			check(dst.Alias)
+		}
+	}
+
+	for _, grant := range pol.Grants {
+		for _, src := range grant.Sources {
+			check(src)
+		}
+
+		for _, dst := range grant.Destinations {
+			check(dst)
+		}
+	}
+
+	for _, attr := range pol.NodeAttrs {
+		for _, target := range attr.Targets {
+			check(target)
 		}
 	}
 
 	for _, ssh := range pol.SSHs {
 		for _, src := range ssh.Sources {
-			checkAlias(src)
+			check(src)
 		}
 
 		for _, dst := range ssh.Destinations {
-			checkAlias(dst)
+			check(dst)
 		}
 	}
+}
 
-	return multierr.New(errs...)
+// AmbiguousUsers is every user token of the policy in force that more than
+// one user matches, sorted. Such a token matches nobody.
+func (pm *PolicyManager) AmbiguousUsers() []string {
+	if pm == nil {
+		return nil
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	var tokens []string
+
+	for u := range ambiguousUsers(pm.pol, pm.users) {
+		tokens = append(tokens, string(*u))
+	}
+
+	slices.Sort(tokens)
+
+	return slices.Compact(tokens)
 }
 
 // NewPolicyManager creates a new [PolicyManager] from a policy file and a list of users and nodes.
 // It returns an error if the policy file is invalid.
 // The policy manager will update the filter rules based on the users and nodes.
-func NewPolicyManager(b []byte, users []types.User, nodes views.Slice[types.NodeView]) (*PolicyManager, error) {
+func NewPolicyManager(
+	b []byte,
+	users []types.User,
+	nodes views.Slice[types.NodeView],
+) (*PolicyManager, error) {
 	policy, err := unmarshalPolicy(b)
 	if err != nil {
 		return nil, fmt.Errorf("parsing policy: %w", err)
@@ -198,13 +327,14 @@ func NewPolicyManager(b []byte, users []types.User, nodes views.Slice[types.Node
 
 	err = validateUserReferences(policy, users)
 	if err != nil {
-		return nil, fmt.Errorf("validating policy user references: %w", err)
+		log.Error().Err(err).Msg("ambiguous policy users at boot")
 	}
 
 	pm := PolicyManager{
 		pol:                policy,
 		users:              users,
 		nodes:              nodes,
+		nodesByID:          nodeIDViewMap(nodes),
 		sshPolicyMap:       xsync.NewMap[types.NodeID, *tailcfg.SSHPolicy](),
 		filterRulesMap:     xsync.NewMap[types.NodeID, []tailcfg.FilterRule](),
 		matchersForNodeMap: xsync.NewMap[types.NodeID, []matcher.Match](),
@@ -215,43 +345,99 @@ func NewPolicyManager(b []byte, users []types.User, nodes views.Slice[types.Node
 		return nil, err
 	}
 
+	warnMalformedNextDNSAttrs(policy)
+
 	// Boot path: log a warning if the stored policy's tests would
 	// fail against the current users and nodes, but keep the server
 	// running. A stale stored policy (e.g. referencing a user that
 	// was deleted while the server was offline) should not block
 	// boot; the operator finds out via logs and re-runs the write
 	// boundary when they are ready.
-	if testErr := pm.RunTests(); testErr != nil { //nolint:noinlineerr // boot path: warn-and-continue, not return
-		log.Warn().Err(testErr).Msg("policy tests failed at boot; server starting anyway, fix the policy and reload")
+	//nolint:noinlineerr // boot path: warn-and-continue, not return
+	if testErr := pm.RunTests(); testErr != nil {
+		log.Warn().
+			Err(testErr).
+			Msg("policy tests failed at boot; server starting anyway, fix the policy and reload")
 	}
 
-	if testErr := pm.RunSSHTests(); testErr != nil { //nolint:noinlineerr // boot path: warn-and-continue, not return
-		log.Warn().Err(testErr).Msg("policy sshTests failed at boot; server starting anyway, fix the policy and reload")
+	//nolint:noinlineerr // boot path: warn-and-continue, not return
+	if testErr := pm.RunSSHTests(); testErr != nil {
+		log.Warn().
+			Err(testErr).
+			Msg("policy sshTests failed at boot; server starting anyway, fix the policy and reload")
 	}
 
 	return &pm, nil
 }
 
 // updateLocked updates the filter rules based on the current policy and nodes.
-// It must be called with the lock held.
+// It must be called with the lock held. Every step that can fail runs before
+// pm is written, so a caller that restores its own input on error leaves pm
+// as it was, and a retry with the same input recompiles.
 func (pm *PolicyManager) updateLocked() (bool, error) {
+	// One tag index and one resolution of every group serve this whole
+	// compile; each step below would otherwise resolve them again for
+	// every rule naming them.
+	pol := pm.pol.withNodesByTag(pm.nodes).withResolvedGroups(pm.users, pm.nodes)
+
 	// Compile all grants once. Both global and per-node filter
 	// rules are derived from these compiled grants.
-	pm.compiledGrants = pm.pol.compileGrants(pm.users, pm.nodes)
-	pm.userNodeIdx = buildUserNodeIndex(pm.nodes)
-	pm.needsPerNodeFilter = hasPerNodeGrants(pm.compiledGrants)
-	pm.viaTargetTags = collectViaTargetTags(pm.compiledGrants)
+	grants := pol.compileGrants(pm.users, pm.nodes)
 
-	relayTargetIPs, err := collectRelayTargetIPs(pm.compiledGrants)
+	relayTargetIPs, err := collectRelayTargetIPs(grants)
 	if err != nil {
 		return false, fmt.Errorf("collecting relay target IPs: %w", err)
 	}
 
+	// Order matters, tags might be used in autoapprovers, so we need to ensure
+	// that the map for tag owners is resolved before resolving autoapprovers.
+	// TODO(kradalby): Order might not matter after #2417
+	tagMap, err := resolveTagOwners(pol, pm.users, pm.nodes)
+	if err != nil {
+		return false, fmt.Errorf("resolving tag owners map: %w", err)
+	}
+
+	autoMap, exitSet, err := resolveAutoApprovers(pol, pm.users, pm.nodes)
+	if err != nil {
+		return false, fmt.Errorf("resolving auto approvers map: %w", err)
+	}
+
+	// Fast path for the common steady-state shape: tailnet has no
+	// nodeAttrs entries and never had any. Skip the compile + per-node
+	// hash walk entirely. As soon as the operator adds a nodeAttrs
+	// entry pm.nodeAttrsHashes becomes non-empty and the gate opens.
+	refreshNodeAttrs := pm.pol == nil ||
+		len(pm.pol.NodeAttrs) > 0 ||
+		pm.pol.RandomizeClientPort ||
+		len(pm.nodeAttrsHashes) > 0
+
+	var nodeAttrs map[types.NodeID]tailcfg.NodeCapMap
+	if refreshNodeAttrs {
+		nodeAttrs, err = pol.compileNodeAttrs(pm.users, pm.nodes)
+		if err != nil {
+			return false, fmt.Errorf("compiling nodeAttrs: %w", err)
+		}
+	}
+
+	pm.resolvedPol = pol
+	pm.compiledGrants = grants
+	pm.userNodeIdx = buildUserNodeIndex(pm.nodes)
+	pm.ownerIdx = buildOwnerIndex(pm.userNodeIdx)
+	precomputeSelfRules(pm.compiledGrants, pm.userNodeIdx)
+	pm.needsPerNodeFilter = hasPerNodeGrants(pm.compiledGrants)
+	pm.viaTargetTags = collectViaTargetTags(pm.compiledGrants)
 	pm.relayTargetIPs = relayTargetIPs
+
+	// Writes past the limit are refused; this is the tailnet outgrowing a
+	// policy already in force, which keeps applying.
+	if n := compiledDstPorts(pm.compiledGrants, pm.nodes); n > maxResolvedDstPorts {
+		log.Warn().Int64("entries", n).Int64("limit", maxResolvedDstPorts).
+			Msg("policy destinations resolve past the limit a policy write may set")
+	}
 
 	var filter []tailcfg.FilterRule
 	if pm.pol == nil || (pm.pol.ACLs == nil && pm.pol.Grants == nil) {
-		filter = tailcfg.FilterAllowAll
+		filter = noRulesFilter(pm.users, pm.nodes)
 	} else {
 		filter = globalFilterRules(pm.compiledGrants)
 	}
@@ -282,14 +468,6 @@ func (pm *PolicyManager) updateLocked() (bool, error) {
 		pm.matchers = matcher.MatchesFromFilterRules(pm.filter)
 	}
 
-	// Order matters, tags might be used in autoapprovers, so we need to ensure
-	// that the map for tag owners is resolved before resolving autoapprovers.
-	// TODO(kradalby): Order might not matter after #2417
-	tagMap, err := resolveTagOwners(pm.pol, pm.users, pm.nodes)
-	if err != nil {
-		return false, fmt.Errorf("resolving tag owners map: %w", err)
-	}
-
 	tagOwnerMapHash := deephash.Hash(&tagMap)
 
 	tagOwnerChanged := tagOwnerMapHash != pm.tagOwnerMapHash
@@ -304,11 +482,6 @@ func (pm *PolicyManager) updateLocked() (bool, error) {
 
 	pm.tagOwnerMap = tagMap
 	pm.tagOwnerMapHash = tagOwnerMapHash
-
-	autoMap, exitSet, err := resolveAutoApprovers(pm.pol, pm.users, pm.nodes)
-	if err != nil {
-		return false, fmt.Errorf("resolving auto approvers map: %w", err)
-	}
 
 	autoApproveMapHash := deephash.Hash(&autoMap)
 
@@ -338,20 +511,20 @@ func (pm *PolicyManager) updateLocked() (bool, error) {
 	pm.exitSet = exitSet
 	pm.exitSetHash = exitSetHash
 
-	// Recompile per-node nodeAttrs CapMap and append the diff to
+	// Install the per-node nodeAttrs CapMap and append the diff to
 	// pm.nodeAttrsChanged. The drain (NodesWithChangedCapMap) returns
 	// the accumulated union of every change since the last drain;
 	// SetUsers/SetNodes appending between SetPolicy and the drain
 	// cannot lose the policy-reload diff.
-	err = pm.refreshNodeAttrsLocked()
-	if err != nil {
-		return false, err
+	if refreshNodeAttrs {
+		pm.refreshNodeAttrsLocked(nodeAttrs)
 	}
 
 	// Determine if we need to send updates to nodes
 	// filterChanged now includes policy content changes (via combined hash),
 	// so it will detect changes even for autogroup:self where compiled filter is empty
-	needsUpdate := filterChanged || tagOwnerChanged || autoApproveChanged || exitSetChanged
+	needsUpdate := filterChanged || tagOwnerChanged || autoApproveChanged ||
+		exitSetChanged
 
 	// Only clear caches if we're actually going to send updates
 	// This prevents clearing caches when nothing changed, which would leave nodes
@@ -363,6 +536,7 @@ func (pm *PolicyManager) updateLocked() (bool, error) {
 		// policies for nodes that have changed. Particularly if the only difference is
 		// that nodes has been added or removed.
 		pm.sshPolicyMap.Clear()
+		pm.sshRules = nil
 		pm.filterRulesMap.Clear()
 		pm.matchersForNodeMap.Clear()
 	}
@@ -415,6 +589,22 @@ func (pm *PolicyManager) NodeNeedsPeerRecompute(node types.NodeView) bool {
 		return true
 	}
 
+	return pm.isViaTargetLocked(node)
+}
+
+// NodeIsViaTarget reports whether a grant steers traffic through node.
+func (pm *PolicyManager) NodeIsViaTarget(node types.NodeView) bool {
+	if pm == nil || !node.Valid() {
+		return false
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	return pm.isViaTargetLocked(node)
+}
+
+func (pm *PolicyManager) isViaTargetLocked(node types.NodeView) bool {
 	for tag := range pm.viaTargetTags {
 		if node.HasTag(string(tag)) {
 			return true
@@ -429,7 +619,10 @@ func (pm *PolicyManager) NodeNeedsPeerRecompute(node types.NodeView) bool {
 // auto-approval) and emit check URLs of the form
 // /machine/ssh/action/{src}/to/{dst}?local_user={local_user} per the
 // SaaS wire format. Cache is invalidated on policy reload.
-func (pm *PolicyManager) SSHPolicy(baseURL string, node types.NodeView) (*tailcfg.SSHPolicy, error) {
+func (pm *PolicyManager) SSHPolicy(
+	baseURL string,
+	node types.NodeView,
+) (*tailcfg.SSHPolicy, error) {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
@@ -437,14 +630,38 @@ func (pm *PolicyManager) SSHPolicy(baseURL string, node types.NodeView) (*tailcf
 		return sshPol, nil
 	}
 
-	sshPol, err := pm.pol.compileSSHPolicy(baseURL, pm.users, node, pm.nodes)
+	rules, err := pm.sshRulesLocked(baseURL)
 	if err != nil {
 		return nil, fmt.Errorf("compiling SSH policy: %w", err)
 	}
 
-	pm.sshPolicyMap.Store(node.ID(), sshPol)
+	sshPol := sshPolicyForNode(rules, node)
+
+	if pm.cacheableLocked(node) {
+		pm.sshPolicyMap.Store(node.ID(), sshPol)
+	}
 
 	return sshPol, nil
+}
+
+// sshRulesLocked returns the compiled SSH rules, compiling them on first
+// access. It must be called with pm.mu held, for reading or writing;
+// writers reset pm.sshRules directly. The rules keep the baseURL of the
+// call that compiled them; [state.State] always passes the server URL.
+func (pm *PolicyManager) sshRulesLocked(baseURL string) ([]compiledSSHRule, error) {
+	pm.sshRulesMu.Lock()
+	defer pm.sshRulesMu.Unlock()
+
+	if pm.sshRules == nil {
+		rules, err := pm.resolvedPol.compileSSHRules(baseURL, pm.users, pm.nodes)
+		if err != nil {
+			return nil, err
+		}
+
+		pm.sshRules = rules
+	}
+
+	return pm.sshRules, nil
 }
 
 // SSHCheckParams resolves the SSH check period for src logging in to dst
@@ -496,7 +713,7 @@ func (pm *PolicyManager) SSHCheckParams(
 		}
 
 		// Resolve sources and check if src node matches.
-		srcIPs, err := rule.Sources.Resolve(pm.pol, pm.users, pm.nodes)
+		srcIPs, err := rule.Sources.Resolve(pm.resolvedPol, pm.users, pm.nodes)
 		if err != nil || srcIPs == nil {
 			continue
 		}
@@ -523,7 +740,7 @@ func (pm *PolicyManager) SSHCheckParams(
 
 			hasOtherDests = true
 
-			dstIPs, err := dst.Resolve(pm.pol, pm.users, pm.nodes)
+			dstIPs, err := dst.Resolve(pm.resolvedPol, pm.users, pm.nodes)
 			if err != nil || dstIPs == nil {
 				continue
 			}
@@ -562,18 +779,26 @@ func sshNodesShareUser(srcNode, dstNode types.NodeView) bool {
 // sshRuleAllowsUser reports whether rule lets src log in as localUser,
 // mirroring the SSHUsers maps compileSSHPolicy emits: root when listed,
 // other users via autogroup:nonroot or a literal name, and anyone, root
-// included, whose name is the source user's localpart.
-func (pm *PolicyManager) sshRuleAllowsUser(rule SSH, srcNode types.NodeView, localUser string) bool {
+// included, whose name is the source user's localpart. Login "0" only the
+// last way: the rule that maps root maps it to no local user.
+func (pm *PolicyManager) sshRuleAllowsUser(
+	rule SSH,
+	srcNode types.NodeView,
+	localUser string,
+) bool {
 	isRoot := localUser == "root"
 
 	switch {
 	case localUser == "":
 		return false
+	case localUser == uidZeroLogin:
 	case isRoot && rule.Users.ContainsRoot(),
 		!isRoot && rule.Users.ContainsNonRoot(),
 		!isRoot && slices.Contains(rule.Users.NormalUsers(), SSHUser(localUser)):
 		return true
-	case srcNode.IsTagged() || !srcNode.User().Valid() || !rule.Users.ContainsLocalpart():
+	}
+
+	if !nodeHasUserIdentity(srcNode) || !rule.Users.ContainsLocalpart() {
 		return false
 	}
 
@@ -584,20 +809,41 @@ func (pm *PolicyManager) sshRuleAllowsUser(rule SSH, srcNode types.NodeView, loc
 
 func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 	if len(polB) == 0 {
-		return false, nil
+		return false, ErrPolicyEmpty
 	}
 
 	pol, err := unmarshalPolicy(polB)
 	if err != nil {
-		return false, fmt.Errorf("parsing policy: %w", err)
+		return false, &contextError{
+			context:     "parsing policy",
+			err:         err,
+			beforeTests: true,
+		}
 	}
 
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	pm.mu.RLock()
+	users, nodes := pm.users, pm.nodes
+	pm.mu.RUnlock()
 
-	err = validateUserReferences(pol, pm.users)
+	err = validateUserReferences(pol, users)
 	if err != nil {
-		return false, fmt.Errorf("validating policy user references: %w", err)
+		return false, &contextError{
+			context:     "validating policy user references",
+			err:         err,
+			beforeTests: true,
+		}
+	}
+
+	// Before the tests, which compile the policy too.
+	err = pol.withNodesByTag(nodes).
+		withResolvedGroups(users, nodes).
+		checkResolvedDstPorts(users, nodes)
+	if err != nil {
+		return false, &contextError{
+			context:     "resolving policy destinations",
+			err:         err,
+			beforeTests: true,
+		}
 	}
 
 	// SetPolicy is the user-write boundary. Tests evaluate against a
@@ -605,16 +851,24 @@ func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 	// they fail, return without mutating the live PolicyManager so the
 	// failed write does not knock the running config offline.
 	//
+	// They run before the write lock is taken: how long they take is up
+	// to the policy author, and every map response and node write needs
+	// the lock. A user or node that changes meanwhile counts as changed
+	// right after the write.
+	//
 	// Aggregate ACL and SSH test failures via multierr so operators
 	// see both classes in a single response instead of having to
 	// fix-and-retry to discover the second one.
 	testErr := multierr.New(
-		evaluateTests(pol, pm.users, pm.nodes),
-		evaluateSSHTests(pol, pm.users, pm.nodes),
+		evaluateTests(pol, users, nodes),
+		evaluateSSHTests(pol, users, nodes),
 	)
 	if testErr != nil {
 		return false, testErr
 	}
+
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
 
 	// Log policy metadata for debugging
 	log.Debug().
@@ -633,19 +887,147 @@ func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 
 	changed, err := pm.updateLocked()
 	if err != nil {
-		// updateLocked stops partway, so the rejected policy's filter may
-		// already be live; recompile the previous one.
+		// pm still holds what prev compiled to.
 		pm.pol = prev
 
-		_, rerr := pm.updateLocked()
-		if rerr != nil {
-			log.Error().Err(rerr).Msg("restoring previous policy after rejected SetPolicy")
+		return false, err
+	}
+
+	// Reloading the same bytes leaves changed false, so each policy warns once.
+	if changed {
+		warnMalformedNextDNSAttrs(pol)
+	}
+
+	return changed, nil
+}
+
+// PreparedPolicy is a policy that passed every check of a write, its tests
+// included, ready for [PolicyManager.InstallPolicy]. A nil policy inside is
+// "no policy", which only [PolicyManager.InstallPolicy] hands out.
+type PreparedPolicy struct {
+	pol *Policy
+}
+
+// PreparePolicy runs every check of a policy write of b against users and
+// nodes on a throwaway manager, tests included, and keeps the parsed policy
+// so that an install need not run them again.
+func PreparePolicy(
+	b []byte,
+	users types.Users,
+	nodes views.Slice[types.NodeView],
+) (*PreparedPolicy, error) {
+	pm, err := NewPolicyManager(nil, users, nodes)
+	if err != nil {
+		return nil, fmt.Errorf("creating policy manager: %w", err)
+	}
+
+	_, err = pm.SetPolicy(b)
+	if err != nil {
+		return nil, err
+	}
+
+	// SSH rules compile per node, so without nodes this cannot catch every
+	// case. The base URL only fills check-action URLs, which nothing reads.
+	if nodes.Len() > 0 {
+		_, err = pm.SSHPolicy("", nodes.At(0))
+		if err != nil {
+			return nil, fmt.Errorf("verifying SSH rules: %w", err)
 		}
+	}
+
+	return &PreparedPolicy{pol: pm.pol}, nil
+}
+
+// PolicyInForce is the policy in force, for [PolicyManager.RestorePolicy];
+// nil inside is no policy.
+func (pm *PolicyManager) PolicyInForce() *PreparedPolicy {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	return &PreparedPolicy{pol: pm.pol}
+}
+
+// InstallPolicy puts p in force. Its tests ran in [PreparePolicy]; only the
+// check that depends on the users of this moment runs again, so the time
+// the lock is held does not depend on how many tests p has.
+func (pm *PolicyManager) InstallPolicy(p *PreparedPolicy) (bool, error) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	err := validateUserReferences(p.pol, pm.users)
+	if err != nil {
+		return false, &contextError{
+			context: "validating policy user references",
+			err:     err,
+		}
+	}
+
+	changed, err := pm.swapLocked(p.pol)
+	if err != nil {
+		return false, err
+	}
+
+	if changed {
+		warnMalformedNextDNSAttrs(p.pol)
+	}
+
+	return changed, nil
+}
+
+// RestorePolicy puts back what [PolicyManager.PolicyInForce] returned,
+// checking nothing: it was in force, and the users may have changed under
+// it since. It recompiles it as every user and node change does, so it
+// fails only where those would fail for it too.
+func (pm *PolicyManager) RestorePolicy(p *PreparedPolicy) (bool, error) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	return pm.swapLocked(p.pol)
+}
+
+// swapLocked compiles pol in place of pm.pol; on failure pm stays as it was.
+func (pm *PolicyManager) swapLocked(pol *Policy) (bool, error) {
+	prev := pm.pol
+	pm.pol = pol
+
+	changed, err := pm.updateLocked()
+	if err != nil {
+		pm.pol = prev
 
 		return false, err
 	}
 
 	return changed, nil
+}
+
+// warnMalformedNextDNSAttrs logs, once per policy load, the nextdns: attrs
+// the resolver skips, which the mapper does in silence on every DNS build.
+func warnMalformedNextDNSAttrs(pol *Policy) {
+	bad := pol.malformedNextDNSAttrs()
+	if len(bad) == 0 {
+		return
+	}
+
+	log.Warn().
+		Strs(zf.NodeAttrs, bad).
+		Msg("nextdns attrs have no effect: a profile must match [A-Za-z0-9._-]{1,64}")
+}
+
+// DERPMap returns the policy's derpMap, nil without one. Callers must not
+// modify it.
+func (pm *PolicyManager) DERPMap() *tailcfg.DERPMap {
+	if pm == nil {
+		return nil
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	if pm.pol == nil {
+		return nil
+	}
+
+	return pm.pol.DERPMap
 }
 
 // Filter returns the current filter rules for the entire tailnet and the associated matchers.
@@ -671,7 +1053,9 @@ func (pm *PolicyManager) Filter() ([]tailcfg.FilterRule, []matcher.Match) {
 // O(n^2/2) in the end, but with less work per node.
 //
 //nolint:gocyclo // global and autogroup:self paths, each with a per-node matcher index
-func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[types.NodeID][]types.NodeID {
+func (pm *PolicyManager) BuildPeerMap(
+	nodes views.Slice[types.NodeView],
+) map[types.NodeID][]types.NodeID {
 	if pm == nil {
 		return nil
 	}
@@ -679,16 +1063,19 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
-	// Precompute each node's subnet routes and exit-node status once; the
+	// Precompute each node's route ranges and exit-node status once; the
 	// O(n^2) pair scans below would otherwise recompute them for every pair.
 	type nodeRoutes struct {
-		subnet []netip.Prefix
-		isExit bool
+		subnet, loneExit []netipx.IPRange
+		isExit           bool
 	}
 
 	routeInfo := make(map[types.NodeID]nodeRoutes, nodes.Len())
 	for _, n := range nodes.All() {
-		routeInfo[n.ID()] = nodeRoutes{subnet: n.SubnetRoutes(), isExit: n.IsExitNode()}
+		routeInfo[n.ID()] = nodeRoutes{
+			subnet: types.RouteRanges(n.SubnetRoutes()), isExit: n.IsExitNode(),
+			loneExit: loneExitRanges(n),
+		}
 	}
 
 	// If we have a global filter, use it for all nodes (normal case).
@@ -710,6 +1097,7 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 		ids := make([]types.NodeID, nodes.Len())
 		srcOf := make([][]uint64, nodes.Len()) // nil: source of no matcher
 		dstOf := make([][]uint64, nodes.Len()) // nil: destination of no matcher
+		capSrc := make([]bool, nodes.Len())
 
 		for i, n := range nodes.All() {
 			ids[i] = n.ID()
@@ -718,21 +1106,20 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 			}
 
 			ips, ri := n.IPs(), routeInfo[n.ID()]
-			routed := len(ri.subnet) > 0
 
 			for k := range pm.matchers {
 				m := &pm.matchers[k]
 
-				if m.SrcsContainsIPs(ips...) || (routed && m.SrcsOverlapsPrefixes(ri.subnet...)) {
+				if matcherReachesSource(m, ips, ri.subnet) {
 					if srcOf[i] == nil {
 						srcOf[i] = make([]uint64, words)
 					}
 
 					srcOf[i][k/64] |= 1 << (k % 64) //nolint:mnd
+					capSrc[i] = capSrc[i] || m.CapDestsIsTheInternet()
 				}
 
-				if m.DestsContainsIP(ips...) || (routed && m.DestsOverlapsPrefixes(ri.subnet...)) ||
-					(ri.isExit && m.DestsIsTheInternet()) {
+				if matcherReachesDestination(m, ips, ri.subnet, ri.isExit) {
 					if dstOf[i] == nil {
 						dstOf[i] = make([]uint64, words)
 					}
@@ -763,8 +1150,19 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 					continue
 				}
 
-				if canAccess(srcOf[i], dstOf[j]) || canAccess(srcOf[j], dstOf[i]) {
+				linked := canAccess(srcOf[i], dstOf[j]) || canAccess(srcOf[j], dstOf[i])
+				if linked || sameUser(nodes.At(i), nodes.At(j)) {
 					ret[ids[i]] = append(ret[ids[i]], ids[j])
+					ret[ids[j]] = append(ret[ids[j]], ids[i])
+
+					continue
+				}
+
+				if capSrc[j] && routeInfo[ids[i]].isExit {
+					ret[ids[i]] = append(ret[ids[i]], ids[j])
+				}
+
+				if capSrc[i] && routeInfo[ids[j]].isExit {
 					ret[ids[j]] = append(ret[ids[j]], ids[i])
 				}
 			}
@@ -781,9 +1179,28 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 	// Reduced rules only show destinations where the node is the target,
 	// but peer relationships require the full bidirectional access rules.
 	nodeMatchers := make(map[types.NodeID][]matcher.Match, nodes.Len())
+	capSrc := make(map[types.NodeID]bool, nodes.Len())
+
+	viaSrcs := make(map[types.NodeID][]matcher.Match)
+	siblingSrcs := siblingSelfSources(
+		pm.compiledGrants,
+		nodes,
+		pm.userNodeIdx,
+		pm.ownerIdx,
+	)
+
 	for _, node := range nodes.All() {
-		unreduced := pm.filterRulesForNodeLocked(node)
-		nodeMatchers[node.ID()] = matcher.MatchesFromFilterRules(unreduced)
+		ms := pm.nodeMatchersLocked(node, noViaRules)
+		nodeMatchers[node.ID()] = ms
+
+		if srcs := viaSources(pm.compiledGrants, node); len(srcs) > 0 {
+			viaSrcs[node.ID()] = srcs
+		}
+
+		capSrc[node.ID()] = slices.ContainsFunc(ms, func(m matcher.Match) bool {
+			return m.CapDestsIsTheInternet() &&
+				matcherReachesSource(&m, node.IPs(), routeInfo[node.ID()].subnet)
+		})
 	}
 
 	// Check each node pair for peer relationships.
@@ -803,7 +1220,7 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 			riJ := routeInfo[nodeJ.ID()]
 
 			// Check all access directions for symmetric peer visibility.
-			// For via grants, filter rules exist on the via-designated node
+			// For via grants, rules exist on the via-designated node
 			// (e.g., router-a) with sources being the client (group-a).
 			// We need to check BOTH:
 			//   1. nodeI.CanAccess(matchersI, nodeJ) — can nodeI reach nodeJ?
@@ -811,13 +1228,58 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 			//      using nodeI's matchers? (reverse direction: the matchers
 			//      on the via node accept traffic FROM the source)
 			// Same for matchersJ in both directions.
-			canIAccessJ := hasFilterI && nodeI.CanAccessWithRoutes(matchersI, nodeJ, riI.subnet, riJ.subnet, riJ.isExit)
-			canJAccessI := hasFilterJ && nodeJ.CanAccessWithRoutes(matchersJ, nodeI, riJ.subnet, riI.subnet, riI.isExit)
-			canJReachI := hasFilterI && nodeJ.CanAccessWithRoutes(matchersI, nodeI, riJ.subnet, riI.subnet, riI.isExit)
-			canIReachJ := hasFilterJ && nodeI.CanAccessWithRoutes(matchersJ, nodeJ, riI.subnet, riJ.subnet, riJ.isExit)
+			canIAccessJ := hasFilterI &&
+				nodeI.CanAccessWithRoutes(
+					matchersI,
+					nodeJ,
+					riI.subnet,
+					riJ.subnet,
+					riJ.isExit,
+				)
+			canJAccessI := hasFilterJ &&
+				nodeJ.CanAccessWithRoutes(
+					matchersJ,
+					nodeI,
+					riJ.subnet,
+					riI.subnet,
+					riI.isExit,
+				)
+			canJReachI := hasFilterI &&
+				nodeJ.CanAccessWithRoutes(
+					matchersI,
+					nodeI,
+					riJ.subnet,
+					riI.subnet,
+					riI.isExit,
+				)
+			canIReachJ := hasFilterJ &&
+				nodeI.CanAccessWithRoutes(
+					matchersJ,
+					nodeJ,
+					riI.subnet,
+					riJ.subnet,
+					riJ.isExit,
+				)
 
-			if canIAccessJ || canJAccessI || canJReachI || canIReachJ {
+			linked := canIAccessJ || canJAccessI || canJReachI || canIReachJ ||
+				isViaSource(viaSrcs[nodeI.ID()], nodeJ, riJ.subnet) ||
+				isViaSource(viaSrcs[nodeJ.ID()], nodeI, riI.subnet)
+			if linked || sameUser(nodeI, nodeJ) {
 				ret[nodeI.ID()] = append(ret[nodeI.ID()], nodeJ.ID())
+				ret[nodeJ.ID()] = append(ret[nodeJ.ID()], nodeI.ID())
+
+				continue
+			}
+
+			if (capSrc[nodeJ.ID()] && riI.isExit) ||
+				selfSourceOfSibling(siblingSrcs, nodeI, nodeJ) ||
+				loneExitSource(viaSrcs[nodeI.ID()], riJ.loneExit) {
+				ret[nodeI.ID()] = append(ret[nodeI.ID()], nodeJ.ID())
+			}
+
+			if (capSrc[nodeI.ID()] && riJ.isExit) ||
+				selfSourceOfSibling(siblingSrcs, nodeJ, nodeI) ||
+				loneExitSource(viaSrcs[nodeJ.ID()], riI.loneExit) {
 				ret[nodeJ.ID()] = append(ret[nodeJ.ID()], nodeI.ID())
 			}
 		}
@@ -826,14 +1288,115 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 	return ret
 }
 
+// Three things make a node list another that does not list it back, as on
+// SaaS. An exit node lists the source of a capability to the internet: the
+// capability carries no traffic, so the source gets no exit route.
+// [loneExitSource] and [selfSourceOfSibling] are the other two.
+
+// loneExitRanges returns node's exit route when it is approved for one
+// address family only. SaaS offers it to no one as an exit route, see
+// [types.Node.OfferedExitRoutes], and reads it as a route over the sources
+// it covers.
+func loneExitRanges(node types.NodeView) []netipx.IPRange {
+	if len(node.OfferedExitRoutes()) > 0 {
+		return nil
+	}
+
+	return types.RouteRanges(node.ExitRoutes())
+}
+
+// loneExitSource reports whether lone, a peer's [loneExitRanges], covers a
+// source of a via grant the viewer serves, see [viaSources]. The viewer
+// lists such a peer; the peer, no source by its own reckoning, does not list
+// the viewer. SaaS does so under via grants
+// (grant-via-internet-one-family-exit, -bare, -untagged); a rule without
+// via lists no such peer.
+func loneExitSource(via []matcher.Match, lone []netipx.IPRange) bool {
+	if len(lone) == 0 {
+		return false
+	}
+
+	return slices.ContainsFunc(via, func(m matcher.Match) bool {
+		return m.SrcsOverlapsRanges(lone)
+	})
+}
+
+// selfSourceOfSibling reports whether peer is another user's device that a
+// subnet route of a device of viewer's user covers and that is a source of
+// its user's autogroup:self rules, see [siblingSelfSources].
+func selfSourceOfSibling(
+	srcs map[uint]map[types.NodeID]bool,
+	viewer, peer types.NodeView,
+) bool {
+	return nodeHasUserIdentity(viewer) && srcs[viewer.User().ID()][peer.ID()]
+}
+
+// isViaSource reports whether node, or a subnet it routes, is a source of one
+// of a router's via grants, see [viaSources].
+func isViaSource(
+	srcs []matcher.Match,
+	node types.NodeView,
+	routes []netipx.IPRange,
+) bool {
+	return slices.ContainsFunc(srcs, func(m matcher.Match) bool {
+		return matcherReachesSource(&m, node.IPs(), routes)
+	})
+}
+
+func matcherReachesSource(
+	m *matcher.Match,
+	ips []netip.Addr,
+	routes []netipx.IPRange,
+) bool {
+	return m.SrcsContainsIPs(ips...) || (len(routes) > 0 && m.SrcsOverlapsRanges(routes))
+}
+
+func matcherReachesDestination(
+	m *matcher.Match,
+	ips []netip.Addr,
+	routes []netipx.IPRange,
+	isExit bool,
+) bool {
+	return m.DestsContainsIP(ips...) ||
+		(len(routes) > 0 && m.DestsOverlapsRanges(routes)) ||
+		(isExit && m.DestsIsTheInternet())
+}
+
+// sameUser reports whether two nodes belong to one user. A user's own devices
+// are always each other's peers, whatever the rules say, as on SaaS: clients
+// need the peer to send a file to their own device. It grants no access, so
+// the packet filter still decides what can connect.
+func sameUser(a, b types.NodeView) bool {
+	if a.IsTagged() || b.IsTagged() {
+		return false
+	}
+
+	userA, okA := a.UserID().GetOk()
+	userB, okB := b.UserID().GetOk()
+
+	return okA && okB && userA == userB
+}
+
 // filterRulesForNodeLocked returns the unreduced compiled filter rules
 // for a node, combining pre-compiled global rules with per-node self
 // and via rules from the stored compiled grants.
 func (pm *PolicyManager) filterRulesForNodeLocked(
 	node types.NodeView,
 ) []tailcfg.FilterRule {
-	return filterRulesForNode(
-		pm.compiledGrants, node, pm.userNodeIdx,
+	return filterRulesForNode(pm.compiledGrants, node, pm.userNodeIdx, pm.ownerIdx)
+}
+
+// nodeMatchersLocked returns the global matchers plus matchers for the self
+// and via rules node adds. Matchers do not depend on how rules merge, so the
+// global ones, parsed once per compile, are shared rather than re-parsed per
+// node.
+func (pm *PolicyManager) nodeMatchersLocked(
+	node types.NodeView,
+	viaRules func(*compiledGrant, types.NodeView) []tailcfg.FilterRule,
+) []matcher.Match {
+	return slices.Concat(
+		pm.matchers,
+		nodeOnlyMatchers(pm.compiledGrants, node, pm.userNodeIdx, viaRules),
 	)
 }
 
@@ -863,14 +1426,13 @@ func (pm *PolicyManager) filterForNodeLocked(
 	if !pm.needsPerNodeFilter {
 		unreduced = pm.filter
 	} else {
-		unreduced = append(
-			pm.filterRulesForNodeLocked(node),
-			exitNodeSelfRules(pm.compiledGrants, node, pm.userNodeIdx)...,
-		)
+		unreduced = pm.filterRulesForNodeLocked(node)
 	}
 
 	reduced := policyutil.ReduceFilterRules(node, unreduced)
-	pm.filterRulesMap.Store(node.ID(), reduced)
+	if pm.cacheableLocked(node) {
+		pm.filterRulesMap.Store(node.ID(), reduced)
+	}
 
 	return reduced
 }
@@ -882,7 +1444,9 @@ func (pm *PolicyManager) filterForNodeLocked(
 //
 // Cache is invalidated by [PolicyManager.updateLocked] on policy reload,
 // node-set change, or tag-state change.
-func (pm *PolicyManager) FilterForNode(node types.NodeView) ([]tailcfg.FilterRule, error) {
+func (pm *PolicyManager) FilterForNode(
+	node types.NodeView,
+) ([]tailcfg.FilterRule, error) {
 	if pm == nil {
 		return nil, nil
 	}
@@ -893,16 +1457,16 @@ func (pm *PolicyManager) FilterForNode(node types.NodeView) ([]tailcfg.FilterRul
 	return pm.filterForNodeLocked(node), nil
 }
 
-// MatchersForNode returns the matchers for peer relationship determination for a specific node.
+// MatchersForNode returns the matchers that filter the routes a node sees.
 // These are UNREDUCED matchers - they include all rules where the node could be either source or destination.
 // This is different from [PolicyManager.FilterForNode] which returns REDUCED rules for packet filtering.
+// Peers come from [PolicyManager.BuildPeerMap], which uses [viaSources] where these matchers use the via rule.
 //
 // For global policies: returns the global matchers (same for all nodes)
 // For autogroup:self: returns node-specific matchers from unreduced compiled rules.
 //
 // Per-node results are cached and invalidated on policy/node updates
-// so [PolicyManager.BuildPeerMap]'s O(N²) slow path avoids recomputing
-// matchers for every pair.
+// so building a node's map does not recompile them.
 func (pm *PolicyManager) MatchersForNode(node types.NodeView) ([]matcher.Match, error) {
 	if pm == nil {
 		return nil, nil
@@ -922,11 +1486,11 @@ func (pm *PolicyManager) MatchersForNode(node types.NodeView) ([]matcher.Match, 
 		return cached, nil
 	}
 
-	// For autogroup:self or via grants, derive matchers from
-	// the stored compiled grants for this specific node.
-	unreduced := pm.filterRulesForNodeLocked(node)
-	matchers := matcher.MatchesFromFilterRules(unreduced)
-	pm.matchersForNodeMap.Store(node.ID(), matchers)
+	matchers := pm.nodeMatchersLocked(node, compileViaForNode)
+
+	if pm.cacheableLocked(node) {
+		pm.matchersForNodeMap.Store(node.ID(), matchers)
+	}
 
 	return matchers, nil
 }
@@ -949,29 +1513,45 @@ func (pm *PolicyManager) SetUsers(users []types.User) (bool, bool, error) {
 	prev := pm.users
 	pm.users = users
 
+	// A via grant left without sources is not compiled, so the recompile
+	// can clear the flag while clients still hold its rules.
+	hadPerNodeFilter := pm.needsPerNodeFilter
+
 	// SSH policies and autogroup:self sources resolve users by name, and
 	// the self sources are outside the filter hash, so updateLocked can
 	// report no change while per-node results moved.
 	pm.sshPolicyMap.Clear()
+	pm.sshRules = nil
 	pm.filterRulesMap.Clear()
 	pm.matchersForNodeMap.Clear()
 
 	policyChanged, err := pm.updateLocked()
 	if err != nil {
-		// Keep the old list so a retry with the same input recompiles
-		// instead of being treated as unchanged.
+		// Keep the old list, which pm is still compiled from, so a retry
+		// with the same input recompiles instead of being treated as
+		// unchanged.
 		pm.users = prev
 
 		return false, false, err
 	}
 
+	err = validateUserReferences(pm.pol, users)
+	if err != nil {
+		log.Error().Err(err).Msg("ambiguous policy users after updating users")
+	}
+
 	// SSH rules and per-node filters embed user identity outside the filter
 	// hash, so a user change needs a client refresh even when it did not move.
-	if pm.needsPerNodeFilter || (pm.pol != nil && len(pm.pol.SSHs) > 0) {
+	if pm.userChangeNeedsPolicyRefreshLocked(hadPerNodeFilter) {
 		policyChanged = true
 	}
 
 	return policyChanged, true, nil
+}
+
+func (pm *PolicyManager) userChangeNeedsPolicyRefreshLocked(hadPerNodeFilter bool) bool {
+	return hadPerNodeFilter || pm.needsPerNodeFilter ||
+		(pm.pol != nil && len(pm.pol.SSHs) > 0)
 }
 
 // equalUsers compares user lists ignoring order and every field the policy
@@ -982,7 +1562,13 @@ func equalUsers(a, b []types.User) bool {
 	}
 
 	byID := func(l, r types.User) int { return cmp.Compare(l.ID, r.ID) }
-	a, b = slices.SortedFunc(slices.Values(a), byID), slices.SortedFunc(slices.Values(b), byID)
+	a, b = slices.SortedFunc(
+		slices.Values(a),
+		byID,
+	), slices.SortedFunc(
+		slices.Values(b),
+		byID,
+	)
 
 	return slices.EqualFunc(a, b, func(l, r types.User) bool { return l.PolicyEqual(&r) })
 }
@@ -1003,7 +1589,9 @@ func (pm *PolicyManager) SetNodes(nodes views.Slice[types.NodeView]) (bool, erro
 	// For global policies: invalidate only nodes whose properties changed (IPs, routes).
 	pm.invalidateNodeCache(nodes)
 
+	prevNodes, prevByID := pm.nodes, pm.nodesByID
 	pm.nodes = nodes
+	pm.nodesByID = nodeIDViewMap(nodes)
 
 	// When policy-affecting node properties change, we must recompile filters because:
 	// 1. User/group aliases (like "user1@") resolve to node IPs
@@ -1019,32 +1607,75 @@ func (pm *PolicyManager) SetNodes(nodes views.Slice[types.NodeView]) (bool, erro
 		// Recompile filter with the new node list
 		needsUpdate, err := pm.updateLocked()
 		if err != nil {
+			// Keep the old list, which pm is still compiled from, so a
+			// retry with the same input recompiles, as in SetUsers. The
+			// NodeStore writer only logs this error; the writing caller's
+			// own SetNodes then retries and returns it.
+			pm.nodes, pm.nodesByID = prevNodes, prevByID
+
 			return false, err
 		}
 
 		if !needsUpdate {
 			// This ensures fresh filter rules are generated for all nodes
 			pm.sshPolicyMap.Clear()
+			pm.sshRules = nil
 			pm.filterRulesMap.Clear()
 			pm.matchersForNodeMap.Clear()
 		}
 		// Always return true when nodes changed, even if filter hash didn't change
-		// (can happen with autogroup:self or when nodes are added but don't affect rules)
+		// (can happen with autogroup:self or when nodes are added but don't affect rules).
+		// A SetNodes that moves pm back to an older snapshot counts too; the
+		// extra PolicyChange it causes is deduplicated downstream.
+		pm.nodesGen.Add(1)
+
 		return true, nil
 	}
 
 	return false, nil
 }
 
-func (pm *PolicyManager) nodesHavePolicyAffectingChanges(newNodes views.Slice[types.NodeView]) bool {
+// NodesGeneration returns how many SetNodes calls have reported a change.
+// A value past the last one a caller acted on means some SetNodes since
+// then, possibly run on another goroutine, moved the policy.
+func (pm *PolicyManager) NodesGeneration() uint64 {
+	if pm == nil {
+		return 0
+	}
+
+	return pm.nodesGen.Load()
+}
+
+// cacheableLocked reports whether a per-node result computed from node may
+// be cached under its ID. SetNodes invalidates those caches by diffing its
+// own copies of each node, so a result computed from any other view, such
+// as a mapper's pre-write snapshot read while the NodeStore writer builds,
+// would outlive the invalidation meant to remove it.
+func (pm *PolicyManager) cacheableLocked(node types.NodeView) bool {
+	own, ok := pm.nodesByID[node.ID()]
+
+	return ok && !node.HasPolicyChange(own)
+}
+
+// nodeIDViewMap indexes a slice of node views by node ID. On duplicate IDs the
+// last view wins, matching the open-coded loops it replaces.
+func nodeIDViewMap(s views.Slice[types.NodeView]) map[types.NodeID]types.NodeView {
+	m := make(map[types.NodeID]types.NodeView, s.Len())
+	for _, n := range s.All() {
+		m[n.ID()] = n
+	}
+
+	return m
+}
+
+func (pm *PolicyManager) nodesHavePolicyAffectingChanges(
+	newNodes views.Slice[types.NodeView],
+) bool {
 	if pm.nodes.Len() != newNodes.Len() {
 		return true
 	}
 
-	oldNodes := make(map[types.NodeID]types.NodeView, pm.nodes.Len())
-	for _, node := range pm.nodes.All() {
-		oldNodes[node.ID()] = node
-	}
+	oldNodes := nodeIDViewMap(pm.nodes)
 
 	for _, newNode := range newNodes.All() {
 		oldNode, exists := oldNodes[newNode.ID()]
@@ -1053,14 +1684,6 @@ func (pm *PolicyManager) nodesHavePolicyAffectingChanges(newNodes views.Slice[ty
 		}
 
 		if newNode.HasPolicyChange(oldNode) {
-			return true
-		}
-
-		// Via grants and autogroup:self compile filter rules per-node
-		// that depend on the node's route state (SubnetRoutes, ExitRoutes).
-		// Route changes are policy-affecting in this context because they
-		// alter which filter rules get generated for the via-designated node.
-		if pm.needsPerNodeFilter && newNode.HasNetworkChanges(oldNode) {
 			return true
 		}
 	}
@@ -1107,11 +1730,18 @@ func (pm *PolicyManager) NodeCanHaveTag(node types.NodeView, tag string) bool {
 	// For new nodes being registered, their IP may not yet be in the tagOwnerMap.
 	// Fall back to checking the node's user directly against the TagOwners.
 	// This handles the case where a user registers a new node with --advertise-tags.
-	if node.User().Valid() {
-		for _, owner := range owners {
-			if pm.userMatchesOwner(node.User(), owner) {
+	for _, owner := range owners {
+		// A tagged node can retain a user reference without being a member device.
+		if ag, ok := owner.(*AutoGroup); ok && node.IsTagged() {
+			if ag.Is(AutoGroupTagged) {
 				return true
 			}
+
+			continue
+		}
+
+		if node.User().Valid() && pm.userMatchesOwner(node.User(), owner) {
+			return true
 		}
 	}
 
@@ -1119,10 +1749,9 @@ func (pm *PolicyManager) NodeCanHaveTag(node types.NodeView, tag string) bool {
 }
 
 // UserCanHaveTag reports whether the given user is one of the tag's owners
-// (directly or via a group). It is the user half of [PolicyManager.NodeCanHaveTag]:
+// (directly, via a group or as a member). It is the user half of [PolicyManager.NodeCanHaveTag]:
 // re-authentication authorises requested tags against the authenticating user,
-// because a tag-owned node carries no user and its IP is not in any owner set,
-// so only the user presenting the credential can prove ownership.
+// who may own a tag independently of the existing device.
 func (pm *PolicyManager) UserCanHaveTag(user types.UserView, tag string) bool {
 	if pm == nil || !user.Valid() {
 		return false
@@ -1149,10 +1778,74 @@ func (pm *PolicyManager) UserCanHaveTag(user types.UserView, tag string) bool {
 	return false
 }
 
+// TagOwnedByTags reports whether a credential holding ownerTags is authorised to
+// apply tag: the credential holds it, or an owner matches a held tag or autogroup:tagged.
+// Ownership reaches one hop, as on Tailscale SaaS: a tag owned by a tag that
+// ownerTags own is not reached. This is the tag-level check used when an
+// OAuth access token mints an auth key: the requested tags must each be owned
+// by the token's tags, so an operator token tagged tag:k8s-operator may mint
+// tag:k8s keys when the policy declares "tag:k8s": ["tag:k8s-operator"]. It is
+// purely tag-relational and does not consult node IPs.
+func (pm *PolicyManager) TagOwnedByTags(tag string, ownerTags []string) bool {
+	return slices.Contains(pm.TagsOwnedByTags(ownerTags), tag)
+}
+
+// TagsOwnedByTags returns every tag a credential holding ownerTags may apply:
+// ownerTags, and each tag directly owned by them or autogroup:tagged, one step and no
+// further. Sorted, without duplicates. It is the one place of that rule:
+// [PolicyManager.TagOwnedByTags] asks it, and GET /me shows it. A nil
+// manager allows nothing.
+func (pm *PolicyManager) TagsOwnedByTags(ownerTags []string) []string {
+	if pm == nil {
+		return nil
+	}
+
+	out := slices.Clone(ownerTags)
+
+	pm.mu.RLock()
+
+	if pm.pol != nil {
+		for tag, owners := range pm.pol.TagOwners {
+			if slices.ContainsFunc(owners, func(owner Owner) bool {
+				switch o := owner.(type) {
+				case *AutoGroup:
+					return o.Is(AutoGroupTagged) && len(ownerTags) > 0
+				case *Tag:
+					return slices.Contains(ownerTags, string(*o))
+				default:
+					return false
+				}
+			}) {
+				out = append(out, string(tag))
+			}
+		}
+	}
+
+	pm.mu.RUnlock()
+
+	slices.Sort(out)
+
+	return slices.Compact(out)
+}
+
 // userMatchesOwner checks if a user matches a tag owner entry.
 // This is used as a fallback when the node's IP is not in the [PolicyManager.tagOwnerMap].
 func (pm *PolicyManager) userMatchesOwner(user types.UserView, owner Owner) bool {
 	switch o := owner.(type) {
+	case *AutoGroup:
+		if !o.Is(AutoGroupMember) {
+			return false
+		}
+
+		// A user view can outlive its entry in the policy manager.
+		for i := range pm.users {
+			if pm.users[i].ID == user.ID() {
+				return true
+			}
+		}
+
+		return false
+
 	case *Username:
 		if o == nil {
 			return false
@@ -1193,6 +1886,29 @@ func (pm *PolicyManager) userMatchesOwner(user types.UserView, owner Owner) bool
 	}
 }
 
+// PolicyTags returns every tag in tagOwners, sorted. A nil manager has
+// none.
+func (pm *PolicyManager) PolicyTags() []string {
+	if pm == nil {
+		return []string{}
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	out := []string{}
+
+	if pm.pol != nil {
+		for tag := range pm.pol.TagOwners {
+			out = append(out, string(tag))
+		}
+	}
+
+	slices.Sort(out)
+
+	return out
+}
+
 // TagExists reports whether the given tag is defined in the policy.
 func (pm *PolicyManager) TagExists(tag string) bool {
 	if pm == nil {
@@ -1213,7 +1929,33 @@ func (pm *PolicyManager) TagExists(tag string) bool {
 	return exists
 }
 
-func (pm *PolicyManager) NodeCanApproveRoute(node types.NodeView, route netip.Prefix) bool {
+// UndefinedTag returns the first of tags the policy does not define; none
+// without a policy.
+func (pm *PolicyManager) UndefinedTag(tags []string) (string, bool) {
+	if pm == nil {
+		return "", false
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	if pm.pol == nil {
+		return "", false
+	}
+
+	for _, tag := range tags {
+		if _, ok := pm.pol.TagOwners[Tag(tag)]; !ok {
+			return tag, true
+		}
+	}
+
+	return "", false
+}
+
+func (pm *PolicyManager) NodeCanApproveRoute(
+	node types.NodeView,
+	route netip.Prefix,
+) bool {
 	if pm == nil {
 		return false
 	}
@@ -1263,6 +2005,22 @@ func (pm *PolicyManager) NodeCanApproveRoute(node types.NodeView, route netip.Pr
 	return false
 }
 
+// SetRouterSession installs the session check used by the via election: when
+// a router's control session began and whether it may win. Runtime status
+// changes bypass SetNodes; nil treats every router as available, with one
+// session age. The callback runs with pm.mu held and must remain a lock-free
+// snapshot read.
+func (pm *PolicyManager) SetRouterSession(session func(types.NodeID) (time.Time, bool)) {
+	if pm == nil {
+		return
+	}
+
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	pm.routerSession = session
+}
+
 // ViaRoutesForPeer computes via grant effects for a viewer-peer pair.
 // For each via grant where the viewer matches the source, it checks whether the
 // peer advertises any of the grant's destination prefixes. If the peer has the
@@ -1274,7 +2032,9 @@ func (pm *PolicyManager) NodeCanApproveRoute(node types.NodeView, route netip.Pr
 // this per-pair.
 //
 //nolint:gocyclo // three-pass via-grant resolution (match, primary election, regular-overlap)
-func (pm *PolicyManager) ViaRoutesForPeer(viewer, peer types.NodeView) types.ViaRouteResult {
+func (pm *PolicyManager) ViaRoutesForPeer(
+	viewer, peer types.NodeView,
+) types.ViaRouteResult {
 	var result types.ViaRouteResult
 
 	if pm == nil {
@@ -1296,50 +2056,94 @@ func (pm *PolicyManager) ViaRoutesForPeer(viewer, peer types.NodeView) types.Via
 	}
 
 	// Only via grants can add to the result, and ACLs never carry via.
-	if !slices.ContainsFunc(pm.pol.Grants, grantHasVia) {
+	if !slices.ContainsFunc(pm.pol.Grants, Grant.HasVia) {
+		return result
+	}
+
+	// A peer without routes has nothing to steer.
+	if len(peer.SubnetRoutes()) == 0 && !peer.IsExitNode() {
 		return result
 	}
 
 	// Clip so the appends below allocate: callers share pm.pol under RLock,
 	// and writing into its spare capacity races between them.
 	grants := slices.Clip(pm.pol.Grants)
+
+	// Ports never steer routes, so an ACL is one grant here, not one per
+	// destination that would match its sources once per destination.
 	for _, acl := range pm.pol.ACLs {
-		grants = append(grants, aclToGrants(acl)...)
+		dsts := make(Aliases, 0, len(acl.Destinations))
+		for _, d := range acl.Destinations {
+			dsts = append(dsts, d.Alias)
+		}
+
+		grants = append(grants, Grant{Sources: acl.Sources, Destinations: dsts})
 	}
 
-	// Resolve each grant's sources against the viewer once, and each
-	// grant's destinations into a flat prefix list. The three passes
-	// below reuse both results instead of re-resolving per pass.
+	// A grant's app part covers its routes as a regular grant does.
+	for _, grant := range pm.pol.Grants {
+		if app, ok := grant.appPart(); ok {
+			grants = append(grants, app)
+		}
+	}
+
+	// matchViewer resolves a grant lazily and at most once: non-via
+	// grants are only needed once a via grant has matched, and
+	// destinations only for grants that match the viewer.
 	viewerIPs := viewer.IPs()
+	viewerRoutes := viewer.SubnetRoutes()
+	resolved := make([]bool, len(grants))
 	viewerMatchesGrant := make([]bool, len(grants))
 	resolvedDstPrefixes := make([][]netip.Prefix, len(grants))
-	grantHasAutoGroupInternet := make([]bool, len(grants))
+	autogroupInternet := make([]bool, len(grants))
 
-	for i, grant := range grants {
-		for _, src := range grant.Sources {
-			ips, err := src.Resolve(pm.pol, pm.users, pm.nodes)
+	matchViewer := func(i int) bool {
+		if resolved[i] {
+			return viewerMatchesGrant[i]
+		}
+
+		resolved[i] = true
+
+		for _, src := range grants[i].Sources {
+			ips, err := src.Resolve(pm.resolvedPol, pm.users, pm.nodes)
 			if err != nil {
 				continue
 			}
 
-			if ips != nil && slices.ContainsFunc(viewerIPs, ips.Contains) {
+			if ips == nil {
+				continue
+			}
+
+			// A router acts for its subnets, as in [types.Node.CanAccessRoutes],
+			// so a source naming one of them matches the router.
+			if slices.ContainsFunc(viewerIPs, ips.Contains) ||
+				slices.ContainsFunc(viewerRoutes, func(route netip.Prefix) bool {
+					return slices.ContainsFunc(ips.Prefixes(), route.Overlaps)
+				}) {
 				viewerMatchesGrant[i] = true
 
 				break
 			}
 		}
 
-		resolvedDstPrefixes[i], grantHasAutoGroupInternet[i] = resolveViaDestinations(
-			pm.pol, pm.users, pm.nodes, grant.Destinations,
-		)
+		if viewerMatchesGrant[i] {
+			resolvedDstPrefixes[i], autogroupInternet[i] = resolveViaDestinations(
+				pm.resolvedPol,
+				pm.users,
+				pm.nodes,
+				grants[i].Destinations,
+			)
+		}
+
+		return viewerMatchesGrant[i]
 	}
 
 	for i, grant := range grants {
-		if len(grant.Via) == 0 {
+		if !grant.HasVia() {
 			continue
 		}
 
-		if !viewerMatchesGrant[i] {
+		if !matchViewer(i) {
 			continue
 		}
 
@@ -1353,21 +2157,26 @@ func (pm *PolicyManager) ViaRoutesForPeer(viewer, peer types.NodeView) types.Via
 
 		var matchedPrefixes []netip.Prefix
 
-		for _, dstPrefix := range resolvedDstPrefixes[i] {
-			for _, route := range peerSubnetRoutes {
-				if dstPrefix.Overlaps(route) {
-					matchedPrefixes = append(matchedPrefixes, route)
-				}
+		// Emit each route once, however many dst prefixes overlap it:
+		// the passes below walk Include and Exclude per grant, so their
+		// size must be bounded by the peer's routes, not by the grant's
+		// destinations.
+		// autogroup:internet names every public prefix, so a subnet route
+		// to one is steered as a route to a listed destination is.
+		for _, route := range peerSubnetRoutes {
+			if slices.ContainsFunc(resolvedDstPrefixes[i], route.Overlaps) ||
+				(autogroupInternet[i] && util.TheInternet().OverlapsPrefix(route)) {
+				matchedPrefixes = append(matchedPrefixes, route)
 			}
 		}
 
-		// Per-viewer steering for autogroup:internet: a peer advertising
+		// Per-viewer steering for internet destinations: a peer advertising
 		// approved exit routes is the via-tagged node's analogue of
 		// "advertises the destination". The downstream Include/Exclude
 		// split below restricts the viewer to exit nodes carrying the
-		// via tag.
-		if grantHasAutoGroupInternet[i] && peer.IsExitNode() {
-			matchedPrefixes = append(matchedPrefixes, peer.ExitRoutes()...)
+		// via tag. A public prefix is on the internet as autogroup:internet is.
+		if autogroupInternet[i] || prefixesReachInternet(resolvedDstPrefixes[i]) {
+			matchedPrefixes = append(matchedPrefixes, peer.OfferedExitRoutes()...)
 		}
 
 		if len(matchedPrefixes) == 0 {
@@ -1385,77 +2194,99 @@ func (pm *PolicyManager) ViaRoutesForPeer(viewer, peer types.NodeView) types.Via
 			}
 		}
 
-		if peerHasVia {
-			result.Include = append(result.Include, matchedPrefixes...)
-		} else {
-			result.Exclude = append(result.Exclude, matchedPrefixes...)
+		// Several grants, or repeated announcements, can match the same
+		// route; keep one entry per route.
+		for _, p := range matchedPrefixes {
+			if peerHasVia {
+				if !slices.Contains(result.Include, p) {
+					result.Include = append(result.Include, p)
+				}
+			} else if !slices.Contains(result.Exclude, p) {
+				result.Exclude = append(result.Exclude, p)
+			}
 		}
 	}
 
 	// Detect prefixes that should fall back to HA primary election
 	// rather than per-viewer via steering. Two conditions trigger this:
 	//
-	// 1. Multi-router via: a via grant's tag matches multiple peers
-	//    advertising the same prefix.
+	// 1. Multi-router via: the via tags of the viewer's grants match
+	//    multiple peers advertising the same prefix.
 	// 2. Regular grant overlap: a non-via grant also covers the same
 	//    prefix for this viewer.
 	//
 	// When neither condition is met, per-viewer via steering applies.
 	if len(result.Include) > 0 || len(result.Exclude) > 0 {
-		// Multi-router via election: when a via grant's tag matches
-		// multiple peers advertising the same prefix, only the
-		// lowest-ID peer (the via-group primary) keeps the prefix in
-		// Include. The others move to Exclude. This mirrors HA
-		// primary election scoped to the via tag group.
+		// Multi-router via election: when the via tags match multiple peers
+		// advertising the same prefix, only the available peer with the
+		// oldest control session (lower ID on a tie) keeps the prefix in
+		// Include, as the global election picks. The others move to
+		// Exclude. With no available router, the lowest ID keeps the
+		// prefix so the viewer still gets exactly one route.
 		//
-		// Unlike the global [tailcfg.Node.PrimaryRoutes] election
-		// (routes/primary.go), which picks one primary across ALL
-		// advertisers of a prefix, this election is scoped to the via tag.
-		// Two via grants with different tags (e.g., tag:ha-a vs tag:ha-b)
-		// each elect their own winner independently.
-		//
-		// Only process via grants where the viewer matches the source,
-		// otherwise grants for other viewer groups would incorrectly
-		// demote the peer.
-		for i, grant := range grants {
-			if len(grant.Via) == 0 {
-				continue
-			}
+		// The candidates are the union over every via grant whose source
+		// matches the viewer and whose destination covers the prefix: SaaS
+		// elects one router per prefix per viewer, so two grants with
+		// different via tags must not each elect their own winner and
+		// demote the other's.
+		for _, included := range slices.Clone(result.Include) {
+			var (
+				viaPrimaryID, viaFallbackID types.NodeID
+				viaPrimarySince             time.Time
+			)
 
-			if !viewerMatchesGrant[i] {
-				continue
-			}
+			for _, node := range pm.nodes.All() {
+				if !node.Approved() || !slices.Contains(node.SubnetRoutes(), included) {
+					continue
+				}
 
-			// Elect per matched route, not per dst — a peer can only
-			// be primary for a prefix it actually advertises, and one
-			// dst may cover multiple distinct routes.
-			for _, dstPrefix := range resolvedDstPrefixes[i] {
-				for _, included := range slices.Clone(result.Include) {
-					if !dstPrefix.Overlaps(included) {
+				eligible := false
+
+				for i, grant := range grants {
+					if grant.HasVia() && matchViewer(i) &&
+						slices.ContainsFunc(resolvedDstPrefixes[i], included.Overlaps) &&
+						slices.ContainsFunc(grant.Via, func(t Tag) bool {
+							return node.HasTag(string(t))
+						}) {
+						eligible = true
+
+						break
+					}
+				}
+
+				if !eligible {
+					continue
+				}
+
+				if viaFallbackID == 0 || node.ID() < viaFallbackID {
+					viaFallbackID = node.ID()
+				}
+
+				var since time.Time
+
+				if pm.routerSession != nil {
+					var ok bool
+					if since, ok = pm.routerSession(node.ID()); !ok {
 						continue
 					}
+				}
 
-					var viaPrimaryID types.NodeID
+				if isPreferredViaPrimary(node, since, viaPrimaryID, viaPrimarySince) {
+					viaPrimaryID, viaPrimarySince = node.ID(), since
+				}
+			}
 
-					for _, viaTag := range grant.Via {
-						for _, node := range pm.nodes.All() {
-							if node.HasTag(string(viaTag)) &&
-								slices.Contains(node.SubnetRoutes(), included) {
-								if viaPrimaryID == 0 || node.ID() < viaPrimaryID {
-									viaPrimaryID = node.ID()
-								}
-							}
-						}
-					}
+			if viaPrimaryID == 0 {
+				viaPrimaryID = viaFallbackID
+			}
 
-					if viaPrimaryID != 0 && peer.ID() != viaPrimaryID {
-						result.Include = slices.DeleteFunc(result.Include, func(p netip.Prefix) bool {
-							return p == included
-						})
-						if !slices.Contains(result.Exclude, included) {
-							result.Exclude = append(result.Exclude, included)
-						}
-					}
+			if viaPrimaryID != 0 && peer.ID() != viaPrimaryID {
+				result.Include = slices.DeleteFunc(
+					result.Include,
+					func(p netip.Prefix) bool { return p == included },
+				)
+				if !slices.Contains(result.Exclude, included) {
+					result.Exclude = append(result.Exclude, included)
 				}
 			}
 		}
@@ -1468,21 +2299,24 @@ func (pm *PolicyManager) ViaRoutesForPeer(viewer, peer types.NodeView) types.Via
 		// [state.State.RoutesForPeer] can apply normal
 		// [policy.ReduceRoutes] + primary logic.
 		for i, grant := range grants {
-			if len(grant.Via) > 0 {
+			if grant.HasVia() {
 				continue
 			}
 
-			if !viewerMatchesGrant[i] {
+			if !matchViewer(i) {
 				continue
 			}
+
+			reachesInternet := grantReachesInternet(grant, resolvedDstPrefixes[i])
 
 			// A non-via grant covering routes that a via grant included
 			// defers to global HA primary election. Match by overlap so
 			// a broader or narrower regular dst still catches the
-			// routes the via grant added to Include.
+			// routes the via grant added to Include. Exit routes have no
+			// election, so deferring would only drop them.
 			for _, dstPrefix := range resolvedDstPrefixes[i] {
 				for _, p := range result.Include {
-					if dstPrefix.Overlaps(p) &&
+					if !tsaddr.IsExitRoute(p) && dstPrefix.Overlaps(p) &&
 						!slices.Contains(result.UsePrimary, p) {
 						result.UsePrimary = append(result.UsePrimary, p)
 					}
@@ -1490,14 +2324,17 @@ func (pm *PolicyManager) ViaRoutesForPeer(viewer, peer types.NodeView) types.Via
 
 				// Every address overlaps an exit route, so overlap
 				// only decides for subnet routes.
-				result.Exclude = slices.DeleteFunc(result.Exclude, func(p netip.Prefix) bool {
-					return !tsaddr.IsExitRoute(p) && dstPrefix.Overlaps(p)
-				})
+				result.Exclude = slices.DeleteFunc(
+					result.Exclude,
+					func(p netip.Prefix) bool {
+						return !tsaddr.IsExitRoute(p) && dstPrefix.Overlaps(p)
+					},
+				)
 			}
 
 			// A regular grant to the internet lets the viewer use any
 			// exit node, not just the via-tagged ones.
-			if grantReachesInternet(grant) {
+			if reachesInternet {
 				result.Exclude = slices.DeleteFunc(result.Exclude, tsaddr.IsExitRoute)
 			}
 		}
@@ -1506,15 +2343,28 @@ func (pm *PolicyManager) ViaRoutesForPeer(viewer, peer types.NodeView) types.Via
 	return result
 }
 
-func grantHasVia(grant Grant) bool {
-	return len(grant.Via) > 0
+func isPreferredViaPrimary(
+	node types.NodeView,
+	since time.Time,
+	primaryID types.NodeID,
+	primarySince time.Time,
+) bool {
+	return primaryID == 0 || since.Before(primarySince) ||
+		(since.Equal(primarySince) && node.ID() < primaryID)
 }
 
-// grantReachesInternet reports whether a grant's destinations include
-// the internet. Neither the wildcard nor autogroup:internet resolves
-// to 0.0.0.0/0, so check the aliases themselves.
-func grantReachesInternet(grant Grant) bool {
-	return slices.ContainsFunc(grant.Destinations, func(d Alias) bool {
+// grantReachesInternet reports whether a grant's destinations, resolved
+// to dsts, reach the internet by the test the grant's filter rule gets
+// ([matcher.Match.DestsIsTheInternet]). Neither the wildcard nor
+// autogroup:internet resolves to the internet here, so check those
+// aliases themselves. That test reads port destinations only, so an
+// app-only grant never reaches the internet.
+func grantReachesInternet(grant Grant, dsts []netip.Prefix) bool {
+	if len(grant.InternetProtocols) == 0 && len(grant.App) > 0 {
+		return false
+	}
+
+	internetAlias := slices.ContainsFunc(grant.Destinations, func(d Alias) bool {
 		if ag, ok := d.(*AutoGroup); ok {
 			return ag.Is(AutoGroupInternet)
 		}
@@ -1523,6 +2373,15 @@ func grantReachesInternet(grant Grant) bool {
 
 		return ok
 	})
+	if internetAlias {
+		return true
+	}
+
+	return prefixesReachInternet(dsts)
+}
+
+func prefixesReachInternet(dsts []netip.Prefix) bool {
+	return slices.ContainsFunc(dsts, util.TheInternet().OverlapsPrefix)
 }
 
 func (pm *PolicyManager) Version() int {
@@ -1610,17 +2469,12 @@ func (pm *PolicyManager) DebugString() string {
 // invalidateAutogroupSelfCache intelligently clears only the cache entries that need to be
 // invalidated when using autogroup:self policies. This is much more efficient than clearing
 // the entire cache.
-func (pm *PolicyManager) invalidateAutogroupSelfCache(oldNodes, newNodes views.Slice[types.NodeView]) {
+func (pm *PolicyManager) invalidateAutogroupSelfCache(
+	oldNodes, newNodes views.Slice[types.NodeView],
+) {
 	// Build maps for efficient lookup
-	oldNodeMap := make(map[types.NodeID]types.NodeView)
-	for _, node := range oldNodes.All() {
-		oldNodeMap[node.ID()] = node
-	}
-
-	newNodeMap := make(map[types.NodeID]types.NodeView)
-	for _, node := range newNodes.All() {
-		newNodeMap[node.ID()] = node
-	}
+	oldNodeMap := nodeIDViewMap(oldNodes)
+	newNodeMap := nodeIDViewMap(newNodes)
 
 	// Track which users are affected by changes.
 	// Tagged nodes don't participate in autogroup:self (identity is tag-based),
@@ -1679,20 +2533,9 @@ func (pm *PolicyManager) invalidateAutogroupSelfCache(oldNodes, newNodes views.S
 				affectedUsers[newNode.TypedUserID()] = struct{}{}
 			}
 
-			// Check if IPs changed (simple check - could be more sophisticated)
-			oldIPs := oldNode.IPs()
-
-			newIPs := newNode.IPs()
-			if len(oldIPs) != len(newIPs) {
+			// Check if IPs changed.
+			if !slices.Equal(oldNode.IPs(), newNode.IPs()) {
 				affectedUsers[newNode.TypedUserID()] = struct{}{}
-			} else {
-				// Check if any IPs are different
-				for i, oldIP := range oldIPs {
-					if i >= len(newIPs) || oldIP != newIPs[i] {
-						affectedUsers[newNode.TypedUserID()] = struct{}{}
-						break
-					}
-				}
 			}
 		}
 	}
@@ -1701,53 +2544,29 @@ func (pm *PolicyManager) invalidateAutogroupSelfCache(oldNodes, newNodes views.S
 	// For autogroup:self, we need to clear all nodes belonging to affected users
 	// because autogroup:self rules depend on the entire user's device set.
 	pm.filterRulesMap.Range(func(nodeID types.NodeID, _ []tailcfg.FilterRule) bool {
-		// Find the user for this cached node
+		// Find the user for this cached node using the already-built indexes.
+		node, ok := newNodeMap[nodeID]
+		if !ok {
+			node, ok = oldNodeMap[nodeID]
+		}
+
+		// Node not found in either old or new list, clear it.
+		if !ok {
+			pm.filterRulesMap.Delete(nodeID)
+			pm.matchersForNodeMap.Delete(nodeID)
+
+			return true
+		}
+
+		// Tagged nodes don't participate in autogroup:self, so their cache
+		// doesn't need user-based invalidation; leave nodeUserID at zero.
 		var nodeUserID types.UserID
-
-		found := false
-
-		// Check in new nodes first
-		for _, node := range newNodes.All() {
-			if node.ID() == nodeID {
-				// Tagged nodes don't participate in autogroup:self,
-				// so their cache doesn't need user-based invalidation.
-				if node.IsTagged() {
-					found = true
-					break
-				}
-
-				nodeUserID = node.TypedUserID()
-				found = true
-
-				break
-			}
+		if !node.IsTagged() {
+			nodeUserID = node.TypedUserID()
 		}
 
-		// If not found in new nodes, check old nodes
-		if !found {
-			for _, node := range oldNodes.All() {
-				if node.ID() == nodeID {
-					if node.IsTagged() {
-						found = true
-						break
-					}
-
-					nodeUserID = node.TypedUserID()
-					found = true
-
-					break
-				}
-			}
-		}
-
-		// If we found the user and they're affected, clear this cache entry
-		if found {
-			if _, affected := affectedUsers[nodeUserID]; affected {
-				pm.filterRulesMap.Delete(nodeID)
-				pm.matchersForNodeMap.Delete(nodeID)
-			}
-		} else {
-			// Node not found in either old or new list, clear it
+		// If the owning user is affected, clear this cache entry.
+		if _, affected := affectedUsers[nodeUserID]; affected {
 			pm.filterRulesMap.Delete(nodeID)
 			pm.matchersForNodeMap.Delete(nodeID)
 		}
@@ -1779,16 +2598,11 @@ func (pm *PolicyManager) invalidateNodeCache(newNodes views.Slice[types.NodeView
 
 // invalidateGlobalPolicyCache invalidates only nodes whose properties affecting
 // [policyutil.ReduceFilterRules] changed. For global policies, each node's filter is independent.
-func (pm *PolicyManager) invalidateGlobalPolicyCache(newNodes views.Slice[types.NodeView]) {
-	oldNodeMap := make(map[types.NodeID]types.NodeView)
-	for _, node := range pm.nodes.All() {
-		oldNodeMap[node.ID()] = node
-	}
-
-	newNodeMap := make(map[types.NodeID]types.NodeView)
-	for _, node := range newNodes.All() {
-		newNodeMap[node.ID()] = node
-	}
+func (pm *PolicyManager) invalidateGlobalPolicyCache(
+	newNodes views.Slice[types.NodeView],
+) {
+	oldNodeMap := nodeIDViewMap(pm.nodes)
+	newNodeMap := nodeIDViewMap(newNodes)
 
 	// Invalidate nodes whose properties changed
 	for nodeID, newNode := range newNodeMap {
@@ -1798,7 +2612,7 @@ func (pm *PolicyManager) invalidateGlobalPolicyCache(newNodes views.Slice[types.
 			continue
 		}
 
-		if newNode.HasNetworkChanges(oldNode) {
+		if newNode.HasPolicyChange(oldNode) {
 			pm.filterRulesMap.Delete(nodeID)
 			pm.matchersForNodeMap.Delete(nodeID)
 		}
@@ -1822,93 +2636,44 @@ func (pm *PolicyManager) invalidateGlobalPolicyCache(newNodes views.Slice[types.
 	})
 }
 
-// flattenTags resolves nested tag-owner references. Cycles
-// (tag:a -> tag:b -> tag:a, or tag:a -> tag:a) drop the cycle-causing
-// edge and contribute no addresses; non-cycle owners on the cycled tags
-// still resolve. Undefined-tag references remain a hard error.
-func flattenTags(tagOwners TagOwners, tag Tag, visiting map[Tag]bool, chain []Tag) (Owners, error) {
-	if visiting[tag] {
-		return nil, nil
-	}
-
-	visiting[tag] = true
-
-	chain = append(chain, tag)
-	defer delete(visiting, tag)
-
-	var result Owners
-
-	for _, owner := range tagOwners[tag] {
-		switch o := owner.(type) {
-		case *Tag:
-			if _, ok := tagOwners[*o]; !ok {
-				return nil, fmt.Errorf("tag %q %w %q", tag, ErrUndefinedTagReference, *o)
-			}
-
-			nested, err := flattenTags(tagOwners, *o, visiting, chain)
-			if err != nil {
-				return nil, err
-			}
-
-			result = append(result, nested...)
-		default:
-			result = append(result, owner)
-		}
-	}
-
-	return result, nil
-}
-
-// flattenTagOwners flattens all [TagOwners] by resolving nested tags and detecting cycles.
-// It will return a new [TagOwners] map where all the [Tag] types have been resolved to their underlying [Owners].
-func flattenTagOwners(tagOwners TagOwners) (TagOwners, error) {
-	ret := make(TagOwners)
-
-	for tag := range tagOwners {
-		flattened, err := flattenTags(tagOwners, tag, make(map[Tag]bool), nil)
-		if err != nil {
-			return nil, err
-		}
-
-		slices.SortFunc(flattened, func(a, b Owner) int {
-			return cmp.Compare(a.String(), b.String())
-		})
-		ret[tag] = slices.CompactFunc(flattened, func(a, b Owner) bool {
-			return a.String() == b.String()
-		})
-	}
-
-	return ret, nil
-}
-
 // resolveTagOwners resolves the [TagOwners] to a map of [Tag] to [netipx.IPSet].
 // The resulting map can be used to quickly look up the IPSet for a given [Tag].
 // It is intended for internal use in a [PolicyManager].
-func resolveTagOwners(p *Policy, users types.Users, nodes views.Slice[types.NodeView]) (map[Tag]*netipx.IPSet, error) {
-	if p == nil {
-		return make(map[Tag]*netipx.IPSet), nil
-	}
-
-	if len(p.TagOwners) == 0 {
-		return make(map[Tag]*netipx.IPSet), nil
-	}
-
+//
+// Only a tag's own users and groups count: owning a tag does not give the
+// tags it owns, as on Tailscale SaaS. A tag listed as owner is answered by
+// [PolicyManager.TagOwnedByTags].
+func resolveTagOwners(
+	p *Policy,
+	users types.Users,
+	nodes views.Slice[types.NodeView],
+) (map[Tag]*netipx.IPSet, error) {
 	ret := make(map[Tag]*netipx.IPSet)
-
-	tagOwners, err := flattenTagOwners(p.TagOwners)
-	if err != nil {
-		return nil, err
+	if p == nil {
+		return ret, nil
 	}
 
-	for tag, owners := range tagOwners {
+	for tag, owners := range p.TagOwners {
 		var ips netipx.IPSetBuilder
 
 		for _, owner := range owners {
 			switch o := owner.(type) {
+			case *AutoGroup:
+				// An IP alone cannot prove current membership.
+				if !o.CanBeTagOwner() {
+					return nil, fmt.Errorf("%w: %v", ErrInvalidTagOwner, owner)
+				}
 			case *Tag:
-				// After flattening, Tag types should not appear in the owners list.
-				// If they do, skip them as they represent already-resolved references.
-
+				// validate refuses this; a policy built in code can still
+				// name one.
+				if _, ok := p.TagOwners[*o]; !ok {
+					return nil, fmt.Errorf(
+						"tagOwners[%q]: %q: %w",
+						string(tag),
+						string(*o),
+						ErrUndefinedTagReference,
+					)
+				}
 			case Alias:
 				// If it does not resolve, that means the tag is not associated with any IP addresses.
 				resolved, _ := o.Resolve(p, users, nodes)
@@ -1919,7 +2684,6 @@ func resolveTagOwners(p *Policy, users types.Users, nodes views.Slice[types.Node
 				}
 
 			default:
-				// Should never happen - after flattening, all owners should be Alias types
 				return nil, fmt.Errorf("%w: %v", ErrInvalidTagOwner, owner)
 			}
 		}
@@ -1935,7 +2699,7 @@ func resolveTagOwners(p *Policy, users types.Users, nodes views.Slice[types.Node
 	return ret, nil
 }
 
-// refreshNodeAttrsLocked recompiles the per-node nodeAttrs CapMap and
+// refreshNodeAttrsLocked installs a compiled per-node nodeAttrs CapMap and
 // appends the IDs whose CapMap differs from the previous snapshot
 // (including newly-targeted nodes and nodes that lost all attrs) to
 // pm.nodeAttrsChanged. Append, not overwrite: a concurrent
@@ -1943,23 +2707,9 @@ func resolveTagOwners(p *Policy, users types.Users, nodes views.Slice[types.Node
 // drain cannot clobber the policy-reload diff.
 //
 // Caller must hold pm.mu.
-func (pm *PolicyManager) refreshNodeAttrsLocked() error {
-	// Fast path for the common steady-state shape: tailnet has no
-	// nodeAttrs entries and never had any. Skip the compile + per-node
-	// hash walk entirely. As soon as the operator adds a nodeAttrs
-	// entry pm.nodeAttrsHashes becomes non-empty and the gate opens.
-	if pm.pol != nil &&
-		len(pm.pol.NodeAttrs) == 0 &&
-		!pm.pol.RandomizeClientPort &&
-		len(pm.nodeAttrsHashes) == 0 {
-		return nil
-	}
-
-	newMap, err := pm.pol.compileNodeAttrs(pm.users, pm.nodes)
-	if err != nil {
-		return fmt.Errorf("compiling nodeAttrs: %w", err)
-	}
-
+func (pm *PolicyManager) refreshNodeAttrsLocked(
+	newMap map[types.NodeID]tailcfg.NodeCapMap,
+) {
 	newHashes := make(map[types.NodeID]deephash.Sum, len(newMap))
 	for id, capMap := range newMap {
 		newHashes[id] = deephash.Hash(&capMap)
@@ -1992,14 +2742,11 @@ func (pm *PolicyManager) refreshNodeAttrsLocked() error {
 	if len(pm.nodeAttrsChanged) > 0 {
 		pm.nodeAttrsPending.Store(true)
 	}
-
-	return nil
 }
 
-// NodeCapMap returns the policy-derived CapMap for the given node, or
-// nil when the node has no nodeAttrs entries that target it. The
-// returned map is a defensive clone — caller mutations cannot reach
-// the manager-owned cache.
+// NodeCapMap returns compiled policy capabilities for the given node, or nil
+// when none target it. The map is a defensive clone; its values are shared
+// and read-only.
 func (pm *PolicyManager) NodeCapMap(id types.NodeID) tailcfg.NodeCapMap {
 	if pm == nil {
 		return nil
@@ -2019,11 +2766,9 @@ func (pm *PolicyManager) NodeCapMap(id types.NodeID) tailcfg.NodeCapMap {
 	return out
 }
 
-// NodeCapMaps returns a snapshot of the per-node policy CapMap. The
-// mapper calls this once per request to amortise lock acquisitions
-// over a peer-loop instead of taking the lock per peer. The returned
-// map is a fresh container; the inner [tailcfg.NodeCapMap] values are
-// shared with the manager and must be treated as read-only.
+// NodeCapMaps snapshots every node's policy CapMap. The outer map is
+// caller-owned; inner maps are shared with the manager and read-only.
+// NodeCapMapsForPeers limits copying when fewer peers are requested.
 func (pm *PolicyManager) NodeCapMaps() map[types.NodeID]tailcfg.NodeCapMap {
 	if pm == nil {
 		return nil
@@ -2034,6 +2779,41 @@ func (pm *PolicyManager) NodeCapMaps() map[types.NodeID]tailcfg.NodeCapMap {
 
 	out := make(map[types.NodeID]tailcfg.NodeCapMap, len(pm.nodeAttrsMap))
 	maps.Copy(out, pm.nodeAttrsMap)
+
+	return out
+}
+
+// NodeCapMapsForPeers snapshots requested peer caps under one lock. It may
+// include unselected entries when copying the whole compiled table is less work.
+// The outer map is caller-owned; inner maps are shared and read-only.
+// Empty selections or no compiled policy capabilities return nil; missing IDs read nil.
+func (pm *PolicyManager) NodeCapMapsForPeers(
+	peers views.Slice[types.NodeView],
+) map[types.NodeID]tailcfg.NodeCapMap {
+	if pm == nil || peers.Len() == 0 {
+		return nil
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	if len(pm.nodeAttrsMap) == 0 {
+		return nil
+	}
+
+	out := make(
+		map[types.NodeID]tailcfg.NodeCapMap,
+		min(peers.Len(), len(pm.nodeAttrsMap)),
+	)
+	if peers.Len() >= len(pm.nodeAttrsMap) {
+		maps.Copy(out, pm.nodeAttrsMap)
+	} else {
+		for _, peer := range peers.All() {
+			if caps, ok := pm.nodeAttrsMap[peer.ID()]; ok {
+				out[peer.ID()] = caps
+			}
+		}
+	}
 
 	return out
 }

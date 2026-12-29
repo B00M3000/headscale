@@ -10,6 +10,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/policy/matcher"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/require"
+	"go4.org/netipx"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/views"
 )
@@ -17,18 +18,23 @@ import (
 // buildPeerMapPairScan is [PolicyManager.BuildPeerMap] as it was before the
 // global-filter path stopped evaluating every matcher for every pair. It is
 // kept as the reference the indexed build must reproduce exactly.
-func buildPeerMapPairScan(pm *PolicyManager, nodes views.Slice[types.NodeView]) map[types.NodeID][]types.NodeID {
+func buildPeerMapPairScan(
+	pm *PolicyManager,
+	nodes views.Slice[types.NodeView],
+) map[types.NodeID][]types.NodeID {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
 	type nodeRoutes struct {
-		subnet []netip.Prefix
+		subnet []netipx.IPRange
 		isExit bool
 	}
 
 	routeInfo := make(map[types.NodeID]nodeRoutes, nodes.Len())
 	for _, n := range nodes.All() {
-		routeInfo[n.ID()] = nodeRoutes{subnet: n.SubnetRoutes(), isExit: n.IsExitNode()}
+		routeInfo[n.ID()] = nodeRoutes{
+			subnet: types.RouteRanges(n.SubnetRoutes()), isExit: n.IsExitNode(),
+		}
 	}
 
 	ret := make(map[types.NodeID][]types.NodeID, nodes.Len())
@@ -41,10 +47,20 @@ func buildPeerMapPairScan(pm *PolicyManager, nodes views.Slice[types.NodeView]) 
 				}
 
 				ri, rj := routeInfo[nodes.At(i).ID()], routeInfo[nodes.At(j).ID()]
-				if nodes.At(i).CanAccessWithRoutes(pm.matchers, nodes.At(j), ri.subnet, rj.subnet, rj.isExit) ||
-					nodes.At(j).CanAccessWithRoutes(pm.matchers, nodes.At(i), rj.subnet, ri.subnet, ri.isExit) {
-					ret[nodes.At(i).ID()] = append(ret[nodes.At(i).ID()], nodes.At(j).ID())
-					ret[nodes.At(j).ID()] = append(ret[nodes.At(j).ID()], nodes.At(i).ID())
+
+				linked := nodes.At(i).
+					CanAccessWithRoutes(pm.matchers, nodes.At(j), ri.subnet, rj.subnet, rj.isExit) ||
+					nodes.At(j).
+						CanAccessWithRoutes(pm.matchers, nodes.At(i), rj.subnet, ri.subnet, ri.isExit)
+				if linked || sameUser(nodes.At(i), nodes.At(j)) {
+					ret[nodes.At(i).ID()] = append(
+						ret[nodes.At(i).ID()],
+						nodes.At(j).ID(),
+					)
+					ret[nodes.At(j).ID()] = append(
+						ret[nodes.At(j).ID()],
+						nodes.At(i).ID(),
+					)
 				}
 			}
 		}
@@ -54,7 +70,9 @@ func buildPeerMapPairScan(pm *PolicyManager, nodes views.Slice[types.NodeView]) 
 
 	nodeMatchers := make(map[types.NodeID][]matcher.Match, nodes.Len())
 	for _, node := range nodes.All() {
-		nodeMatchers[node.ID()] = matcher.MatchesFromFilterRules(pm.filterRulesForNodeLocked(node))
+		nodeMatchers[node.ID()] = matcher.MatchesFromFilterRules(
+			pm.peerRulesForNodeLocked(node),
+		)
 	}
 
 	for i := range nodes.Len() {
@@ -67,17 +85,75 @@ func buildPeerMapPairScan(pm *PolicyManager, nodes views.Slice[types.NodeView]) 
 			matchersJ, hasFilterJ := nodeMatchers[nodeJ.ID()]
 			riJ := routeInfo[nodeJ.ID()]
 
-			if hasFilterI && nodeI.CanAccessWithRoutes(matchersI, nodeJ, riI.subnet, riJ.subnet, riJ.isExit) ||
-				hasFilterJ && nodeJ.CanAccessWithRoutes(matchersJ, nodeI, riJ.subnet, riI.subnet, riI.isExit) ||
-				hasFilterI && nodeJ.CanAccessWithRoutes(matchersI, nodeI, riJ.subnet, riI.subnet, riI.isExit) ||
-				hasFilterJ && nodeI.CanAccessWithRoutes(matchersJ, nodeJ, riI.subnet, riJ.subnet, riJ.isExit) {
+			canIAccessJ := hasFilterI &&
+				nodeI.CanAccessWithRoutes(
+					matchersI,
+					nodeJ,
+					riI.subnet,
+					riJ.subnet,
+					riJ.isExit,
+				)
+			canJAccessI := hasFilterJ &&
+				nodeJ.CanAccessWithRoutes(
+					matchersJ,
+					nodeI,
+					riJ.subnet,
+					riI.subnet,
+					riI.isExit,
+				)
+			canJReachI := hasFilterI &&
+				nodeJ.CanAccessWithRoutes(
+					matchersI,
+					nodeI,
+					riJ.subnet,
+					riI.subnet,
+					riI.isExit,
+				)
+			canIReachJ := hasFilterJ &&
+				nodeI.CanAccessWithRoutes(
+					matchersJ,
+					nodeJ,
+					riI.subnet,
+					riJ.subnet,
+					riJ.isExit,
+				)
+
+			linked := canIAccessJ || canJAccessI || canJReachI || canIReachJ ||
+				isViaSource(viaSources(pm.compiledGrants, nodeI), nodeJ, riJ.subnet) ||
+				isViaSource(viaSources(pm.compiledGrants, nodeJ), nodeI, riI.subnet)
+			if linked || sameUser(nodeI, nodeJ) {
 				ret[nodeI.ID()] = append(ret[nodeI.ID()], nodeJ.ID())
+				ret[nodeJ.ID()] = append(ret[nodeJ.ID()], nodeI.ID())
+
+				continue
+			}
+
+			if listsOnlyReference(pm, nodes, nodeI, nodeJ) {
+				ret[nodeI.ID()] = append(ret[nodeI.ID()], nodeJ.ID())
+			}
+
+			if listsOnlyReference(pm, nodes, nodeJ, nodeI) {
 				ret[nodeJ.ID()] = append(ret[nodeJ.ID()], nodeI.ID())
 			}
 		}
 	}
 
 	return ret
+}
+
+// listsOnlyReference reports whether viewer lists peer without being listed
+// back, in a policy with autogroup:self or via grants.
+func listsOnlyReference(
+	pm *PolicyManager,
+	nodes views.Slice[types.NodeView],
+	viewer, peer types.NodeView,
+) bool {
+	return selfSourceOfSibling(
+		siblingSelfSources(pm.compiledGrants, nodes, pm.userNodeIdx, pm.ownerIdx),
+		viewer,
+		peer,
+	) ||
+		loneExitSource(viaSources(pm.compiledGrants, viewer), loneExitRanges(peer))
 }
 
 var (
@@ -88,7 +164,13 @@ var (
 		{ID: 4, Name: "u4"},
 	}
 	scanTags   = []string{"tag:srv", "tag:db", "tag:router", "tag:exit"}
-	scanRoutes = []string{"10.1.0.0/24", "10.1.1.0/24", "10.2.0.0/16", "192.168.5.0/24", "fd00:1::/64"}
+	scanRoutes = []string{
+		"10.1.0.0/24",
+		"10.1.1.0/24",
+		"10.2.0.0/16",
+		"192.168.5.0/24",
+		"fd00:1::/64",
+	}
 	// Aliases usable on either side of a rule.
 	scanAliases = []string{
 		"*", "u1@", "u2@", "u3@", "u4@", "group:a", "group:b",
@@ -99,7 +181,13 @@ var (
 		"100.64.0.0/28", "100.64.0.3", "fd7a:115c:a1e0::/124", "fd7a:115c:a1e0::5",
 	}
 	// Destination-only extras: the internet, written both ways, and self.
-	scanDstOnly = []string{"autogroup:internet", "autogroup:internet", "0.0.0.0/0", "::/0", "autogroup:self"}
+	scanDstOnly = []string{
+		"autogroup:internet",
+		"autogroup:internet",
+		"0.0.0.0/0",
+		"::/0",
+		"autogroup:self",
+	}
 )
 
 // scanRandomNodes returns user-owned and tagged nodes on IPv4, IPv6 or both,
@@ -109,10 +197,15 @@ func scanRandomNodes(r *rand.Rand, n int) types.Nodes {
 	nodes := make(types.Nodes, 0, n)
 
 	for i := range n {
-		nd := &types.Node{ID: types.NodeID(i + 1), Hostname: fmt.Sprintf("n%d", i+1)} //nolint:gosec
+		//nolint:gosec
+		nd := &types.Node{ID: types.NodeID(i + 1), Hostname: fmt.Sprintf("n%d", i+1)}
 
-		v4 := netip.AddrFrom4([4]byte{100, 64, 0, byte(i + 1)})                               //nolint:gosec
-		v6 := netip.AddrFrom16([16]byte{0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 15: byte(i + 1)}) //nolint:gosec
+		//nolint:gosec
+		v4 := netip.AddrFrom4([4]byte{100, 64, 0, byte(i + 1)})
+		//nolint:gosec
+		v6 := netip.AddrFrom16(
+			[16]byte{0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 15: byte(i + 1)},
+		)
 
 		switch r.IntN(7) {
 		case 0:
@@ -138,10 +231,16 @@ func scanRandomNodes(r *rand.Rand, n int) types.Nodes {
 		switch r.IntN(10) {
 		case 0, 1, 2:
 			for range 1 + r.IntN(2) {
-				announced = append(announced, netip.MustParsePrefix(scanRoutes[r.IntN(len(scanRoutes))]))
+				announced = append(
+					announced,
+					netip.MustParsePrefix(scanRoutes[r.IntN(len(scanRoutes))]),
+				)
 			}
 		case 3:
-			announced = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}
+			announced = []netip.Prefix{
+				netip.MustParsePrefix("0.0.0.0/0"),
+				netip.MustParsePrefix("::/0"),
+			}
 		case 4:
 			announced = []netip.Prefix{
 				netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"),
@@ -178,9 +277,21 @@ func scanRandomPolicy(r *rand.Rand) []byte {
 	}
 
 	pol := map[string]any{
-		"groups":    map[string][]string{"group:a": {"u1@", "u2@"}, "group:b": {"u3@"}},
-		"tagOwners": map[string][]string{"tag:srv": {"u1@"}, "tag:db": {"u1@"}, "tag:router": {"u1@"}, "tag:exit": {"u1@"}},
-		"hosts":     map[string]string{"lan": "10.1.0.0/16", "host1": "100.64.0.5/32", "v6net": "fd7a:115c:a1e0::/122"},
+		"groups": map[string][]string{
+			"group:a": {"u1@", "u2@"},
+			"group:b": {"u3@"},
+		},
+		"tagOwners": map[string][]string{
+			"tag:srv":    {"u1@"},
+			"tag:db":     {"u1@"},
+			"tag:router": {"u1@"},
+			"tag:exit":   {"u1@"},
+		},
+		"hosts": map[string]string{
+			"lan":   "10.1.0.0/16",
+			"host1": "100.64.0.5/32",
+			"v6net": "fd7a:115c:a1e0::/122",
+		},
 	}
 
 	// Neither section: allow-all. Empty grants: deny-all. Otherwise rules.
@@ -216,15 +327,28 @@ func scanRandomPolicy(r *rand.Rand) []byte {
 			}
 
 			if len(aclDst) > 0 {
-				acls = append(acls, map[string]any{"action": "accept", "src": src, "dst": aclDst})
+				acls = append(
+					acls,
+					map[string]any{"action": "accept", "src": src, "dst": aclDst},
+				)
 			}
 
 			continue
 		}
 
-		g := map[string]any{"src": src, "dst": dst, "ip": [][]string{{"*"}, {"tcp:443"}, {"icmp:*"}, {"udp:53", "tcp:22"}}[r.IntN(4)]}
+		g := map[string]any{
+			"src": src,
+			"dst": dst,
+			"ip":  [][]string{{"*"}, {"tcp:443"}, {"icmp:*"}, {"udp:53", "tcp:22"}}[r.IntN(4)],
+		}
 		if r.IntN(8) == 0 {
 			g["via"] = []string{[]string{"tag:router", "tag:exit"}[r.IntN(2)]}
+
+			// Capability only: via changes nothing, unlike a via grant with ports.
+			if r.IntN(2) == 0 {
+				delete(g, "ip")
+				g["app"] = map[string]any{"example.com/cap/test": []map[string]any{{}}}
+			}
 		}
 
 		grants = append(grants, g)
@@ -288,17 +412,39 @@ func TestBuildPeerMapMatchesPairScan(t *testing.T) {
 		// The build takes any slice, not only the manager's own: also feed
 		// it a shuffled subset, as a NodeStore snapshot would.
 		subset := append(types.Nodes(nil), nodes...)
-		r.Shuffle(len(subset), func(a, b int) { subset[a], subset[b] = subset[b], subset[a] })
+		r.Shuffle(
+			len(subset),
+			func(a, b int) { subset[a], subset[b] = subset[b], subset[a] },
+		)
 		subset = subset[:1+r.IntN(len(subset))]
 
 		for _, in := range []views.Slice[types.NodeView]{nodes.ViewSlice(), subset.ViewSlice()} {
 			want := buildPeerMapPairScan(pm, in)
 			got := pm.BuildPeerMap(in)
-			require.Equalf(t, want, got, "iteration %d, policy %s", it, polB)
-			require.Equalf(t, want, buildPeerMapSortedSlice(pm, in),
-				"sorted slice: iteration %d, policy %s", it, polB)
-			require.Equalf(t, want, buildPeerMapSliceMap(pm, in),
-				"slice + map: iteration %d, policy %s", it, polB)
+			require.Equalf(
+				t,
+				want,
+				got,
+				"iteration %d, policy %s",
+				it,
+				polB,
+			)
+			require.Equalf(
+				t,
+				want,
+				buildPeerMapSortedSlice(pm, in),
+				"sorted slice: iteration %d, policy %s",
+				it,
+				polB,
+			)
+			require.Equalf(
+				t,
+				want,
+				buildPeerMapSliceMap(pm, in),
+				"slice + map: iteration %d, policy %s",
+				it,
+				polB,
+			)
 		}
 
 		if pm.needsPerNodeFilter {
@@ -338,16 +484,28 @@ func TestBuildPeerMapMatchesPairScan(t *testing.T) {
 					}
 				}
 
-				if n.IsExitNode() && !m.DestsContainsIP(n.IPs()...) && m.DestsIsTheInternet() {
+				if n.IsExitNode() && !m.DestsContainsIP(n.IPs()...) &&
+					m.DestsIsTheInternet() {
 					exitDst++
 				}
 			}
 		}
 	}
 
-	t.Logf("%d policies: %d global (%d partial, %d full, %d empty peer maps), %d per-node, %d rejected; "+
-		"matcher/node hits by subnet route as source %d, as destination %d, by exit node %d",
-		iterations, global, partial, full, empty, perNode, rejected, routeSrc, routeDst, exitDst)
+	t.Logf(
+		"%d policies: %d global (%d partial, %d full, %d empty peer maps), %d per-node, %d rejected; "+
+			"matcher/node hits by subnet route as source %d, as destination %d, by exit node %d",
+		iterations,
+		global,
+		partial,
+		full,
+		empty,
+		perNode,
+		rejected,
+		routeSrc,
+		routeDst,
+		exitDst,
+	)
 
 	// The comparison is only worth something if the inputs reached every branch.
 	require.Greater(t, partial, iterations/10, "partial peer maps")
@@ -403,7 +561,8 @@ func TestBuildPeerMapIdentities(t *testing.T) {
 			nodes: types.Nodes{
 				route(tagged(1, "100.64.0.1", "", "tag:a"), true, "10.1.0.0/24"),
 				route(tagged(2, "100.64.0.2", "", "tag:b"), true, "10.2.0.0/16"),
-				route(tagged(3, "100.64.0.3", "", "tag:c"), false, "10.2.0.0/16"), // not approved
+				// not approved
+				route(tagged(3, "100.64.0.3", "", "tag:c"), false, "10.2.0.0/16"),
 				tagged(4, "100.64.0.4", "", "tag:c"),
 			},
 			want: map[types.NodeID][]types.NodeID{1: {2}, 2: {1}},
@@ -413,8 +572,18 @@ func TestBuildPeerMapIdentities(t *testing.T) {
 			policy: `{` + owners + `"grants": [{"src": ["tag:a"], "dst": ["autogroup:internet"], "ip": ["*"]}]}`,
 			nodes: types.Nodes{
 				tagged(1, "100.64.0.1", "fd7a:115c:a1e0::1", "tag:a"),
-				route(tagged(2, "100.64.0.2", "fd7a:115c:a1e0::2", "tag:b"), true, "0.0.0.0/0", "::/0"),
-				route(tagged(3, "100.64.0.3", "fd7a:115c:a1e0::3", "tag:b"), false, "0.0.0.0/0", "::/0"),
+				route(
+					tagged(2, "100.64.0.2", "fd7a:115c:a1e0::2", "tag:b"),
+					true,
+					"0.0.0.0/0",
+					"::/0",
+				),
+				route(
+					tagged(3, "100.64.0.3", "fd7a:115c:a1e0::3", "tag:b"),
+					false,
+					"0.0.0.0/0",
+					"::/0",
+				),
 				tagged(4, "100.64.0.4", "fd7a:115c:a1e0::4", "tag:c"),
 			},
 			want: map[types.NodeID][]types.NodeID{1: {2}, 2: {1}},
@@ -467,8 +636,12 @@ func scanManyRulesNodes(n int) types.Nodes {
 	nodes := make(types.Nodes, 0, n)
 
 	for i := range n {
-		v4 := netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)})                                      //nolint:gosec
-		v6 := netip.AddrFrom16([16]byte{0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 14: byte(i >> 8), 15: byte(i)}) //nolint:gosec
+		//nolint:gosec
+		v4 := netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)})
+		//nolint:gosec
+		v6 := netip.AddrFrom16(
+			[16]byte{0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 14: byte(i >> 8), 15: byte(i)},
+		)
 		nodes = append(nodes, &types.Node{
 			ID:       types.NodeID(i + 1), //nolint:gosec
 			Hostname: fmt.Sprintf("n%d", i),
@@ -494,14 +667,21 @@ func scanManyRulesPolicy(n, leases int) string {
 
 	for l := range leases {
 		op, unit := fmt.Sprintf("tag:n%d", l%ops), fmt.Sprintf("tag:n%d", ops+l)
-		grants = append(grants,
-			map[string][]string{"src": {op}, "dst": {unit}, "ip": {"tcp:445", "tcp:14000-16000", "udp:14000-16000", "icmp:*"}},
+		grants = append(
+			grants,
+			map[string][]string{
+				"src": {op},
+				"dst": {unit},
+				"ip":  {"tcp:445", "tcp:14000-16000", "udp:14000-16000", "icmp:*"},
+			},
 			map[string][]string{"src": {op}, "dst": {monitor}, "ip": {"icmp:*"}},
 			map[string][]string{"src": {unit}, "dst": {monitor}, "ip": {"icmp:*"}},
 		)
 	}
 
-	return string(must(json.Marshal(map[string]any{"tagOwners": owners, "grants": grants})))
+	return string(
+		must(json.Marshal(map[string]any{"tagOwners": owners, "grants": grants})),
+	)
 }
 
 // buildPeerMapSortedSlice benchmarks the global-filter path with sorted
@@ -569,8 +749,9 @@ func buildPeerMapSortedSlice(
 				continue
 			}
 
-			if sortedMatcherSetsIntersect(srcOf[i], dstOf[j]) ||
-				sortedMatcherSetsIntersect(srcOf[j], dstOf[i]) {
+			linked := sortedMatcherSetsIntersect(srcOf[i], dstOf[j]) ||
+				sortedMatcherSetsIntersect(srcOf[j], dstOf[i])
+			if linked || sameUser(nodes.At(i), nodes.At(j)) {
 				ret[ids[i]] = append(ret[ids[i]], ids[j])
 				ret[ids[j]] = append(ret[ids[j]], ids[i])
 			}
@@ -665,8 +846,9 @@ func buildPeerMapSliceMap(
 				continue
 			}
 
-			if sliceMapMatcherSetsIntersect(srcOf[i], dstOf[j]) ||
-				sliceMapMatcherSetsIntersect(srcOf[j], dstOf[i]) {
+			linked := sliceMapMatcherSetsIntersect(srcOf[i], dstOf[j]) ||
+				sliceMapMatcherSetsIntersect(srcOf[j], dstOf[i])
+			if linked || sameUser(nodes.At(i), nodes.At(j)) {
 				ret[ids[i]] = append(ret[ids[i]], ids[j])
 				ret[ids[j]] = append(ret[ids[j]], ids[i])
 			}
@@ -732,7 +914,9 @@ func TestBuildPeerMapDenseRules(t *testing.T) {
 	} {
 		t.Run(tt.shape, func(t *testing.T) {
 			pm, err := NewPolicyManager(
-				[]byte(scanDenseRulesPolicy(70, tt.shape)), nil, nodes.ViewSlice(),
+				[]byte(scanDenseRulesPolicy(70, tt.shape)),
+				nil,
+				nodes.ViewSlice(),
 			)
 			require.NoError(t, err)
 			require.False(t, pm.needsPerNodeFilter)
@@ -806,7 +990,9 @@ func BenchmarkBuildPeerMapDenseRules(b *testing.B) {
 
 		for _, shape := range []string{"early-overlap", "late-overlap", "disjoint"} {
 			pm, err := NewPolicyManager(
-				[]byte(scanDenseRulesPolicy(c.matchers, shape)), nil, nodes.ViewSlice(),
+				[]byte(scanDenseRulesPolicy(c.matchers, shape)),
+				nil,
+				nodes.ViewSlice(),
 			)
 			require.NoError(b, err)
 			require.False(b, pm.needsPerNodeFilter)
@@ -844,4 +1030,22 @@ func benchmarkPeerMapBuilders(b *testing.B, pm *PolicyManager, nodes types.Nodes
 			}
 		})
 	}
+}
+
+// peerRulesForNode returns the rules that decide a node's peers: its
+// unreduced filter rules without the via rules, which [viaSources] stands for.
+func peerRulesForNode(
+	grants []compiledGrant,
+	node types.NodeView,
+	userIdx userNodeIndex,
+) []tailcfg.FilterRule {
+	return rulesForNode(grants, node, userIdx, ownSelfRules, noViaRules)
+}
+
+// peerRulesForNodeLocked returns the rules that decide a node's peers, see
+// [peerRulesForNode].
+func (pm *PolicyManager) peerRulesForNodeLocked(
+	node types.NodeView,
+) []tailcfg.FilterRule {
+	return peerRulesForNode(pm.compiledGrants, node, pm.userNodeIdx)
 }

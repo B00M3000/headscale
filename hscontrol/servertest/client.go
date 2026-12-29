@@ -3,8 +3,11 @@ package servertest
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"path"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +15,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"tailscale.com/control/controlclient"
+	_ "tailscale.com/feature/c2n" // registers the c2n answer hook used by [WithC2NHandler]
 	"tailscale.com/health"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsdial"
@@ -47,22 +51,46 @@ type TestClient struct {
 	// approve completes an interactive login; see [WithInteractiveLogin].
 	approve func(authID string) error
 
+	// loginFlags and endpoints: see [WithLoginFlags] and [WithEndpoints].
+	loginFlags controlclient.LoginFlags
+	endpoints  []tailcfg.Endpoint
+
+	// stopFollowup ends the follow-up [TestClient.RotateDisco] left waiting.
+	stopFollowup context.CancelFunc
+	// c2nHandler answers c2n requests; see [WithC2NHandler].
+	c2nHandler http.Handler
+
 	// Connection lifecycle.
-	pollCtx    context.Context //nolint:containedctx // test-only; context stored for cancel control
+	//nolint:containedctx // test-only; context stored for cancel control
+	pollCtx    context.Context
 	pollCancel context.CancelFunc
 	pollDone   chan struct{}
 
 	// Accumulated state from [tailcfg.MapResponse] callbacks.
-	mu      sync.RWMutex
-	netmap  *netmap.NetworkMap
-	history []*netmap.NetworkMap
+	mu              sync.RWMutex
+	netmap          *netmap.NetworkMap
+	history         []*netmap.NetworkMap
+	updatesReceived int
+	noHistory       bool
 
-	// deltaUpdates and deltaRemoved: see [WithDeltaUpdates].
+	// streams and streamMaps: see [TestClient.Stream].
+	streams, streamMaps int
+
+	// deltaUpdates, deltaRemoved and deltaSeen: see [WithDeltaUpdates].
 	deltaUpdates bool
 	deltaRemoved []tailcfg.NodeID
+	deltaSeen    []time.Time
 
 	// registers: see [TestClient.RegisterAttempts].
 	registers []testcapture.RegisterAttempt
+
+	// frames: see [TestClient.Frames]. stamped is set while the response
+	// in hand carried a ControlTime, so its rebuild is already counted.
+	frames  int
+	stamped bool
+
+	// firstMap closes on the first netmap, without taking it from updates.
+	firstMap chan struct{}
 
 	// updates is a buffered channel that receives a signal
 	// each time a new [netmap.NetworkMap] arrives.
@@ -83,8 +111,19 @@ type clientConfig struct {
 	user         *types.User
 	authKey      string
 	deltaUpdates bool
+	noHistory    bool
 	hostinfo     *tailcfg.Hostinfo
 	approve      func(authID string) error
+	loginFlags   controlclient.LoginFlags
+	endpoints    []tailcfg.Endpoint
+	c2nHandler   http.Handler
+}
+
+// WithoutNetmapHistory retains only the latest netmap and one queued update.
+// Scale tests use this to avoid retaining every client's old peer lists.
+// [TestClient.UpdateCount] still counts every received full netmap.
+func WithoutNetmapHistory() ClientOption {
+	return func(c *clientConfig) { c.noHistory = true }
 }
 
 // WithDeltaUpdates makes the client accept incremental map updates the way
@@ -129,6 +168,24 @@ func WithInteractiveLogin(approve func(authID string) error) ClientOption {
 	return func(c *clientConfig) { c.approve = approve }
 }
 
+// WithLoginFlags adds flags to every login, as tailscaled adds
+// [controlclient.LoginEphemeral] when it runs with --state=mem:.
+func WithLoginFlags(flags controlclient.LoginFlags) ClientOption {
+	return func(c *clientConfig) { c.loginFlags = flags }
+}
+
+// WithEndpoints makes the client report eps in its map requests, as
+// tailscaled does once it has found its paths.
+func WithEndpoints(eps ...tailcfg.Endpoint) ClientOption {
+	return func(c *clientConfig) { c.endpoints = eps }
+}
+
+// WithC2NHandler makes the client answer c2n requests from the server
+// with handler, as tailscaled answers them with its LocalBackend.
+func WithC2NHandler(handler http.Handler) ClientOption {
+	return func(c *clientConfig) { c.c2nHandler = handler }
+}
+
 // WithUser sets the user for the client. If not set, the harness
 // creates a default user.
 func WithUser(user *types.User) ClientOption {
@@ -136,8 +193,15 @@ func WithUser(user *types.User) ClientOption {
 }
 
 // NewClient creates a [TestClient], registers it with the [TestServer]
-// using a pre-auth key, and starts long-polling for map updates.
-func NewClient(tb testing.TB, server *TestServer, name string, opts ...ClientOption) *TestClient {
+// using a pre-auth key, starts long-polling for map updates, and returns
+// once the first map arrives. That map is still queued for
+// [TestClient.WaitForUpdate].
+func NewClient(
+	tb testing.TB,
+	server *TestServer,
+	name string,
+	opts ...ClientOption,
+) *TestClient {
 	tb.Helper()
 
 	tc, err := TryNewClient(tb, server, name, opts...)
@@ -151,7 +215,12 @@ func NewClient(tb testing.TB, server *TestServer, name string, opts ...ClientOpt
 // TryNewClient is [NewClient] for a registration that may be refused: it
 // returns the login error, and a client that holds no node and does not
 // poll.
-func TryNewClient(tb testing.TB, server *TestServer, name string, opts ...ClientOption) (*TestClient, error) {
+func TryNewClient(
+	tb testing.TB,
+	server *TestServer,
+	name string,
+	opts ...ClientOption,
+) (*TestClient, error) {
 	tb.Helper()
 
 	cc := &clientConfig{
@@ -194,7 +263,14 @@ func TryNewClient(tb testing.TB, server *TestServer, name string, opts ...Client
 
 	// Route all connections through the server's in-memory network
 	// so that no real TCP sockets are used.
-	dialer.SetSystemDialerForTest(server.MemNet().Dial)
+	if _, tcp := server.ln.(*net.TCPListener); !tcp {
+		dialer.SetSystemDialer(server.MemNet().Dial)
+	}
+
+	updateBuffer := 64
+	if cc.noHistory {
+		updateBuffer = 1
+	}
 
 	tc := &TestClient{
 		Name:       name,
@@ -204,12 +280,17 @@ func TryNewClient(tb testing.TB, server *TestServer, name string, opts ...Client
 		machineKey: key.NewMachine(),
 		discoKey:   key.NewDisco().Public(),
 		approve:    cc.approve,
-		updates:    make(chan *netmap.NetworkMap, 64),
+		loginFlags: cc.loginFlags,
+		endpoints:  cc.endpoints,
+		c2nHandler: cc.c2nHandler,
+		updates:    make(chan *netmap.NetworkMap, updateBuffer),
+		firstMap:   make(chan struct{}),
 		bus:        bus,
 		dialer:     dialer,
 		tracker:    tracker,
 
 		deltaUpdates: cc.deltaUpdates,
+		noHistory:    cc.noHistory,
 	}
 
 	tc.logf = func(format string, args ...any) {
@@ -218,6 +299,12 @@ func TryNewClient(tb testing.TB, server *TestServer, name string, opts ...Client
 
 		tc.mu.Lock()
 		tc.registers, _ = testcapture.AppendRegisterLine(tc.registers, line)
+
+		// The poll logs a response's ControlTime before it applies it.
+		if strings.Contains(line, `{"controltime":`) {
+			tc.frames++
+			tc.stamped = true
+		}
 		tc.mu.Unlock()
 	}
 
@@ -251,6 +338,16 @@ func TryNewClient(tb testing.TB, server *TestServer, name string, opts ...Client
 	// Start long-polling in the background.
 	tc.startPoll(tb)
 
+	// The first map follows [state.State.Connect], so clients created in
+	// turn open their control sessions in that order: the HA election
+	// ranks routers by session age.
+	select {
+	case <-tc.firstMap:
+	case <-tc.pollDone:
+	case <-time.After(10 * time.Second):
+		tb.Fatalf("servertest: NewClient(%s): no map after 10s", name)
+	}
+
 	return tc, nil
 }
 
@@ -260,7 +357,7 @@ func (c *TestClient) newDirect(
 	authKey string,
 	hi *tailcfg.Hostinfo,
 ) (*controlclient.Direct, error) {
-	return controlclient.NewDirect(controlclient.Options{
+	direct, err := controlclient.NewDirect(controlclient.Options{
 		Persist:              p,
 		GetMachinePrivateKey: func() (key.MachinePrivate, error) { return c.machineKey, nil },
 		ServerURL:            c.server.URL,
@@ -271,7 +368,13 @@ func (c *TestClient) newDirect(
 		HealthTracker:        c.tracker,
 		Dialer:               c.dialer,
 		Bus:                  c.bus,
+		C2NHandler:           c.c2nHandler,
 	})
+	if err == nil && len(c.endpoints) > 0 {
+		direct.SetEndpoints(c.endpoints)
+	}
+
+	return direct, err
 }
 
 // register performs the initial [controlclient.Direct.TryLogin] to register the client.
@@ -290,15 +393,23 @@ func (c *TestClient) register(tb testing.TB) {
 // tryLogin logs the current Direct in. An auth URL is completed through
 // approve, and is an error without it. A failed login is recorded in
 // [TestClient.RegisterAttempts], as tailscaled logs it.
-func (c *TestClient) tryLogin(ctx context.Context, flags controlclient.LoginFlags, approve func(string) error) error {
-	url, err := c.direct.TryLogin(ctx, flags)
+func (c *TestClient) tryLogin(
+	ctx context.Context,
+	flags controlclient.LoginFlags,
+	approve func(string) error,
+) error {
+	url, err := c.direct.TryLogin(ctx, flags|c.loginFlags)
 
 	switch {
 	case err != nil:
 	case url != "" && approve != nil:
 		err = c.waitLogin(ctx, url, approve)
 	case url != "":
-		err = fmt.Errorf("unexpected auth URL %q (expected auto-auth with preauth key)", url) //nolint:err113
+		//nolint:err113
+		err = fmt.Errorf(
+			"unexpected auth URL %q (expected auto-auth with preauth key)",
+			url,
+		)
 	}
 
 	if err != nil {
@@ -311,7 +422,11 @@ func (c *TestClient) tryLogin(ctx context.Context, flags controlclient.LoginFlag
 }
 
 // waitLogin waits on the auth URL while approve completes the login it names.
-func (c *TestClient) waitLogin(ctx context.Context, url string, approve func(string) error) error {
+func (c *TestClient) waitLogin(
+	ctx context.Context,
+	url string,
+	approve func(string) error,
+) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -355,6 +470,12 @@ func (c *TestClient) startPollLoop() {
 	c.pollCtx, c.pollCancel = context.WithCancel(context.Background())
 	c.pollDone = make(chan struct{})
 
+	c.mu.Lock()
+	c.streams++
+	c.streamMaps = 0
+	c.stamped = false
+	c.mu.Unlock()
+
 	go func() {
 		defer close(c.pollDone)
 
@@ -389,7 +510,27 @@ func (c *TestClient) resetNetmapState() {
 func (c *TestClient) UpdateFullNetmap(nm *netmap.NetworkMap) {
 	c.mu.Lock()
 	c.netmap = nm
-	c.history = append(c.history, nm)
+	c.updatesReceived++
+	c.streamMaps++
+
+	// A client built without TryNewClient has no firstMap.
+	if c.updatesReceived == 1 && c.firstMap != nil {
+		close(c.firstMap)
+	}
+
+	if !c.noHistory {
+		c.history = append(c.history, nm)
+	}
+
+	// Removals sent ahead of their batch carry no ControlTime, so a rebuild
+	// with none before it is a response too.
+	// shortcut: one right after a response a delta client applied in place
+	// goes uncounted; count at the decoder if headscale sends one alone.
+	if !c.stamped {
+		c.frames++
+	}
+
+	c.stamped = false
 	c.mu.Unlock()
 
 	// Non-blocking send to the updates channel.
@@ -402,15 +543,20 @@ func (c *TestClient) UpdateFullNetmap(nm *netmap.NetworkMap) {
 // deltaRecorder is the [controlclient.NetmapUpdater] of a [WithDeltaUpdates]
 // client. Like tailscaled it takes packet filter and user profile updates
 // narrowly, which lets [controlclient.Direct] try the delta path. It
-// records removals and declines the mutations, so the full netmap is
-// still delivered and the client's peer state stays exact.
+// records removals and last seen times and declines the mutations, so the
+// full netmap is still delivered and the client's peer state stays exact.
 type deltaRecorder struct{ *TestClient }
 
-func (d deltaRecorder) UpdatePacketFilter(views.Slice[tailcfg.FilterRule], []filter.Match) bool {
+func (d deltaRecorder) UpdatePacketFilter(
+	views.Slice[tailcfg.FilterRule],
+	[]filter.Match,
+) bool {
 	return true
 }
 
-func (d deltaRecorder) UpdateUserProfiles(map[tailcfg.UserID]tailcfg.UserProfileView) bool {
+func (d deltaRecorder) UpdateUserProfiles(
+	map[tailcfg.UserID]tailcfg.UserProfileView,
+) bool {
 	return true
 }
 
@@ -419,12 +565,24 @@ func (d deltaRecorder) UpdateNetmapDelta(muts []netmap.NodeMutation) bool {
 	defer d.mu.Unlock()
 
 	for _, m := range muts {
-		if _, ok := m.(netmap.NodeMutationRemove); ok {
+		switch m := m.(type) {
+		case netmap.NodeMutationRemove:
 			d.deltaRemoved = append(d.deltaRemoved, m.NodeIDBeingMutated())
+		case netmap.NodeMutationLastSeen:
+			d.deltaSeen = append(d.deltaSeen, m.LastSeen)
 		}
 	}
 
 	return false
+}
+
+// DeltaLastSeen returns the last seen times that arrived in a response the
+// client could apply incrementally; see [WithDeltaUpdates].
+func (c *TestClient) DeltaLastSeen() []time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return slices.Clone(c.deltaSeen)
 }
 
 // DeltaRemovedPeers returns the peers whose removal arrived in a response
@@ -438,6 +596,10 @@ func (c *TestClient) DeltaRemovedPeers() []tailcfg.NodeID {
 
 // cleanup releases all resources.
 func (c *TestClient) cleanup() {
+	if c.stopFollowup != nil {
+		c.stopFollowup()
+	}
+
 	if c.pollCancel != nil {
 		c.pollCancel()
 	}
@@ -492,24 +654,11 @@ func (c *TestClient) Reconnect(tb testing.TB) {
 		}
 	}
 
-	// Clear stale netmap data so that callers like [TestClient.WaitForPeers]
-	// actually wait for the new session's map instead of returning
-	// immediately based on the old session's cached state.
-	c.mu.Lock()
-	c.netmap = nil
-	c.mu.Unlock()
-
-	// Drain any pending updates from the old session so they
-	// don't satisfy a subsequent [TestClient.WaitForPeers]/[TestClient.WaitForUpdate].
-	for {
-		select {
-		case <-c.updates:
-		default:
-			goto drained
-		}
-	}
-
-drained:
+	// Clear stale netmap data and drain pending updates so that callers
+	// like [TestClient.WaitForPeers] actually wait for the new session's
+	// map instead of returning immediately based on the old session's
+	// cached state.
+	c.resetNetmapState()
 
 	// Re-register and start polling again.
 	c.register(tb)
@@ -537,7 +686,11 @@ func (c *TestClient) LogoutAndDisconnect(ctx context.Context) error {
 		select {
 		case <-c.pollDone:
 		case <-ctx.Done():
-			return fmt.Errorf("servertest: LogoutAndDisconnect(%s): poll did not exit: %w", c.Name, ctx.Err())
+			return fmt.Errorf(
+				"servertest: LogoutAndDisconnect(%s): poll did not exit: %w",
+				c.Name,
+				ctx.Err(),
+			)
 		}
 	}
 
@@ -558,33 +711,16 @@ func (c *TestClient) ReloginAndPoll(ctx context.Context) error {
 	}
 
 	if url != "" {
-		return fmt.Errorf("servertest: TryLogin(%s): unexpected auth URL %q (expected auto-auth with preauth key)", c.Name, url) //nolint:err113
+		//nolint:err113
+		return fmt.Errorf(
+			"servertest: TryLogin(%s): unexpected auth URL %q (expected auto-auth with preauth key)",
+			c.Name,
+			url,
+		)
 	}
 
-	// Clear stale netmap state from the previous session so that
-	// convergence waits observe only the new session's maps.
-	c.mu.Lock()
-	c.netmap = nil
-	c.mu.Unlock()
-
-	for {
-		select {
-		case <-c.updates:
-			continue
-		default:
-		}
-
-		break
-	}
-
-	c.pollCtx, c.pollCancel = context.WithCancel(context.Background())
-	c.pollDone = make(chan struct{})
-
-	go func() {
-		defer close(c.pollDone)
-
-		_ = c.direct.PollNetMap(c.pollCtx, c)
-	}()
+	c.resetNetmapState()
+	c.startPollLoop()
 
 	return nil
 }
@@ -596,7 +732,12 @@ func (c *TestClient) ReloginAndPoll(ctx context.Context) error {
 // restated.
 //
 // Safe to call from non-test goroutines.
-func (c *TestClient) Relogin(ctx context.Context, authKey string, force bool, hi *tailcfg.Hostinfo) error {
+func (c *TestClient) Relogin(
+	ctx context.Context,
+	authKey string,
+	force bool,
+	hi *tailcfg.Hostinfo,
+) error {
 	flags := controlclient.LoginDefault
 	if force {
 		flags = controlclient.LoginInteractive
@@ -622,13 +763,21 @@ func (c *TestClient) Login(
 	hi *tailcfg.Hostinfo,
 	approve func(authID string) error,
 ) error {
+	if c.stopFollowup != nil {
+		c.stopFollowup()
+	}
+
 	if c.pollCancel != nil {
 		c.pollCancel()
 
 		select {
 		case <-c.pollDone:
 		case <-ctx.Done():
-			return fmt.Errorf("servertest: Login(%s): poll did not exit: %w", c.Name, ctx.Err())
+			return fmt.Errorf(
+				"servertest: Login(%s): poll did not exit: %w",
+				c.Name,
+				ctx.Err(),
+			)
 		}
 	}
 
@@ -657,9 +806,76 @@ func (c *TestClient) Login(
 //
 // Safe to call from non-test goroutines.
 func (c *TestClient) Restart(ctx context.Context, hi *tailcfg.Hostinfo) error {
+	return c.RestartWithKey(ctx, "", hi)
+}
+
+// RestartWithKey is [TestClient.Restart] for a client that hands authKey to
+// its backend on every start, as a tsnet program does with TS_AUTHKEY: the
+// key goes out under the node key the client already has.
+//
+// Safe to call from non-test goroutines.
+func (c *TestClient) RestartWithKey(
+	ctx context.Context,
+	authKey string,
+	hi *tailcfg.Hostinfo,
+) error {
 	c.discoKey = key.NewDisco().Public()
 
-	return c.Login(ctx, c.Persist(), "", controlclient.LoginDefault, hi, nil)
+	return c.Login(ctx, c.Persist(), authKey, controlclient.LoginDefault, hi, nil)
+}
+
+// RotateDisco gives the client a new disco key and reports it, then logs in
+// again and restarts the map poll on the same [controlclient.Direct], as
+// `tailscale debug rotate-disco-key` does by restarting the backend. An auth
+// URL is not approved: its follow-up waits, as tailscaled's does, while the
+// poll goes on under the current node key.
+//
+// Safe to call from non-test goroutines.
+func (c *TestClient) RotateDisco(ctx context.Context) error {
+	c.discoKey = key.NewDisco().Public()
+	c.direct.SetDiscoPublicKey(c.discoKey)
+
+	err := c.direct.SendUpdate(ctx)
+	if err != nil {
+		return fmt.Errorf("servertest: RotateDisco(%s): %w", c.Name, err)
+	}
+
+	url, err := c.direct.TryLogin(ctx, controlclient.LoginDefault|c.loginFlags)
+	if err != nil {
+		return fmt.Errorf("servertest: RotateDisco(%s): %w", c.Name, err)
+	}
+
+	if url != "" {
+		if c.stopFollowup != nil {
+			c.stopFollowup()
+		}
+
+		// The follow-up outlives this call, as tailscaled's outlives the CLI.
+		var fctx context.Context
+
+		fctx, c.stopFollowup = context.WithCancel(context.WithoutCancel(ctx))
+		direct := c.direct
+
+		go func() { _, _ = direct.WaitLoginURL(fctx, url) }()
+	}
+
+	return c.RestartPoll(ctx)
+}
+
+// SetExpirySooner asks the server to expire the node's key at expiry, as
+// `tailscale debug set-expire` does. A refusal is recorded in
+// [TestClient.RegisterAttempts], as a failed login is.
+//
+// Safe to call from non-test goroutines.
+func (c *TestClient) SetExpirySooner(ctx context.Context, expiry time.Time) error {
+	err := c.direct.SetExpirySooner(ctx, expiry)
+	if err != nil {
+		c.mu.Lock()
+		c.registers = append(c.registers, testcapture.RegisterAttempt{Err: err.Error()})
+		c.mu.Unlock()
+	}
+
+	return err
 }
 
 // Persist returns the client's current login: its node keys and user.
@@ -685,18 +901,15 @@ func (c *TestClient) RestartPoll(ctx context.Context) error {
 		select {
 		case <-c.pollDone:
 		case <-ctx.Done():
-			return fmt.Errorf("servertest: RestartPoll(%s): old poll did not exit: %w", c.Name, ctx.Err())
+			return fmt.Errorf(
+				"servertest: RestartPoll(%s): old poll did not exit: %w",
+				c.Name,
+				ctx.Err(),
+			)
 		}
 	}
 
-	c.pollCtx, c.pollCancel = context.WithCancel(context.Background())
-	c.pollDone = make(chan struct{})
-
-	go func() {
-		defer close(c.pollDone)
-
-		_ = c.direct.PollNetMap(c.pollCtx, c)
-	}()
+	c.startPollLoop()
 
 	return nil
 }
@@ -730,10 +943,25 @@ func (c *TestClient) Netmap() *netmap.NetworkMap {
 func (c *TestClient) WaitForPeers(tb testing.TB, n int, timeout time.Duration) {
 	tb.Helper()
 
+	c.waitForPeers(tb, n, timeout, "WaitForPeers", func(got int) bool { return got >= n })
+}
+
+// waitForPeers blocks until match reports the current peer count
+// satisfies the caller's predicate, or until timeout expires. op
+// names the caller for the timeout failure message.
+func (c *TestClient) waitForPeers(
+	tb testing.TB,
+	n int,
+	timeout time.Duration,
+	op string,
+	match func(got int) bool,
+) {
+	tb.Helper()
+
 	deadline := time.After(timeout)
 
 	for {
-		if nm := c.Netmap(); nm != nil && len(nm.Peers) >= n {
+		if nm := c.Netmap(); nm != nil && match(len(nm.Peers)) {
 			return
 		}
 
@@ -748,13 +976,23 @@ func (c *TestClient) WaitForPeers(tb testing.TB, n int, timeout time.Duration) {
 				got = len(nm.Peers)
 			}
 
-			tb.Fatalf("servertest: WaitForPeers(%s, %d): timeout after %v (got %d peers)", c.Name, n, timeout, got)
+			tb.Fatalf(
+				"servertest: %s(%s, %d): timeout after %v (got %d peers)",
+				op,
+				c.Name,
+				n,
+				timeout,
+				got,
+			)
 		}
 	}
 }
 
 // WaitForUpdate blocks until the next netmap update arrives or timeout.
-func (c *TestClient) WaitForUpdate(tb testing.TB, timeout time.Duration) *netmap.NetworkMap {
+func (c *TestClient) WaitForUpdate(
+	tb testing.TB,
+	timeout time.Duration,
+) *netmap.NetworkMap {
 	tb.Helper()
 
 	select {
@@ -824,10 +1062,32 @@ func (c *TestClient) UpdateCount() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	return len(c.history)
+	return c.updatesReceived
 }
 
-// History returns a copy of all [netmap.NetworkMap] snapshots in order.
+// Frames returns how many map responses other than keep-alives the client
+// has been sent: each one with a ControlTime, and each netmap rebuild from
+// one without. Unlike [TestClient.UpdateCount] it also counts responses that
+// a [WithDeltaUpdates] client applies without rebuilding its netmap.
+func (c *TestClient) Frames() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.frames
+}
+
+// Stream returns how many map streams the client has opened, then how many
+// netmaps the current one delivered. [TestClient.Netmap] outlives a stream,
+// so only this tells a new stream that was answered from one that was not.
+func (c *TestClient) Stream() (int, int) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.streams, c.streamMaps
+}
+
+// History returns the retained [netmap.NetworkMap] snapshots in order.
+// It is empty when [WithoutNetmapHistory] is set.
 func (c *TestClient) History() []*netmap.NetworkMap {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -852,33 +1112,24 @@ func (c *TestClient) SelfName() string {
 func (c *TestClient) WaitForPeerCount(tb testing.TB, n int, timeout time.Duration) {
 	tb.Helper()
 
-	deadline := time.After(timeout)
-
-	for {
-		if nm := c.Netmap(); nm != nil && len(nm.Peers) == n {
-			return
-		}
-
-		select {
-		case <-c.updates:
-			// Check again.
-		case <-deadline:
-			nm := c.Netmap()
-
-			got := 0
-			if nm != nil {
-				got = len(nm.Peers)
-			}
-
-			tb.Fatalf("servertest: WaitForPeerCount(%s, %d): timeout after %v (got %d peers)", c.Name, n, timeout, got)
-		}
-	}
+	c.waitForPeers(
+		tb,
+		n,
+		timeout,
+		"WaitForPeerCount",
+		func(got int) bool { return got == n },
+	)
 }
 
 // WaitForCondition blocks until condFn returns true on the latest
 // netmap, or until timeout expires. This is useful for waiting for
 // specific state changes (e.g., peer going offline).
-func (c *TestClient) WaitForCondition(tb testing.TB, desc string, timeout time.Duration, condFn func(*netmap.NetworkMap) bool) {
+func (c *TestClient) WaitForCondition(
+	tb testing.TB,
+	desc string,
+	timeout time.Duration,
+	condFn func(*netmap.NetworkMap) bool,
+) {
 	tb.Helper()
 
 	deadline := time.After(timeout)
@@ -892,7 +1143,12 @@ func (c *TestClient) WaitForCondition(tb testing.TB, desc string, timeout time.D
 		case <-c.updates:
 			// Check again.
 		case <-deadline:
-			tb.Fatalf("servertest: WaitForCondition(%s, %q): timeout after %v", c.Name, desc, timeout)
+			tb.Fatalf(
+				"servertest: WaitForCondition(%s, %q): timeout after %v",
+				c.Name,
+				desc,
+				timeout,
+			)
 		}
 	}
 }

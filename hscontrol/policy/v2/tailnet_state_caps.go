@@ -13,11 +13,13 @@ package v2
 // one exists.
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/juanfont/headscale/hscontrol/types"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 )
 
 // PeerCapMap returns the subset of peerSelfCaps the Tailscale client
@@ -41,12 +43,12 @@ func PeerCapMap(peer types.NodeView, peerSelfCaps tailcfg.NodeCapMap) tailcfg.No
 	// clients hide the exit-node list without a suggestion. A policy
 	// value, if any, wins. Approval gating prevents the suggestion from
 	// following an advertised-but-not-yet-trusted node.
-	if !peer.IsExitNode() {
+	if len(peer.OfferedExitRoutes()) == 0 {
 		return nil
 	}
 
 	return tailcfg.NodeCapMap{
-		tailcfg.NodeAttrSuggestExitNode: peerSelfCaps[tailcfg.NodeAttrSuggestExitNode],
+		nodecap.SuggestExitNode: peerSelfCaps[nodecap.SuggestExitNode],
 	}
 }
 
@@ -61,23 +63,14 @@ func PeerCapMap(peer types.NodeView, peerSelfCaps tailcfg.NodeCapMap) tailcfg.No
 //     anonymized capture.
 //  4. Caps that are internal magicsock or embedded-SSH tuning with no
 //     headscale-side equivalent.
-var unmodelledTailnetStateCaps = []tailcfg.NodeCapability{
+var unmodelledTailnetStateCaps = []nodecap.Cap{
 	// --- 1. User-role gated ---
 
-	// [tailcfg.CapabilityAdmin]: the hosted control plane stamps this
-	// on nodes whose owning user has the admin role; tagged nodes
-	// inherit from a tagOwner with the role. Headscale has no
-	// user-role model — [types.Node.TailNode] emits it as part of
-	// the always-on baseline. Stripping on both sides keeps the diff
-	// from failing on every user-owned non-admin node in a capture.
-	// Long-term fix is autogroup:admin support.
-	tailcfg.CapabilityAdmin,
-
-	// [tailcfg.CapabilityOwner]: same shape as is-admin, conditional
-	// on the "owner" role rather than admin. Headscale does not emit
-	// this cap at all. autogroup:owner support is tracked under
-	// NO_USER_ROLES — see the compat skip list.
-	tailcfg.CapabilityOwner,
+	// [tailcfg.CapabilityOwner]: conditional on the "owner" role, which
+	// headscale does not model, so it does not emit this cap at all.
+	// autogroup:owner support is tracked under NO_USER_ROLES — see the
+	// compat skip list.
+	nodecap.Owner,
 
 	// --- 2. Feature not implemented ---
 
@@ -86,24 +79,24 @@ var unmodelledTailnetStateCaps = []tailcfg.NodeCapability{
 	// re-keying by the control plane. Client gates
 	// [tailscale.com/ipn/ipnlocal.LocalBackend.NetworkLockStatus] on it.
 	// Headscale has no tailnet-lock implementation.
-	tailcfg.CapabilityTailnetLock,
+	nodecap.TailnetLock,
 
 	// [tailcfg.NodeAttrServiceHost]: marks a node as approved to host
 	// VIP services (Tailscale Services). Client decodes it via
 	// [tailcfg.UnmarshalNodeCapViewJSON] into [tailcfg.ServiceIPMappings].
 	// Headscale does not implement Tailscale Services.
-	tailcfg.NodeAttrServiceHost,
+	nodecap.ServiceHost,
 
 	// [tailcfg.NodeAttrStoreAppCRoutes]: tells an app-connector node
 	// to persist learned routes across restarts. Client reads via
 	// [tailscale.com/control/controlknobs.Knobs.UpdateFromNodeAttributes]. Headscale does not implement app
 	// connectors.
-	tailcfg.NodeAttrStoreAppCRoutes,
+	nodecap.StoreAppCRoutes,
 
 	// [tailcfg.CapabilityWarnFunnelNoHTTPS]: deprecated in Tailscale
 	// 2023-08-09. Should not appear in fresh captures — listed
 	// defensively in case a stale tailnet still emits it.
-	tailcfg.CapabilityWarnFunnelNoHTTPS,
+	nodecap.WarnFunnelNoHTTPS,
 
 	// --- 3. Tailnet-state metadata not derivable from headscale config ---
 
@@ -113,19 +106,19 @@ var unmodelledTailnetStateCaps = []tailcfg.NodeCapability{
 	// from cfg.Domain() that does not round-trip through the
 	// anonymized capture string. Skip rather than diverge on a value
 	// with no real-world equivalent.
-	tailcfg.NodeAttrTailnetDisplayName,
+	nodecap.TailnetDisplayName,
 
 	// [tailcfg.NodeAttrMaxKeyDuration]: tailnet-wide max key duration
 	// value. Headscale has cfg.Node.Expiry but does not surface it
 	// as a cap today; the hosted control plane emits this only when
 	// a non-default value is configured.
-	tailcfg.NodeAttrMaxKeyDuration,
+	nodecap.MaxKeyDuration,
 
 	// [tailcfg.NodeAttrNativeIPV4]: peer-consumed cap conditional on
 	// tailnet ipv4 reachability state. Out of scope for the current
 	// peer-cap adoption (only suggest-exit-node is wired in this
 	// PR).
-	tailcfg.NodeAttrNativeIPV4,
+	nodecap.NativeIPV4,
 
 	// --- 4. Internal tuning, no headscale equivalent ---
 
@@ -133,12 +126,20 @@ var unmodelledTailnetStateCaps = []tailcfg.NodeCapability{
 	// path-lifetime probe behavior. Internal performance knob; not
 	// policy-driven. Client reads via
 	// [tailscale.com/control/controlknobs.Knobs.UpdateFromNodeAttributes].
-	tailcfg.NodeAttrProbeUDPLifetime,
+	nodecap.ProbeUDPLifetime,
 
-	// [tailcfg.NodeAttrSSHBehaviorV1]: configures the embedded SSH
-	// server (no su, in-process SFTP). Internal tuning; the embedded
-	// server picks Tailscale-vendored defaults without the cap.
-	tailcfg.NodeAttrSSHBehaviorV1,
+	// [tailcfg.NodeAttrNeverGSOEqualTail]: has the Linux UDP send path
+	// avoid GSO batches of equal-length fragments, which some kernels
+	// mangle. A mitigation SaaS switches on tailnet-wide; not policy.
+	nodecap.NeverGSOEqualTail,
+
+	// [tailcfg.NodeAttrSSHBehaviorV1]: picks the embedded SSH server's
+	// older path on a root-run Linux daemon: no su, in-process SFTP, no
+	// PAM session or login environment. SaaS stamps it on every node;
+	// headscale leaves it to a nodeAttr on purpose, as switching changes
+	// existing users' login environment. It is more than tuning, so
+	// TestSSHBehaviorIsAnAdminChoice pins it apart from this strip.
+	nodecap.SSHBehaviorV1,
 }
 
 // strippedCapPrefixes lists URL/string prefixes for parameterized or
@@ -159,15 +160,10 @@ func stripUnmodelledTailnetStateCaps(cm tailcfg.NodeCapMap) tailcfg.NodeCapMap {
 		return nil
 	}
 
-	out := make(tailcfg.NodeCapMap, len(cm))
-
-	for k, v := range cm {
-		if isUnmodelledTailnetStateCap(k) {
-			continue
-		}
-
-		out[k] = v
-	}
+	out := maps.Clone(cm)
+	maps.DeleteFunc(out, func(k nodecap.Cap, _ []tailcfg.RawMessage) bool {
+		return isUnmodelledTailnetStateCap(k)
+	})
 
 	if len(out) == 0 {
 		return nil
@@ -176,7 +172,7 @@ func stripUnmodelledTailnetStateCaps(cm tailcfg.NodeCapMap) tailcfg.NodeCapMap {
 	return out
 }
 
-func isUnmodelledTailnetStateCap(k tailcfg.NodeCapability) bool {
+func isUnmodelledTailnetStateCap(k nodecap.Cap) bool {
 	if slices.Contains(unmodelledTailnetStateCaps, k) {
 		return true
 	}

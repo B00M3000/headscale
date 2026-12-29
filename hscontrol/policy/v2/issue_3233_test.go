@@ -12,7 +12,6 @@ import (
 
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 )
@@ -25,8 +24,8 @@ func TestIssue3233ViaInternetExitVisibility(t *testing.T) {
 	t.Parallel()
 
 	users := types.Users{
-		{Model: gorm.Model{ID: 1}, Name: "alice", Email: "alice@headscale.net"},
-		{Model: gorm.Model{ID: 2}, Name: "bob", Email: "bob@headscale.net"},
+		{ID: 1, Name: "alice", Email: "alice@headscale.net"},
+		{ID: 2, Name: "bob", Email: "bob@headscale.net"},
 	}
 
 	exitRoutes := []netip.Prefix{tsaddr.AllIPv4(), tsaddr.AllIPv6()}
@@ -71,33 +70,53 @@ func TestIssue3233ViaInternetExitVisibility(t *testing.T) {
 
 		peerMap := pm.BuildPeerMap(nodes.ViewSlice())
 
-		require.True(t,
+		require.True(
+			t,
 			slices.Contains(peerMap[aliceLaptop.ID], aliceExit.ID),
-			"alice must see her tag:exit1 exit node as a peer")
+			"alice must see her tag:exit1 exit node as a peer",
+		)
 
-		require.False(t,
+		require.False(
+			t,
 			slices.Contains(peerMap[aliceLaptop.ID], bobExit.ID),
-			"alice must not see bob's tag:exit2 exit node — via grant scopes to tag:exit1")
+			"alice must not see bob's tag:exit2 exit node — via grant scopes to tag:exit1",
+		)
 	})
 
 	t.Run("ViaRoutesForPeer_includes_exit_for_matching_tag", func(t *testing.T) {
 		t.Parallel()
 
 		result := pm.ViaRoutesForPeer(aliceLaptop.View(), aliceExit.View())
-		require.Contains(t, result.Include, tsaddr.AllIPv4(),
-			"alice viewing tag:exit1 exit must Include 0.0.0.0/0 — drives AllowedIPs in state.RoutesForPeer")
-		require.Contains(t, result.Include, tsaddr.AllIPv6(),
-			"alice viewing tag:exit1 exit must Include ::/0 — drives AllowedIPs in state.RoutesForPeer")
+		require.Contains(
+			t,
+			result.Include,
+			tsaddr.AllIPv4(),
+			"alice viewing tag:exit1 exit must Include 0.0.0.0/0 — drives AllowedIPs in state.RoutesForPeer",
+		)
+		require.Contains(
+			t,
+			result.Include,
+			tsaddr.AllIPv6(),
+			"alice viewing tag:exit1 exit must Include ::/0 — drives AllowedIPs in state.RoutesForPeer",
+		)
 	})
 
 	t.Run("ViaRoutesForPeer_excludes_exit_for_other_tag", func(t *testing.T) {
 		t.Parallel()
 
 		result := pm.ViaRoutesForPeer(aliceLaptop.View(), bobExit.View())
-		require.Contains(t, result.Exclude, tsaddr.AllIPv4(),
-			"alice viewing tag:exit2 exit must Exclude 0.0.0.0/0 — strips it from AllowedIPs")
-		require.Contains(t, result.Exclude, tsaddr.AllIPv6(),
-			"alice viewing tag:exit2 exit must Exclude ::/0 — strips it from AllowedIPs")
+		require.Contains(
+			t,
+			result.Exclude,
+			tsaddr.AllIPv4(),
+			"alice viewing tag:exit2 exit must Exclude 0.0.0.0/0 — strips it from AllowedIPs",
+		)
+		require.Contains(
+			t,
+			result.Exclude,
+			tsaddr.AllIPv6(),
+			"alice viewing tag:exit2 exit must Exclude ::/0 — strips it from AllowedIPs",
+		)
 	})
 }
 
@@ -109,8 +128,8 @@ func TestViaInternetExitSteeringSurvivesUnrelatedRules(t *testing.T) {
 	t.Parallel()
 
 	users := types.Users{
-		{Model: gorm.Model{ID: 1}, Name: "alice", Email: "alice@headscale.net"},
-		{Model: gorm.Model{ID: 2}, Name: "bob", Email: "bob@headscale.net"},
+		{ID: 1, Name: "alice", Email: "alice@headscale.net"},
+		{ID: 2, Name: "bob", Email: "bob@headscale.net"},
 	}
 
 	exitRoutes := []netip.Prefix{tsaddr.AllIPv4(), tsaddr.AllIPv6()}
@@ -172,6 +191,16 @@ func TestViaInternetExitSteeringSurvivesUnrelatedRules(t *testing.T) {
 			extra:        `"acls": [{"action": "accept", "src": ["autogroup:member"], "dst": ["*:*"]}],`,
 			wantExcluded: false,
 		},
+		{
+			name:         "acl-ipv4-default",
+			extra:        `"acls": [{"action": "accept", "src": ["autogroup:member"], "dst": ["0.0.0.0/0:*"]}],`,
+			wantExcluded: false,
+		},
+		{
+			name:         "acl-ipv6-default",
+			extra:        `"acls": [{"action": "accept", "src": ["autogroup:member"], "dst": ["::/0:*"]}],`,
+			wantExcluded: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -198,10 +227,20 @@ func TestViaInternetExitSteeringSurvivesUnrelatedRules(t *testing.T) {
 			viaPeer := pm.ViaRoutesForPeer(aliceLaptop.View(), exitA.View())
 			require.Contains(t, viaPeer.Include, tsaddr.AllIPv4())
 
+			for _, p := range exitRoutes {
+				require.NotContains(t, viaPeer.UsePrimary, p)
+			}
+
 			other := pm.ViaRoutesForPeer(aliceLaptop.View(), exitB.View())
 			for _, p := range exitRoutes {
-				require.Equal(t, tt.wantExcluded, slices.Contains(other.Exclude, p),
-					"exit-b %s in Exclude: got %v", p, other.Exclude)
+				require.Equal(
+					t,
+					tt.wantExcluded,
+					slices.Contains(other.Exclude, p),
+					"exit-b %s in Exclude: got %v",
+					p,
+					other.Exclude,
+				)
 			}
 		})
 	}

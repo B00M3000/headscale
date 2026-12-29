@@ -1,8 +1,10 @@
 package servertest_test
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +22,7 @@ func TestPollRace(t *testing.T) {
 	t.Parallel()
 
 	// The core race: when a node disconnects, poll.go starts a
-	// grace period goroutine (10s ticker loop). If the node
+	// grace period goroutine (15s ticker loop). If the node
 	// reconnects during this period, the new session calls
 	// [state.State.Connect] to mark the node online. But the old grace period
 	// goroutine is still running and may call [state.State.Disconnect] AFTER
@@ -34,10 +36,8 @@ func TestPollRace(t *testing.T) {
 		srv := servertest.NewServer(t)
 		user := srv.CreateUser(t, "gracerace-user")
 
-		c1 := servertest.NewClient(t, srv, "gracerace-node1",
-			servertest.WithUser(user))
-		servertest.NewClient(t, srv, "gracerace-node2",
-			servertest.WithUser(user))
+		c1 := servertest.NewClient(t, srv, "gracerace-node1", servertest.WithUser(user))
+		servertest.NewClient(t, srv, "gracerace-node2", servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
 
@@ -53,10 +53,16 @@ func TestPollRace(t *testing.T) {
 		require.True(t, ok)
 
 		isOnline, known := nv.IsOnline().GetOk()
-		assert.True(t, known,
-			"server should know online status after reconnect")
-		assert.True(t, isOnline,
-			"server should show node as online after reconnect within grace period")
+		assert.True(
+			t,
+			known,
+			"server should know online status after reconnect",
+		)
+		assert.True(
+			t,
+			isOnline,
+			"server should show node as online after reconnect within grace period",
+		)
 	})
 
 	// Same test but wait a few seconds after reconnect. The old
@@ -67,10 +73,8 @@ func TestPollRace(t *testing.T) {
 		srv := servertest.NewServer(t)
 		user := srv.CreateUser(t, "gracewait-user")
 
-		c1 := servertest.NewClient(t, srv, "gracewait-node1",
-			servertest.WithUser(user))
-		servertest.NewClient(t, srv, "gracewait-node2",
-			servertest.WithUser(user))
+		c1 := servertest.NewClient(t, srv, "gracewait-node1", servertest.WithUser(user))
+		servertest.NewClient(t, srv, "gracewait-node2", servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
 
@@ -90,13 +94,19 @@ func TestPollRace(t *testing.T) {
 		require.True(t, ok)
 
 		isOnline, known := nv.IsOnline().GetOk()
-		assert.True(t, known,
-			"server should know online status 2s after reconnect")
-		assert.True(t, isOnline,
-			"server should STILL show node as online 2s after reconnect (grace period goroutine should not overwrite)")
+		assert.True(
+			t,
+			known,
+			"server should know online status 2s after reconnect",
+		)
+		assert.True(
+			t,
+			isOnline,
+			"server should STILL show node as online 2s after reconnect (grace period goroutine should not overwrite)",
+		)
 	})
 
-	// Wait the full grace period (10s) after reconnect. The old
+	// Wait the full grace period (15s) after reconnect. The old
 	// grace period goroutine should have checked IsConnected
 	// and found the node connected, so should NOT have called
 	// [state.State.Disconnect].
@@ -106,10 +116,8 @@ func TestPollRace(t *testing.T) {
 		srv := servertest.NewServer(t)
 		user := srv.CreateUser(t, "gracelong-user")
 
-		c1 := servertest.NewClient(t, srv, "gracelong-node1",
-			servertest.WithUser(user))
-		servertest.NewClient(t, srv, "gracelong-node2",
-			servertest.WithUser(user))
+		c1 := servertest.NewClient(t, srv, "gracelong-node1", servertest.WithUser(user))
+		servertest.NewClient(t, srv, "gracelong-node2", servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
 
@@ -129,10 +137,16 @@ func TestPollRace(t *testing.T) {
 		require.True(t, ok)
 
 		isOnline, known := nv.IsOnline().GetOk()
-		assert.True(t, known,
-			"server should know online status after grace period expires")
-		assert.True(t, isOnline,
-			"server should show node as online after grace period -- the reconnect should have prevented the Disconnect() call")
+		assert.True(
+			t,
+			known,
+			"server should know online status after grace period expires",
+		)
+		assert.True(
+			t,
+			isOnline,
+			"server should show node as online after grace period -- the reconnect should have prevented the Disconnect() call",
+		)
 	})
 
 	// Peer's view: after rapid reconnect, the peer should see
@@ -143,10 +157,8 @@ func TestPollRace(t *testing.T) {
 		srv := servertest.NewServer(t)
 		user := srv.CreateUser(t, "peeronl-user")
 
-		c1 := servertest.NewClient(t, srv, "peeronl-node1",
-			servertest.WithUser(user))
-		c2 := servertest.NewClient(t, srv, "peeronl-node2",
-			servertest.WithUser(user))
+		c1 := servertest.NewClient(t, srv, "peeronl-node1", servertest.WithUser(user))
+		c2 := servertest.NewClient(t, srv, "peeronl-node2", servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
 
@@ -187,10 +199,8 @@ func TestPollRace(t *testing.T) {
 			hi := p.Hostinfo()
 			if hi.Valid() && hi.Hostname() == "peeronl-node1" {
 				isOnline, known := p.Online().GetOk()
-				assert.True(t, known,
-					"peer online status should be known")
-				assert.True(t, isOnline,
-					"peer should be online 3s after rapid reconnect")
+				assert.True(t, known, "peer online status should be known")
+				assert.True(t, isOnline, "peer should be online 3s after rapid reconnect")
 			}
 		}
 	})
@@ -204,10 +214,8 @@ func TestPollRace(t *testing.T) {
 		srv := servertest.NewServer(t)
 		user := srv.CreateUser(t, "batchknow-user")
 
-		c1 := servertest.NewClient(t, srv, "batchknow-node1",
-			servertest.WithUser(user))
-		c2 := servertest.NewClient(t, srv, "batchknow-node2",
-			servertest.WithUser(user))
+		c1 := servertest.NewClient(t, srv, "batchknow-node1", servertest.WithUser(user))
+		c2 := servertest.NewClient(t, srv, "batchknow-node2", servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
 		c2.WaitForPeers(t, 1, 10*time.Second)
@@ -244,10 +252,8 @@ func TestPollRace(t *testing.T) {
 		srv := servertest.NewServer(t)
 		user := srv.CreateUser(t, "histroff-user")
 
-		c1 := servertest.NewClient(t, srv, "histroff-node1",
-			servertest.WithUser(user))
-		c2 := servertest.NewClient(t, srv, "histroff-node2",
-			servertest.WithUser(user))
+		c1 := servertest.NewClient(t, srv, "histroff-node1", servertest.WithUser(user))
+		c2 := servertest.NewClient(t, srv, "histroff-node2", servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
 		c2.WaitForPeers(t, 1, 10*time.Second)
@@ -279,14 +285,20 @@ func TestPollRace(t *testing.T) {
 					if known && !isOnline {
 						sawOffline = true
 
-						t.Logf("update %d: saw peer offline (should not happen during rapid reconnect)", i)
+						t.Logf(
+							"update %d: saw peer offline (should not happen during rapid reconnect)",
+							i,
+						)
 					}
 				}
 			}
 		}
 
-		assert.False(t, sawOffline,
-			"peer should never appear offline in update history during rapid reconnect")
+		assert.False(
+			t,
+			sawOffline,
+			"peer should never appear offline in update history during rapid reconnect",
+		)
 	})
 
 	// Multiple rapid reconnects should not cause the peer count
@@ -302,9 +314,12 @@ func TestPollRace(t *testing.T) {
 
 		clients := make([]*servertest.TestClient, n)
 		for i := range n {
-			clients[i] = servertest.NewClient(t, srv,
+			clients[i] = servertest.NewClient(
+				t,
+				srv,
 				fmt.Sprintf("peercount-%d", i),
-				servertest.WithUser(user))
+				servertest.WithUser(user),
+			)
 		}
 
 		for _, c := range clients {
@@ -334,10 +349,8 @@ func TestPollRace(t *testing.T) {
 		srv := servertest.NewServer(t)
 		user := srv.CreateUser(t, "rtrecon-user")
 
-		c1 := servertest.NewClient(t, srv, "rtrecon-node1",
-			servertest.WithUser(user))
-		servertest.NewClient(t, srv, "rtrecon-node2",
-			servertest.WithUser(user))
+		c1 := servertest.NewClient(t, srv, "rtrecon-node1", servertest.WithUser(user))
+		servertest.NewClient(t, srv, "rtrecon-node2", servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
 
@@ -349,7 +362,9 @@ func TestPollRace(t *testing.T) {
 		// While c1 is disconnected, approve a route for it.
 		route := netip.MustParsePrefix("10.55.0.0/24")
 		_, routeChange, err := srv.State().SetApprovedRoutes(
-			nodeID1, []netip.Prefix{route})
+			nodeID1,
+			[]netip.Prefix{route},
+		)
 		require.NoError(t, err)
 		srv.App.Change(routeChange)
 
@@ -369,7 +384,93 @@ func TestPollRace(t *testing.T) {
 		require.True(t, ok)
 
 		routes := nv.ApprovedRoutes().AsSlice()
-		assert.Contains(t, routes, route,
-			"approved route should persist through reconnect")
+		assert.Contains(
+			t,
+			routes,
+			route,
+			"approved route should persist through reconnect",
+		)
 	})
+}
+
+// firstNetmap closes got on a stream's first netmap.
+type firstNetmap struct {
+	once *sync.Once
+	got  chan struct{}
+}
+
+func (f firstNetmap) UpdateFullNetmap(*netmap.NetworkMap) {
+	f.once.Do(func() { close(f.got) })
+}
+
+// TestMapSessionsCappedPerNode opens more map streams for one node than the
+// batcher keeps. The oldest are closed and release their sessions, the newest
+// keep streaming, and closing those takes the node offline.
+func TestMapSessionsCappedPerNode(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t)
+	user := srv.CreateUser(t, "streamcap-user")
+	c := servertest.NewClient(t, srv, "streamcap-node", servertest.WithUser(user))
+	c.WaitForUpdate(t, 10*time.Second)
+
+	id := findNodeID(t, srv, "streamcap-node")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// With the client's own stream, six in all. Each is admitted before the
+	// next opens, so they age in order.
+	ended := make([]chan struct{}, 5)
+	for i := range ended {
+		ended[i] = make(chan struct{})
+		got := make(chan struct{})
+
+		go func() {
+			defer close(ended[i])
+
+			_ = c.Direct().PollNetMap(ctx, firstNetmap{once: new(sync.Once), got: got})
+		}()
+
+		select {
+		case <-got:
+		case <-ended[i]:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("stream %d was never admitted", i)
+		}
+	}
+
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		node, ok := srv.State().GetNodeByID(id)
+		if assert.True(ct, ok) {
+			assert.Equal(ct, 4, node.ActiveSessions())
+		}
+
+		assert.Equal(ct, 4, srv.App.MapBatcher().Debug()[id].ActiveConnections)
+	}, 10*time.Second, 50*time.Millisecond, "a node keeps at most four map sessions")
+
+	select {
+	case <-ended[0]:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the oldest extra stream was not closed")
+	}
+
+	for i, e := range ended[1:] {
+		select {
+		case <-e:
+			t.Fatalf("stream %d was closed, but it is among the newest four", i+1)
+		default:
+		}
+	}
+
+	cancel()
+	c.Disconnect(t)
+
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		node, ok := srv.State().GetNodeByID(id)
+		if assert.True(ct, ok) {
+			assert.Zero(ct, node.ActiveSessions())
+			assert.False(ct, node.IsOnline().Get())
+		}
+	}, 20*time.Second, 100*time.Millisecond, "closing every stream takes the node offline")
 }

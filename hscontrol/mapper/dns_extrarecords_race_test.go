@@ -14,13 +14,10 @@ import (
 // through the shared lock so the run is race-free under -race.
 func TestExtraRecordsConcurrentUpdateNoRace(t *testing.T) {
 	uid := uint(1)
-	cfg := &types.Config{
-		TailcfgDNSConfig: &tailcfg.DNSConfig{
-			ExtraRecords: []tailcfg.DNSRecord{
-				{Name: "initial.example.com", Type: "A", Value: "100.64.0.1"},
-			},
-		},
-	}
+	cfg := &types.Config{DNSConfig: types.DNSConfig{ExtraRecords: []tailcfg.DNSRecord{
+		{Name: "initial.example.com", Type: "A", Value: "100.64.0.1"},
+	}}}
+	cfg.StartDNS(nil)
 
 	node := (&types.Node{
 		Hostname: "race-node",
@@ -35,9 +32,18 @@ func TestExtraRecordsConcurrentUpdateNoRace(t *testing.T) {
 	// Writer: the extra-records update path.
 	wg.Go(func() {
 		for i := range iterations {
-			recs := []tailcfg.DNSRecord{{Name: "a.example.com", Type: "A", Value: "100.64.0.2"}}
+			recs := []tailcfg.DNSRecord{
+				{Name: "a.example.com", Type: "A", Value: "100.64.0.2"},
+			}
 			if i%2 == 0 {
-				recs = append(recs, tailcfg.DNSRecord{Name: "b.example.com", Type: "A", Value: "100.64.0.3"})
+				recs = append(
+					recs,
+					tailcfg.DNSRecord{
+						Name:  "b.example.com",
+						Type:  "A",
+						Value: "100.64.0.3",
+					},
+				)
 			}
 
 			cfg.SetExtraRecords(recs)

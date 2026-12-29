@@ -9,12 +9,9 @@ var tailscaleLatestMajorMinorTests = []struct {
 	stripV   bool
 	expected []string
 }{
-	{3, false, []string{"v1.94", "v1.96", "v1.98"}},
-	{2, true, []string{"1.96", "1.98"}},
+	{3, false, []string{"v1.102", "v1.104", "v1.106"}},
+	{2, true, []string{"1.104", "1.106"}},
 	{10, true, []string{
-		"1.80",
-		"1.82",
-		"1.84",
 		"1.86",
 		"1.88",
 		"1.90",
@@ -22,6 +19,9 @@ var tailscaleLatestMajorMinorTests = []struct {
 		"1.94",
 		"1.96",
 		"1.98",
+		"1.102",
+		"1.104",
+		"1.106",
 	}},
 	{0, false, nil},
 }
@@ -30,7 +30,7 @@ var capVerMinimumTailscaleVersionTests = []struct {
 	input    tailcfg.CapabilityVersion
 	expected string
 }{
-	{113, "v1.80"},
+	{123, "v1.86"},
 	{32, "v1.24"},
 	{41, "v1.30"},
 	{46, "v1.32"},

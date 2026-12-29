@@ -8,19 +8,19 @@ package types
 import (
 	"database/sql"
 	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/netip"
 	"time"
 
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 )
 
-//go:generate go run tailscale.com/cmd/cloner  -clonefunc=false -type=User,Node,PreAuthKey
+//go:generate go run tailscale.com/cmd/cloner  -clonefunc=false -type=User,Node,PreAuthKey,Credential
 
 // View returns a read-only view of User.
 func (p *User) View() UserView {
@@ -112,7 +112,9 @@ func (v UserView) ProviderIdentifier() sql.NullString { return v.ж.ProviderIden
 
 // Provider is the origin of the user account,
 // same as RegistrationMethod, without authkey.
-func (v UserView) Provider() string      { return v.ж.Provider }
+func (v UserView) Provider() string { return v.ж.Provider }
+
+// TODO(kradalby): See if we can fill in Gravatar here.
 func (v UserView) ProfilePicURL() string { return v.ж.ProfilePicURL }
 
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
@@ -203,6 +205,12 @@ func (v NodeView) IPv4() views.ValuePointer[netip.Addr]   { return views.ValuePo
 
 func (v NodeView) IPv6() views.ValuePointer[netip.Addr] { return views.ValuePointerOf(v.ж.IPv6) }
 
+// LastControlAddress is the source IP most recently observed on an
+// authenticated control connection from this node.
+func (v NodeView) LastControlAddress() views.ValuePointer[netip.Addr] {
+	return views.ValuePointerOf(v.ж.LastControlAddress)
+}
+
 // Hostname represents the name given by the Tailscale
 // client during registration
 func (v NodeView) Hostname() string { return v.ж.Hostname }
@@ -222,20 +230,40 @@ func (v NodeView) UserID() views.ValuePointer[uint] { return views.ValuePointerO
 func (v NodeView) User() UserView         { return v.ж.User.View() }
 func (v NodeView) RegisterMethod() string { return v.ж.RegisterMethod }
 
+// CreatedByUserID is the user whose key or login last registered the
+// node in place, as Tailscale keeps a device's user: the maker of a tagged
+// node's key, or the user who took the node back. An admin's tag change
+// keeps it. Nil when unknown: the node is older than the column, its key
+// was an OAuth client's, or that user was deleted.
+func (v NodeView) CreatedByUserID() views.ValuePointer[uint] {
+	return views.ValuePointerOf(v.ж.CreatedByUserID)
+}
+
 // Tags is the definitive owner for tagged nodes.
 // When non-empty, the node is "tagged" and tags define its identity.
 // Empty for user-owned nodes.
 // Tags cannot be removed once set (one-way transition).
 func (v NodeView) Tags() views.Slice[string] { return views.SliceOf(v.ж.Tags) }
 
-// When a node has been created with a [PreAuthKey], we need to
-// prevent the preauthkey from being deleted before the node.
-// The preauthkey can define "tags" of the node so we need it
-// around.
+// When a node has been created with a pre-auth key, we keep the key
+// credential around: it can define the node's tags and must not be deleted
+// before the node. The association is to the unified [Credential] (kind
+// authkey), which is what auth_key_id references.
 func (v NodeView) AuthKeyID() views.ValuePointer[uint64] { return views.ValuePointerOf(v.ж.AuthKeyID) }
 
-func (v NodeView) AuthKey() PreAuthKeyView               { return v.ж.AuthKey.View() }
+func (v NodeView) AuthKey() CredentialView { return v.ж.AuthKey.View() }
+
+// Ephemeral is taken from the key the node was created with. Logging in
+// again with another key keeps it, as Tailscale does; a user claiming a
+// tagged node clears it.
+func (v NodeView) Ephemeral() bool                       { return v.ж.Ephemeral }
+func (v NodeView) Approved() bool                        { return v.ж.Approved }
 func (v NodeView) Expiry() views.ValuePointer[time.Time] { return views.ValuePointerOf(v.ж.Expiry) }
+
+// KeyExpiryDisabled keeps the node from expiring while it is set; Expiry
+// is kept, and counts again once it is cleared. Tailscale stores the two
+// apart the same way.
+func (v NodeView) KeyExpiryDisabled() bool { return v.ж.KeyExpiryDisabled }
 
 // LastSeen is when the node was last in contact with
 // headscale. It is best effort and not persisted.
@@ -249,6 +277,13 @@ func (v NodeView) LastSeen() views.ValuePointer[time.Time] {
 // See [Node.Hostinfo]
 func (v NodeView) ApprovedRoutes() views.Slice[netip.Prefix] {
 	return views.SliceOf(v.ж.ApprovedRoutes)
+}
+
+// AutoApprovedRoutes are the approved routes only auto-approval granted.
+// The node loses one when it stops announcing it; a route an admin
+// approved stays.
+func (v NodeView) AutoApprovedRoutes() views.Slice[netip.Prefix] {
+	return views.SliceOf(v.ж.AutoApprovedRoutes)
 }
 func (v NodeView) CreatedAt() time.Time { return v.ж.CreatedAt }
 func (v NodeView) UpdatedAt() time.Time { return v.ж.UpdatedAt }
@@ -280,6 +315,12 @@ func (v NodeView) ActiveSessions() int { return v.ж.ActiveSessions }
 // and Disconnect logs it. Runtime-only.
 func (v NodeView) SessionEpoch() uint64 { return v.ж.SessionEpoch }
 
+// SessionStart is when the node's current run of control sessions
+// began: [State.Connect] sets it as the first of them opens, and an
+// overlapping reconnect keeps it. Primary election prefers the
+// oldest. Runtime-only.
+func (v NodeView) SessionStart() time.Time { return v.ж.SessionStart }
+
 // CapVer is the capability version from the node's latest MapRequest,
 // sent to peers as [tailcfg.Node.Cap]. Clients gate peer protocol
 // features on it (e.g. hybrid WireGuard handshakes), so peers must see
@@ -291,33 +332,40 @@ func (v NodeView) String() string                    { return v.ж.String() }
 
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _NodeViewNeedsRegeneration = Node(struct {
-	ID             NodeID
-	MachineKey     key.MachinePublic
-	NodeKey        key.NodePublic
-	DiscoKey       key.DiscoPublic
-	Endpoints      AddrPorts
-	Hostinfo       *tailcfg.Hostinfo
-	IPv4           *netip.Addr
-	IPv6           *netip.Addr
-	Hostname       string
-	GivenName      string
-	UserID         *uint
-	User           *User
-	RegisterMethod string
-	Tags           Strings
-	AuthKeyID      *uint64
-	AuthKey        *PreAuthKey
-	Expiry         *time.Time
-	LastSeen       *time.Time
-	ApprovedRoutes Prefixes
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	DeletedAt      *time.Time
-	IsOnline       *bool
-	Unhealthy      bool
-	ActiveSessions int
-	SessionEpoch   uint64
-	CapVer         tailcfg.CapabilityVersion
+	ID                 NodeID
+	MachineKey         key.MachinePublic
+	NodeKey            key.NodePublic
+	DiscoKey           key.DiscoPublic
+	Endpoints          AddrPorts
+	Hostinfo           *tailcfg.Hostinfo
+	IPv4               *netip.Addr
+	IPv6               *netip.Addr
+	LastControlAddress *netip.Addr
+	Hostname           string
+	GivenName          string
+	UserID             *uint
+	User               *User
+	RegisterMethod     string
+	CreatedByUserID    *uint
+	Tags               Strings
+	AuthKeyID          *uint64
+	AuthKey            *Credential
+	Ephemeral          bool
+	Approved           bool
+	Expiry             *time.Time
+	KeyExpiryDisabled  bool
+	LastSeen           *time.Time
+	ApprovedRoutes     Prefixes
+	AutoApprovedRoutes Prefixes
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	DeletedAt          *time.Time
+	IsOnline           *bool
+	Unhealthy          bool
+	ActiveSessions     int
+	SessionEpoch       uint64
+	SessionStart       time.Time
+	CapVer             tailcfg.CapabilityVersion
 }{})
 
 // View returns a read-only view of PreAuthKey.
@@ -389,13 +437,8 @@ func (v *PreAuthKeyView) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 
 func (v PreAuthKeyView) ID() uint64 { return v.ж.ID }
 
-// Legacy plaintext key (for backwards compatibility)
-func (v PreAuthKeyView) Key() string { return v.ж.Key }
-
-// New bcrypt-based authentication
-func (v PreAuthKeyView) Prefix() string { return v.ж.Prefix }
-
-// bcrypt
+// Prefix is the credential identifier; Hash is the stored secret hash.
+func (v PreAuthKeyView) Prefix() string                { return v.ж.Prefix }
 func (v PreAuthKeyView) Hash() views.ByteSlice[[]byte] { return views.ByteSliceOf(v.ж.Hash) }
 
 // For tagged keys: [PreAuthKey.UserID] tracks who created the key (informational)
@@ -403,15 +446,36 @@ func (v PreAuthKeyView) Hash() views.ByteSlice[[]byte] { return views.ByteSliceO
 // Can be nil for system-created tagged keys
 func (v PreAuthKeyView) UserID() views.ValuePointer[uint] { return views.ValuePointerOf(v.ж.UserID) }
 
-func (v PreAuthKeyView) User() UserView  { return v.ж.User.View() }
-func (v PreAuthKeyView) Reusable() bool  { return v.ж.Reusable }
-func (v PreAuthKeyView) Ephemeral() bool { return v.ж.Ephemeral }
-func (v PreAuthKeyView) Used() bool      { return v.ж.Used }
+func (v PreAuthKeyView) User() UserView { return v.ж.User.View() }
+
+// Free-text description, set via the v2 API. Empty for keys created through
+// the v1 API or CLI.
+func (v PreAuthKeyView) Description() string { return v.ж.Description }
+func (v PreAuthKeyView) Reusable() bool      { return v.ж.Reusable }
+func (v PreAuthKeyView) Ephemeral() bool     { return v.ж.Ephemeral }
+func (v PreAuthKeyView) Preapproved() bool   { return v.ж.Preapproved }
+func (v PreAuthKeyView) Used() bool          { return v.ж.Used }
 
 // Tags to assign to nodes registered with this key.
 // Tags are copied to the node during registration.
 // If non-empty, this creates tagged nodes (not user-owned).
 func (v PreAuthKeyView) Tags() views.Slice[string] { return views.SliceOf(v.ж.Tags) }
+
+// CreatedByToken is set when an OAuth access token made the key.
+func (v PreAuthKeyView) CreatedByToken() bool { return v.ж.CreatedByToken }
+
+// CreatedByUserID is the user who owns the credential that made the key;
+// see [Credential.CreatedByUserID].
+func (v PreAuthKeyView) CreatedByUserID() views.ValuePointer[uint] {
+	return views.ValuePointerOf(v.ж.CreatedByUserID)
+}
+
+// FirstUsed is when a node first joined with the key; see
+// [Credential.FirstUsed].
+func (v PreAuthKeyView) FirstUsed() views.ValuePointer[time.Time] {
+	return views.ValuePointerOf(v.ж.FirstUsed)
+}
+
 func (v PreAuthKeyView) CreatedAt() views.ValuePointer[time.Time] {
 	return views.ValuePointerOf(v.ж.CreatedAt)
 }
@@ -420,18 +484,176 @@ func (v PreAuthKeyView) Expiration() views.ValuePointer[time.Time] {
 	return views.ValuePointerOf(v.ж.Expiration)
 }
 
+// Revoked is set when the key is revoked through the v2 API (Tailscale's
+// DELETE). A revoked key is invalid but kept retrievable until the
+// background collector reaps it after the configured retention window.
+func (v PreAuthKeyView) Revoked() views.ValuePointer[time.Time] {
+	return views.ValuePointerOf(v.ж.Revoked)
+}
+
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _PreAuthKeyViewNeedsRegeneration = PreAuthKey(struct {
-	ID         uint64
-	Key        string
-	Prefix     string
-	Hash       []byte
-	UserID     *uint
-	User       *User
-	Reusable   bool
-	Ephemeral  bool
-	Used       bool
-	Tags       []string
-	CreatedAt  *time.Time
-	Expiration *time.Time
+	ID              uint64
+	Prefix          string
+	Hash            []byte
+	UserID          *uint
+	User            *User
+	Description     string
+	Reusable        bool
+	Ephemeral       bool
+	Preapproved     bool
+	Used            bool
+	Tags            []string
+	CreatedByToken  bool
+	CreatedByUserID *uint
+	FirstUsed       *time.Time
+	CreatedAt       *time.Time
+	Expiration      *time.Time
+	Revoked         *time.Time
+}{})
+
+// View returns a read-only view of Credential.
+func (p *Credential) View() CredentialView {
+	return CredentialView{ж: p}
+}
+
+// CredentialView provides a read-only view over Credential.
+//
+// Its methods should only be called if `Valid()` returns true.
+type CredentialView struct {
+	// ж is the underlying mutable value, named with a hard-to-type
+	// character that looks pointy like a pointer.
+	// It is named distinctively to make you think of how dangerous it is to escape
+	// to callers. You must not let callers be able to mutate it.
+	ж *Credential
+}
+
+// Valid reports whether v's underlying value is non-nil.
+func (v CredentialView) Valid() bool { return v.ж != nil }
+
+// AsStruct returns a clone of the underlying value which aliases no memory with
+// the original.
+func (v CredentialView) AsStruct() *Credential {
+	if v.ж == nil {
+		return nil
+	}
+	return v.ж.Clone()
+}
+
+// MarshalJSON implements [jsonv1.Marshaler].
+func (v CredentialView) MarshalJSON() ([]byte, error) {
+	return jsonv1.Marshal(v.ж)
+}
+
+// MarshalJSONTo implements [jsonv2.MarshalerTo].
+func (v CredentialView) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return jsonv2.MarshalEncode(enc, v.ж)
+}
+
+// UnmarshalJSON implements [jsonv1.Unmarshaler].
+func (v *CredentialView) UnmarshalJSON(b []byte) error {
+	if v.ж != nil {
+		return errors.New("already initialized")
+	}
+	if len(b) == 0 {
+		return nil
+	}
+	var x Credential
+	if err := jsonv1.Unmarshal(b, &x); err != nil {
+		return err
+	}
+	v.ж = &x
+	return nil
+}
+
+// UnmarshalJSONFrom implements [jsonv2.UnmarshalerFrom].
+func (v *CredentialView) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if v.ж != nil {
+		return errors.New("already initialized")
+	}
+	var x Credential
+	if err := jsonv2.UnmarshalDecode(dec, &x); err != nil {
+		return err
+	}
+	v.ж = &x
+	return nil
+}
+
+func (v CredentialView) ID() uint64                    { return v.ж.ID }
+func (v CredentialView) Kind() CredentialKind          { return v.ж.Kind }
+func (v CredentialView) Identifier() string            { return v.ж.Identifier }
+func (v CredentialView) Hash() views.ByteSlice[[]byte] { return views.ByteSliceOf(v.ж.Hash) }
+
+// UserID records the owning (user-owned pre-auth key, API key) or creating
+// (tagged pre-auth key, OAuth client) user. Deleting the user nulls it.
+func (v CredentialView) UserID() views.ValuePointer[uint] { return views.ValuePointerOf(v.ж.UserID) }
+
+func (v CredentialView) User() UserView              { return v.ж.User.View() }
+func (v CredentialView) Description() string         { return v.ж.Description }
+func (v CredentialView) Scopes() views.Slice[string] { return views.SliceOf(v.ж.Scopes) }
+func (v CredentialView) Tags() views.Slice[string]   { return views.SliceOf(v.ж.Tags) }
+func (v CredentialView) Reusable() bool              { return v.ж.Reusable }
+func (v CredentialView) Ephemeral() bool             { return v.ж.Ephemeral }
+func (v CredentialView) Preapproved() bool           { return v.ж.Preapproved }
+func (v CredentialView) Used() bool                  { return v.ж.Used }
+func (v CredentialView) LastSeen() views.ValuePointer[time.Time] {
+	return views.ValuePointerOf(v.ж.LastSeen)
+}
+
+// ClientID links an OAuth access token (Kind == CredentialOAuthToken) back to
+// the Identifier of its issuing OAuth client.
+func (v CredentialView) ClientID() string { return v.ж.ClientID }
+
+// CreatedByToken marks a pre-auth key an OAuth access token made: a token
+// lists those without all=true.
+func (v CredentialView) CreatedByToken() bool { return v.ж.CreatedByToken }
+
+// CreatedByUserID is the user who made the credential, apart from UserID,
+// which is the owner of a user's key. Nil when unknown: the credential is
+// older than the column, or that user was deleted.
+func (v CredentialView) CreatedByUserID() views.ValuePointer[uint] {
+	return views.ValuePointerOf(v.ж.CreatedByUserID)
+}
+
+// FirstUsed is when a node first joined with a pre-auth key. Nil for a
+// key no node has joined with since the column was added.
+func (v CredentialView) FirstUsed() views.ValuePointer[time.Time] {
+	return views.ValuePointerOf(v.ж.FirstUsed)
+}
+
+func (v CredentialView) CreatedAt() views.ValuePointer[time.Time] {
+	return views.ValuePointerOf(v.ж.CreatedAt)
+}
+
+func (v CredentialView) Expiration() views.ValuePointer[time.Time] {
+	return views.ValuePointerOf(v.ж.Expiration)
+}
+
+func (v CredentialView) Revoked() views.ValuePointer[time.Time] {
+	return views.ValuePointerOf(v.ж.Revoked)
+}
+
+// A compilation failure here means this code must be regenerated, with the command at the top of this file.
+var _CredentialViewNeedsRegeneration = Credential(struct {
+	ID              uint64
+	Kind            CredentialKind
+	Identifier      string
+	Hash            []byte
+	UserID          *uint
+	User            *User
+	Description     string
+	Scopes          []string
+	Tags            []string
+	Reusable        bool
+	Ephemeral       bool
+	Preapproved     bool
+	Used            bool
+	LastSeen        *time.Time
+	ClientID        string
+	CreatedByToken  bool
+	CreatedByUserID *uint
+	FirstUsed       *time.Time
+	CreatedAt       *time.Time
+	Expiration      *time.Time
+	Revoked         *time.Time
 }{})

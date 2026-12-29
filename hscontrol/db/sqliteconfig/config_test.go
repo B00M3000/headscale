@@ -22,7 +22,12 @@ func TestJournalMode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(string(tt.mode), func(t *testing.T) {
 			if got := tt.mode.IsValid(); got != tt.valid {
-				t.Errorf("JournalMode(%q).IsValid() = %v, want %v", tt.mode, got, tt.valid)
+				t.Errorf(
+					"JournalMode(%q).IsValid() = %v, want %v",
+					tt.mode,
+					got,
+					tt.valid,
+				)
 			}
 		})
 	}
@@ -65,7 +70,12 @@ func TestSynchronous(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(string(tt.mode), func(t *testing.T) {
 			if got := tt.mode.IsValid(); got != tt.valid {
-				t.Errorf("Synchronous(%q).IsValid() = %v, want %v", tt.mode, got, tt.valid)
+				t.Errorf(
+					"Synchronous(%q).IsValid() = %v, want %v",
+					tt.mode,
+					got,
+					tt.valid,
+				)
 			}
 		})
 	}
@@ -93,25 +103,6 @@ func TestTxLock(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := tt.mode.IsValid(); got != tt.valid {
 				t.Errorf("TxLock(%q).IsValid() = %v, want %v", tt.mode, got, tt.valid)
-			}
-		})
-	}
-}
-
-func TestTxLockString(t *testing.T) {
-	tests := []struct {
-		mode TxLock
-		want string
-	}{
-		{TxLockDeferred, "deferred"},
-		{TxLockImmediate, "immediate"},
-		{TxLockExclusive, "exclusive"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.want, func(t *testing.T) {
-			if got := tt.mode.String(); got != tt.want {
-				t.Errorf("TxLock.String() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -284,6 +275,11 @@ func TestConfigToURL(t *testing.T) {
 				ForeignKeys:       true,
 			},
 			want: "file:/test.db?_pragma=busy_timeout=1000&_pragma=foreign_keys=ON",
+		},
+		{
+			name:   "read-only",
+			config: ReadOnly("/test.db"),
+			want:   "file:/test.db?_pragma=busy_timeout=10000&_pragma=query_only=1&mode=ro",
 		},
 	}
 

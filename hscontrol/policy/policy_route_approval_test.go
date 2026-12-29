@@ -10,9 +10,9 @@ import (
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/types/views"
 )
 
 func TestApproveRoutesWithPolicy_NeverRemovesRoutes(t *testing.T) {
@@ -156,8 +156,8 @@ func TestApproveRoutesWithPolicy_NeverRemovesRoutes(t *testing.T) {
 			t.Run(fmt.Sprintf("%s-policy-index%d", tt.name, i), func(t *testing.T) {
 				// Create test user
 				user := types.User{
-					Model: gorm.Model{ID: 1},
-					Name:  tt.nodeUser,
+					ID:   1,
+					Name: tt.nodeUser,
 				}
 				users := []types.User{user}
 
@@ -189,14 +189,17 @@ func TestApproveRoutesWithPolicy_NeverRemovesRoutes(t *testing.T) {
 					pm,
 					node.View(),
 					tt.currentApproved,
-					tt.announcedRoutes,
+					views.SliceOf(tt.announcedRoutes),
 				)
 
 				// Check change flag
 				assert.Equal(t, tt.wantChanged, gotChanged, "change flag mismatch")
 
 				// Check approved routes match expected
-				if diff := cmp.Diff(tt.wantApproved, gotApproved, util.Comparers...); diff != "" {
+				if diff := cmp.Diff(
+					tt.wantApproved,
+					gotApproved,
+					util.Comparers...); diff != "" {
 					t.Logf("Want: %v", tt.wantApproved)
 					t.Logf("Got:  %v", gotApproved)
 					t.Errorf("unexpected approved routes (-want +got):\n%s", diff)
@@ -204,14 +207,24 @@ func TestApproveRoutesWithPolicy_NeverRemovesRoutes(t *testing.T) {
 
 				// Verify all previously approved routes are still present
 				for _, prevRoute := range tt.currentApproved {
-					assert.Contains(t, gotApproved, prevRoute,
-						"previously approved route %s was removed - this should NEVER happen", prevRoute)
+					assert.Contains(
+						t,
+						gotApproved,
+						prevRoute,
+						"previously approved route %s was removed - this should NEVER happen",
+						prevRoute,
+					)
 				}
 
 				// Verify no routes were incorrectly removed
 				for _, removedRoute := range tt.wantRemovedRoutes {
-					assert.NotContains(t, gotApproved, removedRoute,
-						"route %s should have been removed but wasn't", removedRoute)
+					assert.NotContains(
+						t,
+						gotApproved,
+						removedRoute,
+						"route %s should have been removed but wasn't",
+						removedRoute,
+					)
 				}
 			})
 		}
@@ -283,8 +296,8 @@ func TestApproveRoutesWithPolicy_EdgeCases(t *testing.T) {
 			t.Run(fmt.Sprintf("%s-policy-index%d", tt.name, i), func(t *testing.T) {
 				// Create test user
 				user := types.User{
-					Model: gorm.Model{ID: 1},
-					Name:  "test",
+					ID:   1,
+					Name: "test",
 				}
 				users := []types.User{user}
 
@@ -311,12 +324,15 @@ func TestApproveRoutesWithPolicy_EdgeCases(t *testing.T) {
 					pm,
 					node.View(),
 					tt.currentApproved,
-					tt.announcedRoutes,
+					views.SliceOf(tt.announcedRoutes),
 				)
 
 				assert.Equal(t, tt.wantChanged, gotChanged)
 
-				if diff := cmp.Diff(tt.wantApproved, gotApproved, util.Comparers...); diff != "" {
+				if diff := cmp.Diff(
+					tt.wantApproved,
+					gotApproved,
+					util.Comparers...); diff != "" {
 					t.Errorf("unexpected approved routes (-want +got):\n%s", diff)
 				}
 			})
@@ -326,8 +342,8 @@ func TestApproveRoutesWithPolicy_EdgeCases(t *testing.T) {
 
 func TestApproveRoutesWithPolicy_NilPolicyManagerCase(t *testing.T) {
 	user := types.User{
-		Model: gorm.Model{ID: 1},
-		Name:  "test",
+		ID:   1,
+		Name: "test",
 	}
 
 	userID := user.ID
@@ -355,7 +371,12 @@ func TestApproveRoutesWithPolicy_NilPolicyManagerCase(t *testing.T) {
 	}
 
 	// With nil policy manager, should return current approved unchanged
-	gotApproved, gotChanged := ApproveRoutesWithPolicy(nil, node.View(), currentApproved, announcedRoutes)
+	gotApproved, gotChanged := ApproveRoutesWithPolicy(
+		nil,
+		node.View(),
+		currentApproved,
+		views.SliceOf(announcedRoutes),
+	)
 
 	assert.False(t, gotChanged)
 	assert.Equal(t, currentApproved, gotApproved)

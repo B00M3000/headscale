@@ -3,6 +3,10 @@ version: "2"
 linters:
   default: all
   disable:
+    # canonicalheader v1.1.2 panics (nil deref) on a generic method in a
+    # package that also calls http.Header.Set. Re-enable once golangci-lint
+    # ships a version that parses Go 1.27 generic methods.
+    - canonicalheader
     - cyclop
     - depguard
     - dupl
@@ -32,6 +36,14 @@ linters:
     - wrapcheck
     - wsl
   settings:
+    custom:
+      # Wraps golines leaves uneven: tools/wrapform, built into the
+      # golangci-lint of `nix develop` by nix/golangci-lint.nix.
+      wrapform:
+        type: module
+        description: lists, neighbour calls and call arguments wrap consistently
+        settings:
+          max-len: &width 90
     goconst:
       # Test fixtures repeat strings (IPs, tags, hostnames) by their
       # nature; extracting them obscures the test rather than helping.
@@ -100,6 +112,18 @@ linters:
       - common-false-positives
       - legacy
       - std-error-handling
+    rules:
+      # Config key names repeat across the key tables, validation and error
+      # reports until the config reshape gives each key one home.
+      - path: hscontrol/(types/config|config/(keys|validate))\.go
+        linters:
+          - goconst
+      # The hook runs --fix, and dupword --fix rewrites a string literal: in a
+      # test that is an input or a golden, and the test then checks
+      # something else.
+      - path: _test\.go
+        linters:
+          - dupword
     paths:
       - third_party$
       - builtin$
@@ -107,7 +131,13 @@ linters:
       - gen
 
 formatters:
+  settings:
+    golines:
+      max-len: *width
+      # tagalign owns struct tags; golines' tag reformatting fights it.
+      reformat-tags: false
   enable:
+    - golines
     - gci
     - gofmt
     - gofumpt

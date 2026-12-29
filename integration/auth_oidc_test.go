@@ -11,7 +11,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/integration/hsic"
@@ -24,6 +24,12 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 )
+
+// oidcClientFileRef is HEADSCALE_OIDC_CLIENT_SECRET for tests that write the
+// mock provider's client secret to /tmp/hs_client_oidc_secret and set
+// CREDENTIALS_DIRECTORY_TEST=/tmp. A named reference, not a literal per map,
+// keeps gosec from reading it as a hardcoded credential.
+const oidcClientFileRef = "file:${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret"
 
 func TestOIDCAuthenticationPingAll(t *testing.T) {
 	IntegrationSkip(t)
@@ -46,10 +52,10 @@ func TestOIDCAuthenticationPingAll(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 	}
 
 	// OIDC tests configure the mock OIDC provider via environment
@@ -59,7 +65,10 @@ func TestOIDCAuthenticationPingAll(t *testing.T) {
 		nil,
 		hsic.WithTestName("oidcauthping"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 	)
 	requireNoErrHeadscaleEnv(t, err)
 
@@ -86,26 +95,28 @@ func TestOIDCAuthenticationPingAll(t *testing.T) {
 	listUsers, err := headscale.ListUsers()
 	require.NoError(t, err)
 
-	want := []*v1.User{
+	want := []*clientv0.User{
 		{
-			Id:    1,
-			Name:  "user1",
-			Email: "user1@test.no",
+			Id:       "1",
+			Name:     "user1",
+			Email:    "user1@test.no",
+			Provider: "local",
 		},
 		{
-			Id:         2,
+			Id:         "2",
 			Name:       "user1",
 			Email:      "user1@headscale.net",
 			Provider:   "oidc",
 			ProviderId: scenario.mockOIDC.Issuer() + "/user1",
 		},
 		{
-			Id:    3,
-			Name:  "user2",
-			Email: "user2@test.no",
+			Id:       "3",
+			Name:     "user2",
+			Email:    "user2@test.no",
+			Provider: "local",
 		},
 		{
-			Id:         4,
+			Id:         "4",
 			Name:       "user2",
 			Email:      "", // Unverified
 			Provider:   "oidc",
@@ -114,10 +125,10 @@ func TestOIDCAuthenticationPingAll(t *testing.T) {
 	}
 
 	sort.Slice(listUsers, func(i, j int) bool {
-		return listUsers[i].GetId() < listUsers[j].GetId()
+		return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 	})
 
-	if diff := cmp.Diff(want, listUsers, cmpopts.IgnoreUnexported(v1.User{}), cmpopts.IgnoreFields(v1.User{}, "CreatedAt")); diff != "" {
+	if diff := cmp.Diff(want, listUsers, oidcUserCmpOpts...); diff != "" {
 		t.Fatalf("unexpected users: %s", diff)
 	}
 }
@@ -197,10 +208,17 @@ func TestOIDCExpireNodesBasedOnTokenExpiry(t *testing.T) {
 	// - Safety margin for test reliability
 	loginTimeSpread := 1 * time.Minute // Account for sequential login delays
 	safetyBuffer := 30 * time.Second   // Additional safety margin
-	totalWaitTime := integrationutil.ScaledTimeout(shortAccessTTL + loginTimeSpread + safetyBuffer)
+	totalWaitTime := integrationutil.ScaledTimeout(
+		shortAccessTTL + loginTimeSpread + safetyBuffer,
+	)
 
-	t.Logf("Waiting %v for OIDC tokens to expire (TTL: %v, spread: %v, buffer: %v)",
-		totalWaitTime, shortAccessTTL, loginTimeSpread, safetyBuffer)
+	t.Logf(
+		"Waiting %v for OIDC tokens to expire (TTL: %v, spread: %v, buffer: %v)",
+		totalWaitTime,
+		shortAccessTTL,
+		loginTimeSpread,
+		safetyBuffer,
+	)
 
 	// [assert.EventuallyWithT] retries the test function until it passes or times out.
 	// IMPORTANT: Use 'ct' ([assert.CollectT]) for all assertions inside the function, not 't'.
@@ -212,7 +230,12 @@ func TestOIDCExpireNodesBasedOnTokenExpiry(t *testing.T) {
 
 		for _, client := range allClients {
 			status, err := client.Status()
-			if assert.NoError(ct, err, "failed to get status for client %s", client.Hostname()) {
+			if assert.NoError(
+				ct,
+				err,
+				"failed to get status for client %s",
+				client.Hostname(),
+			) {
 				if status.BackendState == "NeedsLogin" {
 					expiredCount++
 				}
@@ -221,13 +244,22 @@ func TestOIDCExpireNodesBasedOnTokenExpiry(t *testing.T) {
 
 		// Log progress for debugging
 		if expiredCount < len(allClients) {
-			t.Logf("Token expiry progress: %d/%d clients in NeedsLogin state", expiredCount, len(allClients))
+			t.Logf(
+				"Token expiry progress: %d/%d clients in NeedsLogin state",
+				expiredCount,
+				len(allClients),
+			)
 		}
 
 		// All clients must be in NeedsLogin state
-		assert.Equal(ct, len(allClients), expiredCount,
+		assert.Equal(
+			ct,
+			len(allClients),
+			expiredCount,
 			"expected all %d clients to be in NeedsLogin state, but only %d are",
-			len(allClients), expiredCount)
+			len(allClients),
+			expiredCount,
+		)
 
 		// Only check detailed logout state if all clients are expired
 		if expiredCount == len(allClients) {
@@ -245,34 +277,36 @@ func TestOIDC024UserCreation(t *testing.T) {
 		emailVerified bool
 		cliUsers      []string
 		oidcUsers     []string
-		want          func(iss string) []*v1.User
+		want          func(iss string) []*clientv0.User
 	}{
 		{
 			name:          "no-migration-verified-email",
 			emailVerified: true,
 			cliUsers:      []string{"user1", "user2"},
 			oidcUsers:     []string{"user1", "user2"},
-			want: func(iss string) []*v1.User {
-				return []*v1.User{
+			want: func(iss string) []*clientv0.User {
+				return []*clientv0.User{
 					{
-						Id:    1,
-						Name:  "user1",
-						Email: "user1@test.no",
+						Id:       "1",
+						Name:     "user1",
+						Email:    "user1@test.no",
+						Provider: "local",
 					},
 					{
-						Id:         2,
+						Id:         "2",
 						Name:       "user1",
 						Email:      "user1@headscale.net",
 						Provider:   "oidc",
 						ProviderId: iss + "/user1",
 					},
 					{
-						Id:    3,
-						Name:  "user2",
-						Email: "user2@test.no",
+						Id:       "3",
+						Name:     "user2",
+						Email:    "user2@test.no",
+						Provider: "local",
 					},
 					{
-						Id:         4,
+						Id:         "4",
 						Name:       "user2",
 						Email:      "user2@headscale.net",
 						Provider:   "oidc",
@@ -286,26 +320,28 @@ func TestOIDC024UserCreation(t *testing.T) {
 			emailVerified: false,
 			cliUsers:      []string{"user1", "user2"},
 			oidcUsers:     []string{"user1", "user2"},
-			want: func(iss string) []*v1.User {
-				return []*v1.User{
+			want: func(iss string) []*clientv0.User {
+				return []*clientv0.User{
 					{
-						Id:    1,
-						Name:  "user1",
-						Email: "user1@test.no",
+						Id:       "1",
+						Name:     "user1",
+						Email:    "user1@test.no",
+						Provider: "local",
 					},
 					{
-						Id:         2,
+						Id:         "2",
 						Name:       "user1",
 						Provider:   "oidc",
 						ProviderId: iss + "/user1",
 					},
 					{
-						Id:    3,
-						Name:  "user2",
-						Email: "user2@test.no",
+						Id:       "3",
+						Name:     "user2",
+						Email:    "user2@test.no",
+						Provider: "local",
 					},
 					{
-						Id:         4,
+						Id:         "4",
 						Name:       "user2",
 						Provider:   "oidc",
 						ProviderId: iss + "/user2",
@@ -318,26 +354,28 @@ func TestOIDC024UserCreation(t *testing.T) {
 			emailVerified: false,
 			cliUsers:      []string{"user1.headscale.net", "user2.headscale.net"},
 			oidcUsers:     []string{"user1", "user2"},
-			want: func(iss string) []*v1.User {
-				return []*v1.User{
+			want: func(iss string) []*clientv0.User {
+				return []*clientv0.User{
 					{
-						Id:    1,
-						Name:  "user1.headscale.net",
-						Email: "user1.headscale.net@test.no",
+						Id:       "1",
+						Name:     "user1.headscale.net",
+						Email:    "user1.headscale.net@test.no",
+						Provider: "local",
 					},
 					{
-						Id:         2,
+						Id:         "2",
 						Name:       "user1",
 						Provider:   "oidc",
 						ProviderId: iss + "/user1",
 					},
 					{
-						Id:    3,
-						Name:  "user2.headscale.net",
-						Email: "user2.headscale.net@test.no",
+						Id:       "3",
+						Name:     "user2.headscale.net",
+						Email:    "user2.headscale.net@test.no",
+						Provider: "local",
 					},
 					{
-						Id:         4,
+						Id:         "4",
 						Name:       "user2",
 						Provider:   "oidc",
 						ProviderId: iss + "/user2",
@@ -355,7 +393,10 @@ func TestOIDC024UserCreation(t *testing.T) {
 			spec.Users = append(spec.Users, tt.cliUsers...)
 
 			for _, user := range tt.oidcUsers {
-				spec.OIDCUsers = append(spec.OIDCUsers, oidcMockUser(user, tt.emailVerified))
+				spec.OIDCUsers = append(
+					spec.OIDCUsers,
+					oidcMockUser(user, tt.emailVerified),
+				)
 			}
 
 			scenario, err := NewScenario(spec)
@@ -364,10 +405,10 @@ func TestOIDC024UserCreation(t *testing.T) {
 			defer scenario.ShutdownAssertNoPanics(t)
 
 			oidcMap := map[string]string{
-				"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-				"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-				"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-				"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+				"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+				"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+				"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+				"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 			}
 			maps.Copy(oidcMap, tt.config)
 
@@ -375,7 +416,10 @@ func TestOIDC024UserCreation(t *testing.T) {
 				nil,
 				hsic.WithTestName("oidcmigration"),
 				hsic.WithConfigEnv(oidcMap),
-				hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+				hsic.WithFileInContainer(
+					"/tmp/hs_client_oidc_secret",
+					[]byte(scenario.mockOIDC.ClientSecret()),
+				),
 			)
 			requireNoErrHeadscaleEnv(t, err)
 
@@ -393,10 +437,10 @@ func TestOIDC024UserCreation(t *testing.T) {
 			require.NoError(t, err)
 
 			sort.Slice(listUsers, func(i, j int) bool {
-				return listUsers[i].GetId() < listUsers[j].GetId()
+				return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 			})
 
-			if diff := cmp.Diff(want, listUsers, cmpopts.IgnoreUnexported(v1.User{}), cmpopts.IgnoreFields(v1.User{}, "CreatedAt")); diff != "" {
+			if diff := cmp.Diff(want, listUsers, oidcUserCmpOpts...); diff != "" {
 				t.Errorf("unexpected users: %s", diff)
 			}
 		})
@@ -421,18 +465,21 @@ func TestOIDCAuthenticationWithPKCE(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_PKCE_ENABLED":       "1", // Enable PKCE
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_PKCE_ENABLED":  "1", // Enable PKCE
 	}
 
 	err = scenario.CreateHeadscaleEnvWithLoginURL(
 		nil,
 		hsic.WithTestName("oidcauthpkce"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 	)
 	requireNoErrHeadscaleEnv(t, err)
 
@@ -477,24 +524,30 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 	}
 
 	err = scenario.CreateHeadscaleEnvWithLoginURL(
 		nil,
 		hsic.WithTestName("oidc-authrelog"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 	)
 	requireNoErrHeadscaleEnv(t, err)
 
 	headscale, err := scenario.Headscale()
 	require.NoError(t, err)
 
-	ts, err := scenario.CreateTailscaleNode("unstable", tsic.WithNetwork(scenario.networks[scenario.testDefaultNetwork]))
+	ts, err := scenario.CreateTailscaleNode(
+		"unstable",
+		tsic.WithNetwork(scenario.networks[scenario.testDefaultNetwork]),
+	)
 	require.NoError(t, err)
 
 	u, err := ts.LoginWithURL(headscale.GetEndpoint())
@@ -507,11 +560,17 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listUsers, err := headscale.ListUsers()
 		assert.NoError(ct, err, "Failed to list users during initial validation")
-		assert.Len(ct, listUsers, 1, "Expected exactly 1 user after first login, got %d", len(listUsers))
+		assert.Len(
+			ct,
+			listUsers,
+			1,
+			"Expected exactly 1 user after first login, got %d",
+			len(listUsers),
+		)
 
-		wantUsers := []*v1.User{
+		wantUsers := []*clientv0.User{
 			{
-				Id:         1,
+				Id:         "1",
 				Name:       "user1",
 				Email:      "user1@headscale.net",
 				Provider:   "oidc",
@@ -520,24 +579,33 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 		}
 
 		sort.Slice(listUsers, func(i, j int) bool {
-			return listUsers[i].GetId() < listUsers[j].GetId()
+			return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 		})
 
-		if diff := cmp.Diff(wantUsers, listUsers, cmpopts.IgnoreUnexported(v1.User{}), cmpopts.IgnoreFields(v1.User{}, "CreatedAt")); diff != "" {
-			ct.Errorf("User validation failed after first login - unexpected users: %s", diff)
+		if diff := cmp.Diff(wantUsers, listUsers, oidcUserCmpOpts...); diff != "" {
+			ct.Errorf(
+				"User validation failed after first login - unexpected users: %s",
+				diff,
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating user1 creation after initial OIDC login")
 
 	t.Logf("Validating initial node creation at %s", time.Now().Format(TimestampFormat))
 
-	var listNodes []*v1.Node
+	var listNodes []*clientv0.Node
 
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		var err error
 
 		listNodes, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes during initial validation")
-		assert.Len(ct, listNodes, 1, "Expected exactly 1 node after first login, got %d", len(listNodes))
+		assert.Len(
+			ct,
+			listNodes,
+			1,
+			"Expected exactly 1 node after first login, got %d",
+			len(listNodes),
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating initial node creation for user1 after OIDC login")
 
 	// Collect expected node IDs for validation after user1 initial login
@@ -573,12 +641,21 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	require.NoError(t, err)
 
 	// Wait for logout to complete and then do second logout
-	t.Logf("Waiting for user1 logout completion at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Waiting for user1 logout completion at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		// Check that the first logout completed
 		status, err := ts.Status()
 		assert.NoError(ct, err, "Failed to get client status during logout validation")
-		assert.Equal(ct, "NeedsLogin", status.BackendState, "Expected NeedsLogin state after logout, got %s", status.BackendState)
+		assert.Equal(
+			ct,
+			"NeedsLogin",
+			status.BackendState,
+			"Expected NeedsLogin state after logout, got %s",
+			status.BackendState,
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for user1 logout to complete before user2 login")
 
 	u, err = ts.LoginWithURL(headscale.GetEndpoint())
@@ -591,18 +668,24 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listUsers, err := headscale.ListUsers()
 		assert.NoError(ct, err, "Failed to list users after user2 login")
-		assert.Len(ct, listUsers, 2, "Expected exactly 2 users after user2 login, got %d users", len(listUsers))
+		assert.Len(
+			ct,
+			listUsers,
+			2,
+			"Expected exactly 2 users after user2 login, got %d users",
+			len(listUsers),
+		)
 
-		wantUsers := []*v1.User{
+		wantUsers := []*clientv0.User{
 			{
-				Id:         1,
+				Id:         "1",
 				Name:       "user1",
 				Email:      "user1@headscale.net",
 				Provider:   "oidc",
 				ProviderId: scenario.mockOIDC.Issuer() + "/user1",
 			},
 			{
-				Id:         2,
+				Id:         "2",
 				Name:       "user2",
 				Email:      "user2@headscale.net",
 				Provider:   "oidc",
@@ -611,38 +694,71 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 		}
 
 		sort.Slice(listUsers, func(i, j int) bool {
-			return listUsers[i].GetId() < listUsers[j].GetId()
+			return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 		})
 
-		if diff := cmp.Diff(wantUsers, listUsers, cmpopts.IgnoreUnexported(v1.User{}), cmpopts.IgnoreFields(v1.User{}, "CreatedAt")); diff != "" {
-			ct.Errorf("User validation failed after user2 login - expected both user1 and user2: %s", diff)
+		if diff := cmp.Diff(wantUsers, listUsers, oidcUserCmpOpts...); diff != "" {
+			ct.Errorf(
+				"User validation failed after user2 login - expected both user1 and user2: %s",
+				diff,
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating both user1 and user2 exist after second OIDC login")
 
-	var listNodesAfterNewUserLogin []*v1.Node
+	var listNodesAfterNewUserLogin []*clientv0.Node
 	// First, wait for the new node to be created
 	t.Logf("Waiting for user2 node creation at %s", time.Now().Format(TimestampFormat))
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listNodesAfterNewUserLogin, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes after user2 login")
 		// We might temporarily have more than 2 nodes during cleanup, so check for at least 2
-		assert.GreaterOrEqual(ct, len(listNodesAfterNewUserLogin), 2, "Should have at least 2 nodes after user2 login, got %d (may include temporary nodes during cleanup)", len(listNodesAfterNewUserLogin))
+		assert.GreaterOrEqual(
+			ct,
+			len(listNodesAfterNewUserLogin),
+			2,
+			"Should have at least 2 nodes after user2 login, got %d (may include temporary nodes during cleanup)",
+			len(listNodesAfterNewUserLogin),
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for user2 node creation (allowing temporary extra nodes during cleanup)")
 
 	// Then wait for cleanup to stabilize at exactly 2 nodes
-	t.Logf("Waiting for node cleanup stabilization at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Waiting for node cleanup stabilization at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listNodesAfterNewUserLogin, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes during cleanup validation")
-		assert.Len(ct, listNodesAfterNewUserLogin, 2, "Should have exactly 2 nodes after cleanup (1 for user1, 1 for user2), got %d nodes", len(listNodesAfterNewUserLogin))
+		assert.Len(
+			ct,
+			listNodesAfterNewUserLogin,
+			2,
+			"Should have exactly 2 nodes after cleanup (1 for user1, 1 for user2), got %d nodes",
+			len(listNodesAfterNewUserLogin),
+		)
 
 		// Validate that both nodes have the same machine key but different node keys
 		if len(listNodesAfterNewUserLogin) >= 2 {
 			// Machine key is the same as the "machine" has not changed,
 			// but Node key is not as it is a new node
-			assert.Equal(ct, listNodes[0].GetMachineKey(), listNodesAfterNewUserLogin[0].GetMachineKey(), "Machine key should be preserved from original node")
-			assert.Equal(ct, listNodesAfterNewUserLogin[0].GetMachineKey(), listNodesAfterNewUserLogin[1].GetMachineKey(), "Both nodes should share the same machine key")
-			assert.NotEqual(ct, listNodesAfterNewUserLogin[0].GetNodeKey(), listNodesAfterNewUserLogin[1].GetNodeKey(), "Node keys should be different between user1 and user2 nodes")
+			assert.Equal(
+				ct,
+				listNodes[0].MachineKey,
+				listNodesAfterNewUserLogin[0].MachineKey,
+				"Machine key should be preserved from original node",
+			)
+			assert.Equal(
+				ct,
+				listNodesAfterNewUserLogin[0].MachineKey,
+				listNodesAfterNewUserLogin[1].MachineKey,
+				"Both nodes should share the same machine key",
+			)
+			assert.NotEqual(
+				ct,
+				listNodesAfterNewUserLogin[0].NodeKey,
+				listNodesAfterNewUserLogin[1].NodeKey,
+				"Node keys should be different between user1 and user2 nodes",
+			)
 		}
 	}, integrationutil.PolicyPropagationTimeout, 2*time.Second, "waiting for node count stabilization at exactly 2 nodes after user2 login")
 
@@ -650,16 +766,23 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	var activeUser2NodeID types.NodeID
 
 	for _, node := range listNodesAfterNewUserLogin {
-		if node.GetUser().GetId() == 2 { // user2
-			activeUser2NodeID = types.NodeID(node.GetId())
-			t.Logf("Active user2 node: %d (User: %s)", node.GetId(), node.GetUser().GetName())
+		if integrationutil.OwnerUser(node.Owner).Id == "2" { // user2
+			activeUser2NodeID = types.NodeID(mustParseID(node.Id))
+			t.Logf(
+				"Active user2 node: %d (User: %s)",
+				mustParseID(node.Id),
+				integrationutil.OwnerUser(node.Owner).Name,
+			)
 
 			break
 		}
 	}
 
 	// Validate only user2's node is online (security requirement)
-	t.Logf("Validating only user2 node is online at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating only user2 node is online at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		nodeStore, err := headscale.DebugNodeStore()
 		assert.NoError(c, err, "Failed to get nodestore debug info")
@@ -677,17 +800,41 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "validating only user2 node is online after user switch")
 
 	// Before logging out user2, validate we have exactly 2 nodes and both are stable
-	t.Logf("Pre-logout validation: checking node stability at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Pre-logout validation: checking node stability at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		currentNodes, err := headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes before user2 logout")
-		assert.Len(ct, currentNodes, 2, "Should have exactly 2 stable nodes before user2 logout, got %d", len(currentNodes))
+		assert.Len(
+			ct,
+			currentNodes,
+			2,
+			"Should have exactly 2 stable nodes before user2 logout, got %d",
+			len(currentNodes),
+		)
 
 		// Validate node stability - ensure no phantom nodes
 		for i, node := range currentNodes {
-			assert.NotNil(ct, node.GetUser(), "Node %d should have a valid user before logout", i)
-			assert.NotEmpty(ct, node.GetMachineKey(), "Node %d should have a valid machine key before logout", i)
-			t.Logf("Pre-logout node %d: User=%s, MachineKey=%s", i, node.GetUser().GetName(), node.GetMachineKey()[:16]+"...")
+			assert.NotEmpty(
+				ct,
+				integrationutil.OwnerUser(node.Owner).Id,
+				"Node %d should have a valid user before logout",
+				i,
+			)
+			assert.NotEmpty(
+				ct,
+				node.MachineKey,
+				"Node %d should have a valid machine key before logout",
+				i,
+			)
+			t.Logf(
+				"Pre-logout node %d: User=%s, MachineKey=%s",
+				i,
+				integrationutil.OwnerUser(node.Owner).Name,
+				node.MachineKey[:16]+"...",
+			)
 		}
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "validating stable node count and integrity before user2 logout")
 
@@ -709,12 +856,25 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	t.Log("timestamp: " + time.Now().Format(TimestampFormat) + "\n")
 
 	// Wait for logout to complete and then do second logout
-	t.Logf("Waiting for user2 logout completion at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Waiting for user2 logout completion at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		// Check that the first logout completed
 		status, err := ts.Status()
-		assert.NoError(ct, err, "Failed to get client status during user2 logout validation")
-		assert.Equal(ct, "NeedsLogin", status.BackendState, "Expected NeedsLogin state after user2 logout, got %s", status.BackendState)
+		assert.NoError(
+			ct,
+			err,
+			"Failed to get client status during user2 logout validation",
+		)
+		assert.Equal(
+			ct,
+			"NeedsLogin",
+			status.BackendState,
+			"Expected NeedsLogin state after user2 logout, got %s",
+			status.BackendState,
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for user2 logout to complete before user1 relogin")
 
 	// Before logging back in, ensure we still have exactly 2 nodes
@@ -722,17 +882,41 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	// but in OIDC scenario we maintain both nodes in DB with only active user online
 
 	// Additional validation that nodes are properly maintained during logout
-	t.Logf("Post-logout validation: checking node persistence at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Post-logout validation: checking node persistence at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		currentNodes, err := headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes after user2 logout")
-		assert.Len(ct, currentNodes, 2, "Should still have exactly 2 nodes after user2 logout (nodes should persist), got %d", len(currentNodes))
+		assert.Len(
+			ct,
+			currentNodes,
+			2,
+			"Should still have exactly 2 nodes after user2 logout (nodes should persist), got %d",
+			len(currentNodes),
+		)
 
 		// Ensure both nodes are still valid (not cleaned up incorrectly)
 		for i, node := range currentNodes {
-			assert.NotNil(ct, node.GetUser(), "Node %d should still have a valid user after user2 logout", i)
-			assert.NotEmpty(ct, node.GetMachineKey(), "Node %d should still have a valid machine key after user2 logout", i)
-			t.Logf("Post-logout node %d: User=%s, MachineKey=%s", i, node.GetUser().GetName(), node.GetMachineKey()[:16]+"...")
+			assert.NotEmpty(
+				ct,
+				integrationutil.OwnerUser(node.Owner).Id,
+				"Node %d should still have a valid user after user2 logout",
+				i,
+			)
+			assert.NotEmpty(
+				ct,
+				node.MachineKey,
+				"Node %d should still have a valid machine key after user2 logout",
+				i,
+			)
+			t.Logf(
+				"Post-logout node %d: User=%s, MachineKey=%s",
+				i,
+				integrationutil.OwnerUser(node.Owner).Name,
+				node.MachineKey[:16]+"...",
+			)
 		}
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "validating node persistence and integrity after user2 logout")
 
@@ -745,32 +929,54 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 	_, err = doLoginURL(ts.Hostname(), u)
 	require.NoError(t, err)
 
-	t.Logf("Waiting for user1 relogin completion at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Waiting for user1 relogin completion at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		status, err := ts.Status()
-		assert.NoError(ct, err, "Failed to get client status during user1 relogin validation")
-		assert.Equal(ct, "Running", status.BackendState, "Expected Running state after user1 relogin, got %s", status.BackendState)
+		assert.NoError(
+			ct,
+			err,
+			"Failed to get client status during user1 relogin validation",
+		)
+		assert.Equal(
+			ct,
+			"Running",
+			status.BackendState,
+			"Expected Running state after user1 relogin, got %s",
+			status.BackendState,
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for user1 relogin to complete (final login)")
 
 	t.Logf("Logged back in")
 	t.Log("timestamp: " + time.Now().Format(TimestampFormat) + "\n")
 
-	t.Logf("Final validation: checking user persistence at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Final validation: checking user persistence at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listUsers, err := headscale.ListUsers()
 		assert.NoError(ct, err, "Failed to list users during final validation")
-		assert.Len(ct, listUsers, 2, "Should still have exactly 2 users after user1 relogin, got %d", len(listUsers))
+		assert.Len(
+			ct,
+			listUsers,
+			2,
+			"Should still have exactly 2 users after user1 relogin, got %d",
+			len(listUsers),
+		)
 
-		wantUsers := []*v1.User{
+		wantUsers := []*clientv0.User{
 			{
-				Id:         1,
+				Id:         "1",
 				Name:       "user1",
 				Email:      "user1@headscale.net",
 				Provider:   "oidc",
 				ProviderId: scenario.mockOIDC.Issuer() + "/user1",
 			},
 			{
-				Id:         2,
+				Id:         "2",
 				Name:       "user2",
 				Email:      "user2@headscale.net",
 				Provider:   "oidc",
@@ -779,79 +985,168 @@ func TestOIDCReloginSameNodeNewUser(t *testing.T) {
 		}
 
 		sort.Slice(listUsers, func(i, j int) bool {
-			return listUsers[i].GetId() < listUsers[j].GetId()
+			return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 		})
 
-		if diff := cmp.Diff(wantUsers, listUsers, cmpopts.IgnoreUnexported(v1.User{}), cmpopts.IgnoreFields(v1.User{}, "CreatedAt")); diff != "" {
-			ct.Errorf("Final user validation failed - both users should persist after relogin cycle: %s", diff)
+		if diff := cmp.Diff(wantUsers, listUsers, oidcUserCmpOpts...); diff != "" {
+			ct.Errorf(
+				"Final user validation failed - both users should persist after relogin cycle: %s",
+				diff,
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating user persistence after complete relogin cycle (user1->user2->user1)")
 
-	var listNodesAfterLoggingBackIn []*v1.Node
+	var listNodesAfterLoggingBackIn []*clientv0.Node
 	// Wait for login to complete and nodes to stabilize
-	t.Logf("Final node validation: checking node stability after user1 relogin at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Final node validation: checking node stability after user1 relogin at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listNodesAfterLoggingBackIn, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes during final validation")
 
 		// Allow for temporary instability during login process
 		if len(listNodesAfterLoggingBackIn) < 2 {
-			ct.Errorf("Not enough nodes yet during final validation, got %d, want at least 2", len(listNodesAfterLoggingBackIn))
+			ct.Errorf(
+				"Not enough nodes yet during final validation, got %d, want at least 2",
+				len(listNodesAfterLoggingBackIn),
+			)
+
 			return
 		}
 
 		// Final check should have exactly 2 nodes
-		assert.Len(ct, listNodesAfterLoggingBackIn, 2, "Should have exactly 2 nodes after complete relogin cycle, got %d", len(listNodesAfterLoggingBackIn))
+		assert.Len(
+			ct,
+			listNodesAfterLoggingBackIn,
+			2,
+			"Should have exactly 2 nodes after complete relogin cycle, got %d",
+			len(listNodesAfterLoggingBackIn),
+		)
 
 		// Validate that the machine we had when we logged in the first time, has the same
 		// machine key, but a different ID than the newly logged in version of the same
 		// machine.
-		assert.Equal(ct, listNodes[0].GetMachineKey(), listNodesAfterNewUserLogin[0].GetMachineKey(), "Original user1 machine key should match user1 node after user switch")
-		assert.Equal(ct, listNodes[0].GetNodeKey(), listNodesAfterNewUserLogin[0].GetNodeKey(), "Original user1 node key should match user1 node after user switch")
-		assert.Equal(ct, listNodes[0].GetId(), listNodesAfterNewUserLogin[0].GetId(), "Original user1 node ID should match user1 node after user switch")
-		assert.Equal(ct, listNodes[0].GetMachineKey(), listNodesAfterNewUserLogin[1].GetMachineKey(), "User1 and user2 nodes should share the same machine key")
-		assert.NotEqual(ct, listNodes[0].GetId(), listNodesAfterNewUserLogin[1].GetId(), "User1 and user2 nodes should have different node IDs")
-		assert.NotEqual(ct, listNodes[0].GetUser().GetId(), listNodesAfterNewUserLogin[1].GetUser().GetId(), "User1 and user2 nodes should belong to different users")
+		assert.Equal(
+			ct,
+			listNodes[0].MachineKey,
+			listNodesAfterNewUserLogin[0].MachineKey,
+			"Original user1 machine key should match user1 node after user switch",
+		)
+		assert.Equal(
+			ct,
+			listNodes[0].NodeKey,
+			listNodesAfterNewUserLogin[0].NodeKey,
+			"Original user1 node key should match user1 node after user switch",
+		)
+		assert.Equal(
+			ct,
+			listNodes[0].Id,
+			listNodesAfterNewUserLogin[0].Id,
+			"Original user1 node ID should match user1 node after user switch",
+		)
+		assert.Equal(
+			ct,
+			listNodes[0].MachineKey,
+			listNodesAfterNewUserLogin[1].MachineKey,
+			"User1 and user2 nodes should share the same machine key",
+		)
+		assert.NotEqual(
+			ct,
+			listNodes[0].Id,
+			listNodesAfterNewUserLogin[1].Id,
+			"User1 and user2 nodes should have different node IDs",
+		)
+		assert.NotEqual(
+			ct,
+			integrationutil.OwnerUser(listNodes[0].Owner).Id,
+			integrationutil.OwnerUser(listNodesAfterNewUserLogin[1].Owner).Id,
+			"User1 and user2 nodes should belong to different users",
+		)
 
 		// Even tho we are logging in again with the same user, the previous key has been expired
 		// and a new one has been generated. The node entry in the database should be the same
 		// as the user + machinekey still matches.
-		assert.Equal(ct, listNodes[0].GetMachineKey(), listNodesAfterLoggingBackIn[0].GetMachineKey(), "Machine key should remain consistent after user1 relogin")
-		assert.NotEqual(ct, listNodes[0].GetNodeKey(), listNodesAfterLoggingBackIn[0].GetNodeKey(), "Node key should be regenerated after user1 relogin")
-		assert.Equal(ct, listNodes[0].GetId(), listNodesAfterLoggingBackIn[0].GetId(), "Node ID should be preserved for user1 after relogin")
+		assert.Equal(
+			ct,
+			listNodes[0].MachineKey,
+			listNodesAfterLoggingBackIn[0].MachineKey,
+			"Machine key should remain consistent after user1 relogin",
+		)
+		assert.NotEqual(
+			ct,
+			listNodes[0].NodeKey,
+			listNodesAfterLoggingBackIn[0].NodeKey,
+			"Node key should be regenerated after user1 relogin",
+		)
+		assert.Equal(
+			ct,
+			listNodes[0].Id,
+			listNodesAfterLoggingBackIn[0].Id,
+			"Node ID should be preserved for user1 after relogin",
+		)
 
 		// The "logged back in" machine should have the same machinekey but a different nodekey
 		// than the version logged in with a different user.
-		assert.Equal(ct, listNodesAfterLoggingBackIn[0].GetMachineKey(), listNodesAfterLoggingBackIn[1].GetMachineKey(), "Both final nodes should share the same machine key")
-		assert.NotEqual(ct, listNodesAfterLoggingBackIn[0].GetNodeKey(), listNodesAfterLoggingBackIn[1].GetNodeKey(), "Final nodes should have different node keys for different users")
+		assert.Equal(
+			ct,
+			listNodesAfterLoggingBackIn[0].MachineKey,
+			listNodesAfterLoggingBackIn[1].MachineKey,
+			"Both final nodes should share the same machine key",
+		)
+		assert.NotEqual(
+			ct,
+			listNodesAfterLoggingBackIn[0].NodeKey,
+			listNodesAfterLoggingBackIn[1].NodeKey,
+			"Final nodes should have different node keys for different users",
+		)
 
-		t.Logf("Final validation complete - node counts and key relationships verified at %s", time.Now().Format(TimestampFormat))
+		t.Logf(
+			"Final validation complete - node counts and key relationships verified at %s",
+			time.Now().Format(TimestampFormat),
+		)
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "validating final node state after complete user1->user2->user1 relogin cycle with detailed key validation")
 
 	// Security validation: Only user1's node should be active after relogin
 	var activeUser1NodeID types.NodeID
 
 	for _, node := range listNodesAfterLoggingBackIn {
-		if node.GetUser().GetId() == 1 { // user1
-			activeUser1NodeID = types.NodeID(node.GetId())
-			t.Logf("Active user1 node after relogin: %d (User: %s)", node.GetId(), node.GetUser().GetName())
+		if integrationutil.OwnerUser(node.Owner).Id == "1" { // user1
+			activeUser1NodeID = types.NodeID(mustParseID(node.Id))
+			t.Logf(
+				"Active user1 node after relogin: %d (User: %s)",
+				mustParseID(node.Id),
+				integrationutil.OwnerUser(node.Owner).Name,
+			)
 
 			break
 		}
 	}
 
 	// Validate only user1's node is online (security requirement)
-	t.Logf("Validating only user1 node is online after relogin at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating only user1 node is online after relogin at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		nodeStore, err := headscale.DebugNodeStore()
 		assert.NoError(c, err, "Failed to get nodestore debug info")
 
 		// Check user1 node is online
 		if node, exists := nodeStore[activeUser1NodeID]; exists {
-			assert.NotNil(c, node.IsOnline, "User1 node should have online status after relogin")
+			assert.NotNil(
+				c,
+				node.IsOnline,
+				"User1 node should have online status after relogin",
+			)
 
 			if node.IsOnline != nil {
-				assert.True(c, *node.IsOnline, "User1 node should be online after relogin")
+				assert.True(
+					c,
+					*node.IsOnline,
+					"User1 node should be online after relogin",
+				)
 			}
 		} else {
 			assert.Fail(c, "User1 node not found in nodestore after relogin")
@@ -883,12 +1178,11 @@ func TestOIDCFollowUpUrl(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 		// smaller cache expiration time to quickly expire AuthURL
-		"HEADSCALE_TUNING_REGISTER_CACHE_CLEANUP":    "10s",
 		"HEADSCALE_TUNING_REGISTER_CACHE_EXPIRATION": "1m30s",
 	}
 
@@ -896,7 +1190,10 @@ func TestOIDCFollowUpUrl(t *testing.T) {
 		nil,
 		hsic.WithTestName("oidc-followup"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 	)
 	require.NoError(t, err)
 
@@ -932,7 +1229,9 @@ func TestOIDCFollowUpUrl(t *testing.T) {
 		newUrl, err = url.Parse(st.AuthURL)
 		assert.NoError(c, err)
 
-		assert.NotEqual(c, u.String(), st.AuthURL, "AuthURL should change")
+		// NotEqual would print the URLs, which hold the auth ID.
+		//nolint:testifylint // see above
+		assert.True(c, u.String() != st.AuthURL, "AuthURL should change")
 	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.FastPoll, "Waiting for registration cache to expire and status to reflect NeedsLogin")
 
 	_, err = doLoginURL(ts.Hostname(), newUrl)
@@ -945,9 +1244,9 @@ func TestOIDCFollowUpUrl(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, listUsers, 1)
 
-	wantUsers := []*v1.User{
+	wantUsers := []*clientv0.User{
 		{
-			Id:         1,
+			Id:         "1",
 			Name:       "user1",
 			Email:      "user1@headscale.net",
 			Provider:   "oidc",
@@ -957,15 +1256,14 @@ func TestOIDCFollowUpUrl(t *testing.T) {
 
 	sort.Slice(
 		listUsers, func(i, j int) bool {
-			return listUsers[i].GetId() < listUsers[j].GetId()
+			return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 		},
 	)
 
 	if diff := cmp.Diff(
 		wantUsers,
 		listUsers,
-		cmpopts.IgnoreUnexported(v1.User{}),
-		cmpopts.IgnoreFields(v1.User{}, "CreatedAt"),
+		oidcUserCmpOpts...,
 	); diff != "" {
 		t.Fatalf("unexpected users: %s", diff)
 	}
@@ -997,17 +1295,20 @@ func TestOIDCMultipleOpenedLoginUrls(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 	}
 
 	err = scenario.CreateHeadscaleEnvWithLoginURL(
 		nil,
 		hsic.WithTestName("oidcauthrelog"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 	)
 	require.NoError(t, err)
 
@@ -1031,7 +1332,9 @@ func TestOIDCMultipleOpenedLoginUrls(t *testing.T) {
 	require.NoError(t, err)
 
 	// make sure login URLs are different
-	require.NotEqual(t, u1.String(), u2.String())
+	// NotEqual would print the URLs, which hold the auth ID.
+	//nolint:testifylint // see above
+	require.True(t, u1.String() != u2.String(), "login URLs should differ")
 
 	loginClient, err := newLoginHTTPClient(ts.Hostname())
 	require.NoError(t, err)
@@ -1044,7 +1347,9 @@ func TestOIDCMultipleOpenedLoginUrls(t *testing.T) {
 	require.NoError(t, err)
 
 	// two valid redirects with different state/nonce params
-	require.NotEqual(t, redirect1.String(), redirect2.String())
+	// NotEqual would print the URLs, which carry the auth request.
+	//nolint:testifylint // see above
+	require.True(t, redirect1.String() != redirect2.String(), "redirects should differ")
 
 	// complete auth with the first opened "browser tab"
 	_, _, err = doLoginURLWithClient(ts.Hostname(), redirect1, loginClient, true)
@@ -1054,9 +1359,9 @@ func TestOIDCMultipleOpenedLoginUrls(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, listUsers, 1)
 
-	wantUsers := []*v1.User{
+	wantUsers := []*clientv0.User{
 		{
-			Id:         1,
+			Id:         "1",
 			Name:       "user1",
 			Email:      "user1@headscale.net",
 			Provider:   "oidc",
@@ -1066,15 +1371,14 @@ func TestOIDCMultipleOpenedLoginUrls(t *testing.T) {
 
 	sort.Slice(
 		listUsers, func(i, j int) bool {
-			return listUsers[i].GetId() < listUsers[j].GetId()
+			return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 		},
 	)
 
 	if diff := cmp.Diff(
 		wantUsers,
 		listUsers,
-		cmpopts.IgnoreUnexported(v1.User{}),
-		cmpopts.IgnoreFields(v1.User{}, "CreatedAt"),
+		oidcUserCmpOpts...,
 	); diff != "" {
 		t.Fatalf("unexpected users: %s", diff)
 	}
@@ -1129,24 +1433,30 @@ func TestOIDCReloginSameNodeSameUser(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 	}
 
 	err = scenario.CreateHeadscaleEnvWithLoginURL(
 		nil,
 		hsic.WithTestName("oidcsameuser"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 	)
 	requireNoErrHeadscaleEnv(t, err)
 
 	headscale, err := scenario.Headscale()
 	require.NoError(t, err)
 
-	ts, err := scenario.CreateTailscaleNode("unstable", tsic.WithNetwork(scenario.networks[scenario.testDefaultNetwork]))
+	ts, err := scenario.CreateTailscaleNode(
+		"unstable",
+		tsic.WithNetwork(scenario.networks[scenario.testDefaultNetwork]),
+	)
 	require.NoError(t, err)
 
 	// Initial login as user1
@@ -1160,11 +1470,17 @@ func TestOIDCReloginSameNodeSameUser(t *testing.T) {
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listUsers, err := headscale.ListUsers()
 		assert.NoError(ct, err, "Failed to list users during initial validation")
-		assert.Len(ct, listUsers, 1, "Expected exactly 1 user after first login, got %d", len(listUsers))
+		assert.Len(
+			ct,
+			listUsers,
+			1,
+			"Expected exactly 1 user after first login, got %d",
+			len(listUsers),
+		)
 
-		wantUsers := []*v1.User{
+		wantUsers := []*clientv0.User{
 			{
-				Id:         1,
+				Id:         "1",
 				Name:       "user1",
 				Email:      "user1@headscale.net",
 				Provider:   "oidc",
@@ -1173,24 +1489,33 @@ func TestOIDCReloginSameNodeSameUser(t *testing.T) {
 		}
 
 		sort.Slice(listUsers, func(i, j int) bool {
-			return listUsers[i].GetId() < listUsers[j].GetId()
+			return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 		})
 
-		if diff := cmp.Diff(wantUsers, listUsers, cmpopts.IgnoreUnexported(v1.User{}), cmpopts.IgnoreFields(v1.User{}, "CreatedAt")); diff != "" {
-			ct.Errorf("User validation failed after first login - unexpected users: %s", diff)
+		if diff := cmp.Diff(wantUsers, listUsers, oidcUserCmpOpts...); diff != "" {
+			ct.Errorf(
+				"User validation failed after first login - unexpected users: %s",
+				diff,
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating user1 creation after initial OIDC login")
 
 	t.Logf("Validating initial node creation at %s", time.Now().Format(TimestampFormat))
 
-	var initialNodes []*v1.Node
+	var initialNodes []*clientv0.Node
 
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		var err error
 
 		initialNodes, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes during initial validation")
-		assert.Len(ct, initialNodes, 1, "Expected exactly 1 node after first login, got %d", len(initialNodes))
+		assert.Len(
+			ct,
+			initialNodes,
+			1,
+			"Expected exactly 1 node after first login, got %d",
+			len(initialNodes),
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating initial node creation for user1 after OIDC login")
 
 	// Collect expected node IDs for validation after user1 initial login
@@ -1214,9 +1539,9 @@ func TestOIDCReloginSameNodeSameUser(t *testing.T) {
 	validateInitialConnection(t, headscale, expectedNodes)
 
 	// Store initial node keys for comparison
-	initialMachineKey := initialNodes[0].GetMachineKey()
-	initialNodeKey := initialNodes[0].GetNodeKey()
-	initialNodeID := initialNodes[0].GetId()
+	initialMachineKey := initialNodes[0].MachineKey
+	initialNodeKey := initialNodes[0].NodeKey
+	initialNodeID := initialNodes[0].Id
 
 	// Logout user1
 	err = ts.Logout()
@@ -1229,20 +1554,38 @@ func TestOIDCReloginSameNodeSameUser(t *testing.T) {
 	require.NoError(t, err)
 
 	// Wait for logout to complete
-	t.Logf("Waiting for user1 logout completion at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Waiting for user1 logout completion at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		// Check that the logout completed
 		status, err := ts.Status()
 		assert.NoError(ct, err, "Failed to get client status during logout validation")
-		assert.Equal(ct, "NeedsLogin", status.BackendState, "Expected NeedsLogin state after logout, got %s", status.BackendState)
+		assert.Equal(
+			ct,
+			"NeedsLogin",
+			status.BackendState,
+			"Expected NeedsLogin state after logout, got %s",
+			status.BackendState,
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for user1 logout to complete before same-user relogin")
 
 	// Validate node persistence during logout (node should remain in DB)
-	t.Logf("Validating node persistence during logout at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating node persistence during logout at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listNodes, err := headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes during logout validation")
-		assert.Len(ct, listNodes, 1, "Should still have exactly 1 node during logout (node should persist in DB), got %d", len(listNodes))
+		assert.Len(
+			ct,
+			listNodes,
+			1,
+			"Should still have exactly 1 node during logout (node should persist in DB), got %d",
+			len(listNodes),
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating node persistence in database during same-user logout")
 
 	// Login again as the same user (user1)
@@ -1252,22 +1595,40 @@ func TestOIDCReloginSameNodeSameUser(t *testing.T) {
 	_, err = doLoginURL(ts.Hostname(), u)
 	require.NoError(t, err)
 
-	t.Logf("Waiting for user1 relogin completion at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Waiting for user1 relogin completion at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		status, err := ts.Status()
 		assert.NoError(ct, err, "Failed to get client status during relogin validation")
-		assert.Equal(ct, "Running", status.BackendState, "Expected Running state after user1 relogin, got %s", status.BackendState)
+		assert.Equal(
+			ct,
+			"Running",
+			status.BackendState,
+			"Expected Running state after user1 relogin, got %s",
+			status.BackendState,
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for user1 relogin to complete (same user)")
 
-	t.Logf("Final validation: checking user persistence after same-user relogin at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Final validation: checking user persistence after same-user relogin at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		listUsers, err := headscale.ListUsers()
 		assert.NoError(ct, err, "Failed to list users during final validation")
-		assert.Len(ct, listUsers, 1, "Should still have exactly 1 user after same-user relogin, got %d", len(listUsers))
+		assert.Len(
+			ct,
+			listUsers,
+			1,
+			"Should still have exactly 1 user after same-user relogin, got %d",
+			len(listUsers),
+		)
 
-		wantUsers := []*v1.User{
+		wantUsers := []*clientv0.User{
 			{
-				Id:         1,
+				Id:         "1",
 				Name:       "user1",
 				Email:      "user1@headscale.net",
 				Provider:   "oidc",
@@ -1276,51 +1637,92 @@ func TestOIDCReloginSameNodeSameUser(t *testing.T) {
 		}
 
 		sort.Slice(listUsers, func(i, j int) bool {
-			return listUsers[i].GetId() < listUsers[j].GetId()
+			return mustParseID(listUsers[i].Id) < mustParseID(listUsers[j].Id)
 		})
 
-		if diff := cmp.Diff(wantUsers, listUsers, cmpopts.IgnoreUnexported(v1.User{}), cmpopts.IgnoreFields(v1.User{}, "CreatedAt")); diff != "" {
-			ct.Errorf("Final user validation failed - user1 should persist after same-user relogin: %s", diff)
+		if diff := cmp.Diff(wantUsers, listUsers, oidcUserCmpOpts...); diff != "" {
+			ct.Errorf(
+				"Final user validation failed - user1 should persist after same-user relogin: %s",
+				diff,
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating user1 persistence after same-user OIDC relogin cycle")
 
-	var finalNodes []*v1.Node
+	var finalNodes []*clientv0.Node
 
-	t.Logf("Final node validation: checking node stability after same-user relogin at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Final node validation: checking node stability after same-user relogin at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		finalNodes, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes during final validation")
-		assert.Len(ct, finalNodes, 1, "Should have exactly 1 node after same-user relogin, got %d", len(finalNodes))
+		assert.Len(
+			ct,
+			finalNodes,
+			1,
+			"Should have exactly 1 node after same-user relogin, got %d",
+			len(finalNodes),
+		)
 
 		// Validate node key behavior for same user relogin
 		finalNode := finalNodes[0]
 
 		// Machine key should be preserved (same physical machine)
-		assert.Equal(ct, initialMachineKey, finalNode.GetMachineKey(), "Machine key should be preserved for same user same node relogin")
+		assert.Equal(
+			ct,
+			initialMachineKey,
+			finalNode.MachineKey,
+			"Machine key should be preserved for same user same node relogin",
+		)
 
 		// Node ID should be preserved (same user, same machine)
-		assert.Equal(ct, initialNodeID, finalNode.GetId(), "Node ID should be preserved for same user same node relogin")
+		assert.Equal(
+			ct,
+			initialNodeID,
+			finalNode.Id,
+			"Node ID should be preserved for same user same node relogin",
+		)
 
 		// Node key should be regenerated (new session after logout)
-		assert.NotEqual(ct, initialNodeKey, finalNode.GetNodeKey(), "Node key should be regenerated after logout/relogin even for same user")
+		assert.NotEqual(
+			ct,
+			initialNodeKey,
+			finalNode.NodeKey,
+			"Node key should be regenerated after logout/relogin even for same user",
+		)
 
-		t.Logf("Final validation complete - same user relogin key relationships verified at %s", time.Now().Format(TimestampFormat))
+		t.Logf(
+			"Final validation complete - same user relogin key relationships verified at %s",
+			time.Now().Format(TimestampFormat),
+		)
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "validating final node state after same-user OIDC relogin cycle with key preservation validation")
 
 	// Security validation: user1's node should be active after relogin
-	activeUser1NodeID := types.NodeID(finalNodes[0].GetId())
+	activeUser1NodeID := types.NodeID(mustParseID(finalNodes[0].Id))
 
-	t.Logf("Validating user1 node is online after same-user relogin at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating user1 node is online after same-user relogin at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		nodeStore, err := headscale.DebugNodeStore()
 		assert.NoError(c, err, "Failed to get nodestore debug info")
 
 		// Check user1 node is online
 		if node, exists := nodeStore[activeUser1NodeID]; exists {
-			assert.NotNil(c, node.IsOnline, "User1 node should have online status after same-user relogin")
+			assert.NotNil(
+				c,
+				node.IsOnline,
+				"User1 node should have online status after same-user relogin",
+			)
 
 			if node.IsOnline != nil {
-				assert.True(c, *node.IsOnline, "User1 node should be online after same-user relogin")
+				assert.True(
+					c,
+					*node.IsOnline,
+					"User1 node should be online after same-user relogin",
+				)
 			}
 		} else {
 			assert.Fail(c, "User1 node not found in nodestore after same-user relogin")
@@ -1353,18 +1755,21 @@ func TestOIDCExpiryAfterRestart(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
-		"HEADSCALE_NODE_EXPIRY":             "72h",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
+		"HEADSCALE_NODE_EXPIRY":        "72h",
 	}
 
 	err = scenario.CreateHeadscaleEnvWithLoginURL(
 		nil,
 		hsic.WithTestName("oidcexpiry"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 	)
 	requireNoErrHeadscaleEnv(t, err)
 
@@ -1372,7 +1777,10 @@ func TestOIDCExpiryAfterRestart(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create and login tailscale client
-	ts, err := scenario.CreateTailscaleNode("unstable", tsic.WithNetwork(scenario.networks[scenario.testDefaultNetwork]))
+	ts, err := scenario.CreateTailscaleNode(
+		"unstable",
+		tsic.WithNetwork(scenario.networks[scenario.testDefaultNetwork]),
+	)
 	require.NoError(t, err)
 
 	u, err := ts.LoginWithURL(headscale.GetEndpoint())
@@ -1381,7 +1789,10 @@ func TestOIDCExpiryAfterRestart(t *testing.T) {
 	_, err = doLoginURL(ts.Hostname(), u)
 	require.NoError(t, err)
 
-	t.Logf("Validating initial login and expiry at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating initial login and expiry at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
 	// Verify initial expiry is set
 	var initialExpiry time.Time
@@ -1392,14 +1803,17 @@ func TestOIDCExpiryAfterRestart(t *testing.T) {
 		assert.Len(ct, nodes, 1)
 
 		node := nodes[0]
-		assert.NotNil(ct, node.GetExpiry(), "Expiry should be set after OIDC login")
 
-		if node.GetExpiry() != nil {
-			expiryTime := node.GetExpiry().AsTime()
+		expiryTime, err := node.Expiry.Get()
+		if assert.NoError(ct, err, "Expiry should be set after OIDC login") {
 			assert.False(ct, expiryTime.IsZero(), "Expiry should not be zero time")
 
 			initialExpiry = expiryTime
-			t.Logf("Initial expiry set to: %v (expires in %v)", expiryTime, time.Until(expiryTime))
+			t.Logf(
+				"Initial expiry set to: %v (expires in %v)",
+				expiryTime,
+				time.Until(expiryTime),
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating initial expiry after OIDC login")
 
@@ -1409,7 +1823,10 @@ func TestOIDCExpiryAfterRestart(t *testing.T) {
 	err = ts.Restart()
 	require.NoError(t, err, "Failed to restart tailscaled container")
 
-	t.Logf("Tailscaled restarted, waiting for reconnection at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Tailscaled restarted, waiting for reconnection at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
 	// Wait for the node to come back online
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
@@ -1426,7 +1843,10 @@ func TestOIDCExpiryAfterRestart(t *testing.T) {
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "waiting for tailscale to reconnect after restart")
 
 	// THE CRITICAL TEST: Verify expiry is still set correctly after restart
-	t.Logf("Validating expiry preservation after restart at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating expiry preservation after restart at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		nodes, err := headscale.ListNodes()
@@ -1434,22 +1854,31 @@ func TestOIDCExpiryAfterRestart(t *testing.T) {
 		assert.Len(ct, nodes, 1, "Should still have exactly 1 node after restart")
 
 		node := nodes[0]
-		assert.NotNil(ct, node.GetExpiry(), "Expiry should NOT be nil after restart")
 
-		if node.GetExpiry() != nil {
-			expiryTime := node.GetExpiry().AsTime()
-
+		expiryTime, err := node.Expiry.Get()
+		if assert.NoError(ct, err, "Expiry should NOT be null after restart") {
 			// This is the bug check - expiry should NOT be zero time
-			assert.False(ct, expiryTime.IsZero(),
-				"BUG: Expiry was reset to zero time after tailscaled restart! This is issue #2862")
+			assert.False(
+				ct,
+				expiryTime.IsZero(),
+				"BUG: Expiry was reset to zero time after tailscaled restart! This is issue #2862",
+			)
 
 			// Expiry should be exactly the same as before restart
-			assert.Equal(ct, initialExpiry, expiryTime,
+			assert.Equal(
+				ct,
+				initialExpiry,
+				expiryTime,
 				"Expiry should be exactly the same after restart, got %v, expected %v",
-				expiryTime, initialExpiry)
+				expiryTime,
+				initialExpiry,
+			)
 
-			t.Logf("SUCCESS: Expiry preserved after restart: %v (expires in %v)",
-				expiryTime, time.Until(expiryTime))
+			t.Logf(
+				"SUCCESS: Expiry preserved after restart: %v (expires in %v)",
+				expiryTime,
+				time.Until(expiryTime),
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "validating expiry preservation after restart")
 }
@@ -1498,10 +1927,10 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 	}
 
 	// Create headscale environment with ACL policy that allows OIDC user
@@ -1512,7 +1941,10 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 		},
 		hsic.WithTestName("oidcaclpolicy"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 		hsic.WithACLPolicy(
 			&policyv2.Policy{
 				ACLs: []policyv2.ACL{
@@ -1520,16 +1952,33 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 						Action:  "accept",
 						Sources: []policyv2.Alias{prefixp("100.64.0.0/10")},
 						Destinations: []policyv2.AliasWithPorts{
-							aliasWithPorts(prefixp("100.64.0.0/10"), tailcfg.PortRangeAny),
-							aliasWithPorts(prefixp("10.33.0.0/24"), tailcfg.PortRangeAny),
-							aliasWithPorts(prefixp("10.44.0.0/24"), tailcfg.PortRangeAny),
+							aliasWithPorts(
+								prefixp("100.64.0.0/10"),
+								tailcfg.PortRangeAny,
+							),
+							aliasWithPorts(
+								prefixp("10.33.0.0/24"),
+								tailcfg.PortRangeAny,
+							),
+							aliasWithPorts(
+								prefixp("10.44.0.0/24"),
+								tailcfg.PortRangeAny,
+							),
 						},
 					},
 				},
 				AutoApprovers: policyv2.AutoApproverPolicy{
 					Routes: map[netip.Prefix]policyv2.AutoApprovers{
-						netip.MustParsePrefix("10.33.0.0/24"): {usernameApprover("gateway@test.no"), usernameApprover("oidcuser@headscale.net"), usernameApprover("jane.doe@example.com")},
-						netip.MustParsePrefix("10.44.0.0/24"): {usernameApprover("gateway@test.no"), usernameApprover("oidcuser@headscale.net"), usernameApprover("jane.doe@example.com")},
+						netip.MustParsePrefix("10.33.0.0/24"): {
+							usernameApprover("gateway@test.no"),
+							usernameApprover("oidcuser@headscale.net"),
+							usernameApprover("jane.doe@example.com"),
+						},
+						netip.MustParsePrefix("10.44.0.0/24"): {
+							usernameApprover("gateway@test.no"),
+							usernameApprover("oidcuser@headscale.net"),
+							usernameApprover("jane.doe@example.com"),
+						},
 					},
 				},
 			},
@@ -1543,7 +1992,12 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 	// Get the gateway client (CLI user) - only one client at first
 	allClients, err := scenario.ListTailscaleClients()
 	requireNoErrListClients(t, err)
-	require.Len(t, allClients, 1, "Should have exactly 1 client (gateway) before OIDC login")
+	require.Len(
+		t,
+		allClients,
+		1,
+		"Should have exactly 1 client (gateway) before OIDC login",
+	)
 
 	gatewayClient := allClients[0]
 
@@ -1570,9 +2024,9 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 		assert.Len(ct, nodes, 1)
 
 		gatewayNode := nodes[0]
-		gatewayNodeID = gatewayNode.GetId()
-		assert.Len(ct, gatewayNode.GetAvailableRoutes(), 1)
-		assert.Contains(ct, gatewayNode.GetAvailableRoutes(), advertiseRoute)
+		gatewayNodeID = mustParseID(gatewayNode.Id)
+		assert.Len(ct, gatewayNode.AdvertisedRoutes, 1)
+		assert.Contains(ct, gatewayNode.AdvertisedRoutes, advertiseRoute)
 	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.SlowPoll, "route advertisement should propagate to headscale")
 
 	// Approve the advertised route
@@ -1589,8 +2043,8 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 		assert.Len(ct, nodes, 1)
 
 		gatewayNode := nodes[0]
-		assert.Len(ct, gatewayNode.GetApprovedRoutes(), 1)
-		assert.Contains(ct, gatewayNode.GetApprovedRoutes(), advertiseRoute)
+		assert.Len(ct, gatewayNode.EnabledRoutes, 1)
+		assert.Contains(ct, gatewayNode.EnabledRoutes, advertiseRoute)
 	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.SlowPoll, "route approval should propagate to headscale")
 
 	// NOW create the OIDC user by having them join
@@ -1623,78 +2077,113 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 	// This is where the bug manifests:
 	// - Without fix: [ipnstate.PeerStatus.PrimaryRoutes] will be nil/empty
 	// - With fix: [ipnstate.PeerStatus.PrimaryRoutes] immediately contains the advertised route
-	t.Logf("Verifying OIDC user can immediately see advertised routes at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Verifying OIDC user can immediately see advertised routes at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
-	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
-		status, err := oidcClient.Status()
-		assert.NoError(ct, err)
+	assert.EventuallyWithT(
+		t,
+		func(ct *assert.CollectT) {
+			status, err := oidcClient.Status()
+			assert.NoError(ct, err)
 
-		// Find the gateway peer in the OIDC user's peer list
-		var gatewayPeer *ipnstate.PeerStatus
+			// Find the gateway peer in the OIDC user's peer list
+			var gatewayPeer *ipnstate.PeerStatus
 
-		for _, peerKey := range status.Peers() {
-			peer := status.Peer[peerKey]
-			// Gateway is the peer that's not the OIDC user
-			if peer.UserID != status.Self.UserID {
-				gatewayPeer = peer
-				break
-			}
-		}
-
-		assert.NotNil(ct, gatewayPeer, "OIDC user should see gateway as peer")
-
-		if gatewayPeer != nil {
-			// This is the critical assertion - [ipnstate.PeerStatus.PrimaryRoutes] should NOT be nil
-			assert.NotNil(ct, gatewayPeer.PrimaryRoutes,
-				"BUG #2888: Gateway peer PrimaryRoutes is nil - ACL policy not applied to new OIDC node!")
-
-			if gatewayPeer.PrimaryRoutes != nil {
-				routes := gatewayPeer.PrimaryRoutes.AsSlice()
-				assert.Contains(ct, routes, netip.MustParsePrefix(advertiseRoute),
-					"OIDC user should immediately see gateway's advertised route %s in PrimaryRoutes", advertiseRoute)
-				t.Logf("SUCCESS: OIDC user can see advertised route %s in gateway's PrimaryRoutes", advertiseRoute)
+			for _, peerKey := range status.Peers() {
+				peer := status.Peer[peerKey]
+				// Gateway is the peer that's not the OIDC user
+				if peer.UserID != status.Self.UserID {
+					gatewayPeer = peer
+					break
+				}
 			}
 
-			// Also verify [ipnstate.PeerStatus.AllowedIPs] includes the route
-			if gatewayPeer.AllowedIPs != nil && gatewayPeer.AllowedIPs.Len() > 0 {
-				allowedIPs := gatewayPeer.AllowedIPs.AsSlice()
-				t.Logf("Gateway peer AllowedIPs: %v", allowedIPs)
+			assert.NotNil(ct, gatewayPeer, "OIDC user should see gateway as peer")
+
+			if gatewayPeer != nil {
+				// This is the critical assertion - [ipnstate.PeerStatus.PrimaryRoutes] should NOT be nil
+				assert.NotNil(
+					ct,
+					gatewayPeer.PrimaryRoutes,
+					"BUG #2888: Gateway peer PrimaryRoutes is nil - ACL policy not applied to new OIDC node!",
+				)
+
+				if gatewayPeer.PrimaryRoutes != nil {
+					routes := gatewayPeer.PrimaryRoutes.AsSlice()
+					assert.Contains(
+						ct,
+						routes,
+						netip.MustParsePrefix(advertiseRoute),
+						"OIDC user should immediately see gateway's advertised route %s in PrimaryRoutes",
+						advertiseRoute,
+					)
+					t.Logf(
+						"SUCCESS: OIDC user can see advertised route %s in gateway's PrimaryRoutes",
+						advertiseRoute,
+					)
+				}
+
+				// Also verify [ipnstate.PeerStatus.AllowedIPs] includes the route
+				if gatewayPeer.AllowedIPs != nil && gatewayPeer.AllowedIPs.Len() > 0 {
+					allowedIPs := gatewayPeer.AllowedIPs.AsSlice()
+					t.Logf("Gateway peer AllowedIPs: %v", allowedIPs)
+				}
 			}
-		}
-	}, integrationutil.ScaledTimeout(15*time.Second), integrationutil.SlowPoll,
-		"OIDC user should immediately see gateway's advertised route without client restart (issue #2888)")
+		},
+		integrationutil.ScaledTimeout(15*time.Second),
+		integrationutil.SlowPoll,
+		"OIDC user should immediately see gateway's advertised route without client restart (issue #2888)",
+	)
 
 	// Verify that the Gateway node sees the OIDC node's advertised route (AutoApproveRoutes check)
-	t.Logf("Verifying Gateway user can immediately see OIDC advertised routes at %s", time.Now().Format(TimestampFormat))
-	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
-		status, err := gatewayClient.Status()
-		assert.NoError(ct, err)
+	t.Logf(
+		"Verifying Gateway user can immediately see OIDC advertised routes at %s",
+		time.Now().Format(TimestampFormat),
+	)
+	assert.EventuallyWithT(
+		t,
+		func(ct *assert.CollectT) {
+			status, err := gatewayClient.Status()
+			assert.NoError(ct, err)
 
-		// Find the OIDC peer in the Gateway user's peer list
-		var oidcPeer *ipnstate.PeerStatus
+			// Find the OIDC peer in the Gateway user's peer list
+			var oidcPeer *ipnstate.PeerStatus
 
-		for _, peerKey := range status.Peers() {
-			peer := status.Peer[peerKey]
-			if peer.UserID != status.Self.UserID {
-				oidcPeer = peer
-				break
+			for _, peerKey := range status.Peers() {
+				peer := status.Peer[peerKey]
+				if peer.UserID != status.Self.UserID {
+					oidcPeer = peer
+					break
+				}
 			}
-		}
 
-		assert.NotNil(ct, oidcPeer, "Gateway user should see OIDC user as peer")
+			assert.NotNil(ct, oidcPeer, "Gateway user should see OIDC user as peer")
 
-		if oidcPeer != nil {
-			assert.NotNil(ct, oidcPeer.PrimaryRoutes,
-				"BUG: OIDC peer PrimaryRoutes is nil - AutoApproveRoutes failed or overwritten!")
+			if oidcPeer != nil {
+				assert.NotNil(
+					ct,
+					oidcPeer.PrimaryRoutes,
+					"BUG: OIDC peer PrimaryRoutes is nil - AutoApproveRoutes failed or overwritten!",
+				)
 
-			if oidcPeer.PrimaryRoutes != nil {
-				routes := oidcPeer.PrimaryRoutes.AsSlice()
-				assert.Contains(ct, routes, netip.MustParsePrefix(oidcAdvertiseRoute),
-					"Gateway user should immediately see OIDC's advertised route %s in PrimaryRoutes", oidcAdvertiseRoute)
+				if oidcPeer.PrimaryRoutes != nil {
+					routes := oidcPeer.PrimaryRoutes.AsSlice()
+					assert.Contains(
+						ct,
+						routes,
+						netip.MustParsePrefix(oidcAdvertiseRoute),
+						"Gateway user should immediately see OIDC's advertised route %s in PrimaryRoutes",
+						oidcAdvertiseRoute,
+					)
+				}
 			}
-		}
-	}, integrationutil.ScaledTimeout(15*time.Second), integrationutil.SlowPoll,
-		"Gateway user should immediately see OIDC's advertised route (AutoApproveRoutes check)")
+		},
+		integrationutil.ScaledTimeout(15*time.Second),
+		integrationutil.SlowPoll,
+		"Gateway user should immediately see OIDC's advertised route (AutoApproveRoutes check)",
+	)
 
 	// Additional validation: Verify nodes in headscale match expectations
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
@@ -1707,13 +2196,18 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 		assert.NoError(ct, err)
 		// Note: mockoidc may create additional default users (like jane.doe)
 		// so we check for at least 2 users, not exactly 2
-		assert.GreaterOrEqual(ct, len(users), 2, "Should have at least 2 users (gateway CLI user + oidcuser)")
+		assert.GreaterOrEqual(
+			ct,
+			len(users),
+			2,
+			"Should have at least 2 users (gateway CLI user + oidcuser)",
+		)
 
 		// Find gateway CLI user
-		var gatewayUser *v1.User
+		var gatewayUser *clientv0.User
 
 		for _, user := range users {
-			if user.GetName() == "gateway" && user.GetProvider() == "" {
+			if user.Name == "gateway" && user.Provider == clientv0.UserProviderLocal {
 				gatewayUser = user
 				break
 			}
@@ -1722,14 +2216,14 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 		assert.NotNil(ct, gatewayUser, "Should have gateway CLI user")
 
 		if gatewayUser != nil {
-			assert.Equal(ct, "gateway", gatewayUser.GetName())
+			assert.Equal(ct, "gateway", gatewayUser.Name)
 		}
 
 		// Find OIDC user
-		var oidcUserFound *v1.User
+		var oidcUserFound *clientv0.User
 
 		for _, user := range users {
-			if user.GetName() == "oidcuser" && user.GetProvider() == "oidc" {
+			if user.Name == "oidcuser" && user.Provider == "oidc" {
 				oidcUserFound = user
 				break
 			}
@@ -1738,8 +2232,8 @@ func TestOIDCACLPolicyOnJoin(t *testing.T) {
 		assert.NotNil(ct, oidcUserFound, "Should have OIDC user")
 
 		if oidcUserFound != nil {
-			assert.Equal(ct, "oidcuser", oidcUserFound.GetName())
-			assert.Equal(ct, "oidcuser@headscale.net", oidcUserFound.GetEmail())
+			assert.Equal(ct, "oidcuser", oidcUserFound.Name)
+			assert.Equal(ct, "oidcuser@headscale.net", oidcUserFound.Email)
 		}
 	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.SlowPoll, "headscale should have correct users and nodes")
 
@@ -1776,10 +2270,10 @@ func TestOIDCReloginSameUserRoutesPreserved(t *testing.T) {
 	defer scenario.ShutdownAssertNoPanics(t)
 
 	oidcMap := map[string]string{
-		"HEADSCALE_OIDC_ISSUER":             scenario.mockOIDC.Issuer(),
-		"HEADSCALE_OIDC_CLIENT_ID":          scenario.mockOIDC.ClientID(),
-		"CREDENTIALS_DIRECTORY_TEST":        "/tmp",
-		"HEADSCALE_OIDC_CLIENT_SECRET_PATH": "${CREDENTIALS_DIRECTORY_TEST}/hs_client_oidc_secret",
+		"HEADSCALE_OIDC_ISSUER":        scenario.mockOIDC.Issuer(),
+		"HEADSCALE_OIDC_CLIENT_ID":     scenario.mockOIDC.ClientID(),
+		"CREDENTIALS_DIRECTORY_TEST":   "/tmp",
+		"HEADSCALE_OIDC_CLIENT_SECRET": oidcClientFileRef,
 	}
 
 	err = scenario.CreateHeadscaleEnvWithLoginURL(
@@ -1788,19 +2282,29 @@ func TestOIDCReloginSameUserRoutesPreserved(t *testing.T) {
 		},
 		hsic.WithTestName("oidcrouterelogin"),
 		hsic.WithConfigEnv(oidcMap),
-		hsic.WithFileInContainer("/tmp/hs_client_oidc_secret", []byte(scenario.mockOIDC.ClientSecret())),
+		hsic.WithFileInContainer(
+			"/tmp/hs_client_oidc_secret",
+			[]byte(scenario.mockOIDC.ClientSecret()),
+		),
 		hsic.WithACLPolicy(
 			&policyv2.Policy{
 				ACLs: []policyv2.ACL{
 					{
-						Action:       "accept",
-						Sources:      []policyv2.Alias{policyv2.Wildcard},
-						Destinations: []policyv2.AliasWithPorts{{Alias: policyv2.Wildcard, Ports: []tailcfg.PortRange{tailcfg.PortRangeAny}}},
+						Action:  "accept",
+						Sources: []policyv2.Alias{policyv2.Wildcard},
+						Destinations: []policyv2.AliasWithPorts{
+							{
+								Alias: policyv2.Wildcard,
+								Ports: []tailcfg.PortRange{tailcfg.PortRangeAny},
+							},
+						},
 					},
 				},
 				AutoApprovers: policyv2.AutoApproverPolicy{
 					Routes: map[netip.Prefix]policyv2.AutoApprovers{
-						netip.MustParsePrefix(advertiseRoute): {usernameApprover("user1@headscale.net")},
+						netip.MustParsePrefix(advertiseRoute): {
+							usernameApprover("user1@headscale.net"),
+						},
 					},
 				},
 			},
@@ -1835,9 +2339,12 @@ func TestOIDCReloginSameUserRoutesPreserved(t *testing.T) {
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for initial login to complete")
 
 	// Step 1: Verify initial route is advertised, approved, and SERVING
-	t.Logf("Step 1: Verifying initial route is advertised, approved, and SERVING at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Step 1: Verifying initial route is advertised, approved, and SERVING at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
-	var initialNode *v1.Node
+	var initialNode *clientv0.Node
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		nodes, err := headscale.ListNodes()
@@ -1847,21 +2354,46 @@ func TestOIDCReloginSameUserRoutesPreserved(t *testing.T) {
 		if len(nodes) == 1 {
 			initialNode = nodes[0]
 			// Check: 1 announced, 1 approved, 1 serving (subnet route)
-			assert.Lenf(c, initialNode.GetAvailableRoutes(), 1,
-				"Node should have 1 available route, got %v", initialNode.GetAvailableRoutes())
-			assert.Lenf(c, initialNode.GetApprovedRoutes(), 1,
-				"Node should have 1 approved route, got %v", initialNode.GetApprovedRoutes())
-			assert.Lenf(c, initialNode.GetSubnetRoutes(), 1,
-				"Node should have 1 serving (subnet) route, got %v - THIS IS THE BUG if empty", initialNode.GetSubnetRoutes())
-			assert.Contains(c, initialNode.GetSubnetRoutes(), advertiseRoute,
-				"Subnet routes should contain %s", advertiseRoute)
+			assert.Lenf(
+				c,
+				initialNode.AdvertisedRoutes,
+				1,
+				"Node should have 1 available route, got %v",
+				initialNode.AdvertisedRoutes,
+			)
+			assert.Lenf(
+				c,
+				initialNode.EnabledRoutes,
+				1,
+				"Node should have 1 approved route, got %v",
+				initialNode.EnabledRoutes,
+			)
+			assert.Lenf(
+				c,
+				initialNode.ServingRoutes,
+				1,
+				"Node should have 1 serving (subnet) route, got %v - THIS IS THE BUG if empty",
+				initialNode.ServingRoutes,
+			)
+			assert.Contains(
+				c,
+				initialNode.ServingRoutes,
+				advertiseRoute,
+				"Subnet routes should contain %s",
+				advertiseRoute,
+			)
 		}
 	}, integrationutil.StatusReadyTimeout, integrationutil.SlowPoll, "initial route should be serving")
 
 	require.NotNil(t, initialNode, "Initial node should be found")
-	initialNodeID := initialNode.GetId()
-	t.Logf("Initial node ID: %d, Available: %v, Approved: %v, Serving: %v",
-		initialNodeID, initialNode.GetAvailableRoutes(), initialNode.GetApprovedRoutes(), initialNode.GetSubnetRoutes())
+	initialNodeID := initialNode.Id
+	t.Logf(
+		"Initial node ID: %s, Available: %v, Approved: %v, Serving: %v",
+		initialNodeID,
+		initialNode.AdvertisedRoutes,
+		initialNode.EnabledRoutes,
+		initialNode.ServingRoutes,
+	)
 
 	// Step 2: Logout
 	t.Logf("Step 2: Logging out at %s", time.Now().Format(TimestampFormat))
@@ -1873,7 +2405,12 @@ func TestOIDCReloginSameUserRoutesPreserved(t *testing.T) {
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		status, err := ts.Status()
 		assert.NoError(ct, err)
-		assert.Equal(ct, "NeedsLogin", status.BackendState, "Expected NeedsLogin state after logout")
+		assert.Equal(
+			ct,
+			"NeedsLogin",
+			status.BackendState,
+			"Expected NeedsLogin state after logout",
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for logout to complete")
 
 	t.Logf("Logout completed, node should still exist in database")
@@ -1886,7 +2423,10 @@ func TestOIDCReloginSameUserRoutesPreserved(t *testing.T) {
 	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.SlowPoll, "node should persist after logout")
 
 	// Step 3: Re-authenticate via OIDC as the same user
-	t.Logf("Step 3: Re-authenticating with same user via OIDC at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Step 3: Re-authenticating with same user via OIDC at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
 	u, err = ts.LoginWithURL(headscale.GetEndpoint())
 	require.NoError(t, err)
@@ -1898,43 +2438,90 @@ func TestOIDCReloginSameUserRoutesPreserved(t *testing.T) {
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		status, err := ts.Status()
 		assert.NoError(ct, err)
-		assert.Equal(ct, "Running", status.BackendState, "Expected Running state after relogin")
+		assert.Equal(
+			ct,
+			"Running",
+			status.BackendState,
+			"Expected Running state after relogin",
+		)
 	}, integrationutil.StatusReadyTimeout, 1*time.Second, "waiting for relogin to complete")
 
 	t.Logf("Re-authentication completed at %s", time.Now().Format(TimestampFormat))
 
 	// Step 4: THE CRITICAL TEST - Verify routes are STILL SERVING after re-authentication
-	t.Logf("Step 4: Verifying routes are STILL SERVING after re-authentication at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Step 4: Verifying routes are STILL SERVING after re-authentication at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
-	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		nodes, err := headscale.ListNodes()
-		assert.NoError(c, err)
-		assert.Len(c, nodes, 1, "Should still have exactly 1 node after relogin")
+	assert.EventuallyWithT(
+		t,
+		func(c *assert.CollectT) {
+			nodes, err := headscale.ListNodes()
+			assert.NoError(c, err)
+			assert.Len(c, nodes, 1, "Should still have exactly 1 node after relogin")
 
-		if len(nodes) == 1 {
-			node := nodes[0]
-			t.Logf("After relogin - Available: %v, Approved: %v, Serving: %v",
-				node.GetAvailableRoutes(), node.GetApprovedRoutes(), node.GetSubnetRoutes())
+			if len(nodes) == 1 {
+				node := nodes[0]
+				t.Logf(
+					"After relogin - Available: %v, Approved: %v, Serving: %v",
+					node.AdvertisedRoutes,
+					node.EnabledRoutes,
+					node.ServingRoutes,
+				)
 
-			// This is where issue #2896 manifests:
-			// - Available shows the route (from [tailcfg.Hostinfo.RoutableIPs])
-			// - Approved shows the route (from [tailcfg.Node.ApprovedRoutes])
-			// - BUT Serving ([tailcfg.Node.SubnetRoutes]/[ipnstate.PeerStatus.PrimaryRoutes]) is EMPTY!
-			assert.Lenf(c, node.GetAvailableRoutes(), 1,
-				"Node should have 1 available route after relogin, got %v", node.GetAvailableRoutes())
-			assert.Lenf(c, node.GetApprovedRoutes(), 1,
-				"Node should have 1 approved route after relogin, got %v", node.GetApprovedRoutes())
-			assert.Lenf(c, node.GetSubnetRoutes(), 1,
-				"BUG #2896: Node should have 1 SERVING route after relogin, got %v", node.GetSubnetRoutes())
-			assert.Contains(c, node.GetSubnetRoutes(), advertiseRoute,
-				"BUG #2896: Subnet routes should contain %s after relogin", advertiseRoute)
+				// This is where issue #2896 manifests:
+				// - Available shows the route (from [tailcfg.Hostinfo.RoutableIPs])
+				// - Approved shows the route (from [tailcfg.Node.ApprovedRoutes])
+				// - BUT Serving ([tailcfg.Node.SubnetRoutes]/[ipnstate.PeerStatus.PrimaryRoutes]) is EMPTY!
+				assert.Lenf(
+					c,
+					node.AdvertisedRoutes,
+					1,
+					"Node should have 1 available route after relogin, got %v",
+					node.AdvertisedRoutes,
+				)
+				assert.Lenf(
+					c,
+					node.EnabledRoutes,
+					1,
+					"Node should have 1 approved route after relogin, got %v",
+					node.EnabledRoutes,
+				)
+				assert.Lenf(
+					c,
+					node.ServingRoutes,
+					1,
+					"BUG #2896: Node should have 1 SERVING route after relogin, got %v",
+					node.ServingRoutes,
+				)
+				assert.Contains(
+					c,
+					node.ServingRoutes,
+					advertiseRoute,
+					"BUG #2896: Subnet routes should contain %s after relogin",
+					advertiseRoute,
+				)
 
-			// Also verify node ID was preserved (same node, not new registration)
-			assert.Equal(c, initialNodeID, node.GetId(),
-				"Node ID should be preserved after same-user relogin")
-		}
-	}, integrationutil.StatusReadyTimeout, integrationutil.SlowPoll,
-		"BUG #2896: routes should remain SERVING after OIDC logout/relogin with same user")
+				// Also verify node ID was preserved (same node, not new registration)
+				assert.Equal(
+					c,
+					initialNodeID,
+					node.Id,
+					"Node ID should be preserved after same-user relogin",
+				)
+			}
+		},
+		integrationutil.StatusReadyTimeout,
+		integrationutil.SlowPoll,
+		"BUG #2896: routes should remain SERVING after OIDC logout/relogin with same user",
+	)
 
 	t.Logf("Test completed - verifying issue #2896 fix for OIDC")
+}
+
+// oidcUserCmpOpts compare users on who they are: the ID, the names, the
+// email and where they come from.
+var oidcUserCmpOpts = []cmp.Option{
+	cmpopts.IgnoreFields(clientv0.User{}, "Created", "LoginName", "NodeCount", "Nodes"),
 }

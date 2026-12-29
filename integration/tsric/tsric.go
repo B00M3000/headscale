@@ -15,11 +15,11 @@ import (
 	"os"
 	"strings"
 
-	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/juanfont/headscale/integration/dockertestutil"
 	"github.com/juanfont/headscale/integration/integrationutil"
 	"github.com/ory/dockertest/v3"
 	"github.com/ory/dockertest/v3/docker"
+	"tailscale.com/util/rands"
 )
 
 const (
@@ -117,19 +117,24 @@ func WithRef(ref string) Option {
 func (t *TailscaleRustInContainer) buildEntrypoint() []string {
 	var commands []string
 
-	commands = append(commands,
-		"while ! ip route show default >/dev/null 2>&1; do sleep 0.1; done")
+	commands = append(
+		commands,
+		"while ! ip route show default >/dev/null 2>&1; do sleep 0.1; done",
+	)
 
 	// CA certs are written by New after the container starts, so the
 	// entrypoint races with that write. Block until the first cert lands.
 	if len(t.caCerts) > 0 {
-		commands = append(commands,
-			fmt.Sprintf("while [ ! -f %s/user-0.crt ]; do sleep 0.1; done", caCertRoot))
+		commands = append(
+			commands,
+			fmt.Sprintf("while [ ! -f %s/user-0.crt ]; do sleep 0.1; done", caCertRoot),
+		)
 	}
 
 	commands = append(commands, "update-ca-certificates 2>/dev/null || true")
 
-	commands = append(commands,
+	commands = append(
+		commands,
 		fmt.Sprintf(`export TS_CONTROL_URL=%q`, t.headscaleURL),
 		// The tailscale crate refuses to run without this env gate;
 		// see lib.rs in tailscale-rs.
@@ -151,10 +156,9 @@ func New(
 	pool *dockertest.Pool,
 	opts ...Option,
 ) (*TailscaleRustInContainer, error) {
-	hash, err := util.GenerateRandomStringDNSSafe(tsricHashLength)
-	if err != nil {
-		return nil, err
-	}
+	hash := rands.HexString(tsricHashLength)
+
+	var err error
 
 	runID := dockertestutil.GetIntegrationRunID()
 
@@ -212,7 +216,11 @@ func New(
 
 		repo, tag, ok := strings.Cut(prebuiltImage, ":")
 		if !ok {
-			return nil, fmt.Errorf("tsric: invalid image format %q, expected repository:tag", prebuiltImage) //nolint:err113
+			//nolint:err113
+			return nil, fmt.Errorf(
+				"tsric: invalid image format %q, expected repository:tag",
+				prebuiltImage,
+			)
 		}
 
 		runOptions.Repository = repo
@@ -227,7 +235,8 @@ func New(
 		if err != nil {
 			return nil, fmt.Errorf(
 				"tsric: could not start pre-built tailscale-rs container %s: %w",
-				hostname, err,
+				hostname,
+				err,
 			)
 		}
 	} else {
@@ -236,11 +245,17 @@ func New(
 		var buildArgs []docker.BuildArg
 
 		if t.repo != "" {
-			buildArgs = append(buildArgs, docker.BuildArg{Name: buildArgRepo, Value: t.repo})
+			buildArgs = append(
+				buildArgs,
+				docker.BuildArg{Name: buildArgRepo, Value: t.repo},
+			)
 		}
 
 		if t.ref != "" {
-			buildArgs = append(buildArgs, docker.BuildArg{Name: buildArgRef, Value: t.ref})
+			buildArgs = append(
+				buildArgs,
+				docker.BuildArg{Name: buildArgRef, Value: t.ref},
+			)
 		}
 
 		buildOptions := &dockertest.BuildOptions{
@@ -249,7 +264,10 @@ func New(
 			BuildArgs:  buildArgs,
 		}
 
-		log.Printf("Building tailscale-rs container %s from upstream (this may take a while for the first build)...", hostname)
+		log.Printf(
+			"Building tailscale-rs container %s from upstream (this may take a while for the first build)...",
+			hostname,
+		)
 
 		container, err = pool.BuildAndRunWithBuildOptions(
 			buildOptions,
@@ -261,7 +279,8 @@ func New(
 		if err != nil {
 			return nil, fmt.Errorf(
 				"tsric: could not build and start tailscale-rs container %s: %w",
-				hostname, err,
+				hostname,
+				err,
 			)
 		}
 	}

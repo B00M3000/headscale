@@ -11,19 +11,18 @@ import (
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 )
 
 func TestApproveRoutesWithPolicy_NeverRemovesApprovedRoutes(t *testing.T) {
 	user1 := types.User{
-		Model: gorm.Model{ID: 1},
-		Name:  "testuser",
+		ID:   1,
+		Name: "testuser",
 	}
 	user2 := types.User{
-		Model: gorm.Model{ID: 2},
-		Name:  "otheruser",
+		ID:   2,
+		Name: "otheruser",
 	}
 	users := []types.User{user1, user2}
 
@@ -75,7 +74,11 @@ func TestApproveRoutesWithPolicy_NeverRemovesApprovedRoutes(t *testing.T) {
 		}
 	}`
 
-	pm, err := policyv2.NewPolicyManager([]byte(policyJSON), users, views.SliceOf([]types.NodeView{node1.View(), node2.View()}))
+	pm, err := policyv2.NewPolicyManager(
+		[]byte(policyJSON),
+		users,
+		views.SliceOf([]types.NodeView{node1.View(), node2.View()}),
+	)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -111,10 +114,12 @@ func TestApproveRoutesWithPolicy_NeverRemovesApprovedRoutes(t *testing.T) {
 				netip.MustParsePrefix("10.5.0.0/24"), // This was manually approved
 			},
 			announcedRoutes: []netip.Prefix{
-				netip.MustParsePrefix("10.1.0.0/24"), // New route that should be auto-approved
+				// New route that should be auto-approved
+				netip.MustParsePrefix("10.1.0.0/24"),
 			},
 			wantApproved: []netip.Prefix{
-				netip.MustParsePrefix("10.1.0.0/24"), // New auto-approved route (subset of 10.0.0.0/8)
+				// New auto-approved route (subset of 10.0.0.0/8)
+				netip.MustParsePrefix("10.1.0.0/24"),
 				netip.MustParsePrefix("10.5.0.0/24"), // Old approved route kept
 			},
 			wantChanged: true,
@@ -159,8 +164,10 @@ func TestApproveRoutesWithPolicy_NeverRemovesApprovedRoutes(t *testing.T) {
 				netip.MustParsePrefix("172.16.0.0/24"), // This was manually approved
 			},
 			announcedRoutes: []netip.Prefix{
-				netip.MustParsePrefix("10.2.0.0/24"),    // Should be auto-approved (subset of 10.0.0.0/8)
-				netip.MustParsePrefix("192.168.0.0/24"), // Should be auto-approved for tag:test
+				// Should be auto-approved (subset of 10.0.0.0/8)
+				netip.MustParsePrefix("10.2.0.0/24"),
+				// Should be auto-approved for tag:test
+				netip.MustParsePrefix("192.168.0.0/24"),
 			},
 			wantApproved: []netip.Prefix{
 				netip.MustParsePrefix("10.2.0.0/24"),    // New auto-approved
@@ -189,18 +196,40 @@ func TestApproveRoutesWithPolicy_NeverRemovesApprovedRoutes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotApproved, gotChanged := ApproveRoutesWithPolicy(pm, tt.node.View(), tt.currentApproved, tt.announcedRoutes)
+			gotApproved, gotChanged := ApproveRoutesWithPolicy(
+				pm,
+				tt.node.View(),
+				tt.currentApproved,
+				views.SliceOf(tt.announcedRoutes),
+			)
 
-			assert.Equal(t, tt.wantChanged, gotChanged, "changed flag mismatch: %s", tt.description)
+			assert.Equal(
+				t,
+				tt.wantChanged,
+				gotChanged,
+				"changed flag mismatch: %s",
+				tt.description,
+			)
 
 			// Sort for comparison since ApproveRoutesWithPolicy sorts the results
 			slices.SortFunc(tt.wantApproved, netip.Prefix.Compare)
-			assert.Equal(t, tt.wantApproved, gotApproved, "approved routes mismatch: %s", tt.description)
+			assert.Equal(
+				t,
+				tt.wantApproved,
+				gotApproved,
+				"approved routes mismatch: %s",
+				tt.description,
+			)
 
 			// Verify that all previously approved routes are still present
 			for _, prevRoute := range tt.currentApproved {
-				assert.Contains(t, gotApproved, prevRoute,
-					"previously approved route %s was removed - this should never happen", prevRoute)
+				assert.Contains(
+					t,
+					gotApproved,
+					prevRoute,
+					"previously approved route %s was removed - this should never happen",
+					prevRoute,
+				)
 			}
 		})
 	}
@@ -293,8 +322,8 @@ func TestApproveRoutesWithPolicy_NilAndEmptyCases(t *testing.T) {
 			t.Run(fmt.Sprintf("%s-policy-index%d", tt.name, i), func(t *testing.T) {
 				// Create test user
 				user := types.User{
-					Model: gorm.Model{ID: 1},
-					Name:  "test",
+					ID:   1,
+					Name: "test",
 				}
 				users := []types.User{user}
 
@@ -325,7 +354,12 @@ func TestApproveRoutesWithPolicy_NilAndEmptyCases(t *testing.T) {
 					pm = nil
 				}
 
-				gotApproved, gotChanged := ApproveRoutesWithPolicy(pm, node.View(), tt.currentApproved, tt.announcedRoutes)
+				gotApproved, gotChanged := ApproveRoutesWithPolicy(
+					pm,
+					node.View(),
+					tt.currentApproved,
+					views.SliceOf(tt.announcedRoutes),
+				)
 
 				assert.Equal(t, tt.wantChanged, gotChanged, "changed flag mismatch")
 
@@ -334,9 +368,123 @@ func TestApproveRoutesWithPolicy_NilAndEmptyCases(t *testing.T) {
 					assert.Nil(t, gotApproved, "expected nil approved routes")
 				} else {
 					slices.SortFunc(tt.wantApproved, netip.Prefix.Compare)
-					assert.Equal(t, tt.wantApproved, gotApproved, "approved routes mismatch")
+					assert.Equal(
+						t,
+						tt.wantApproved,
+						gotApproved,
+						"approved routes mismatch",
+					)
 				}
 			})
 		}
+	}
+}
+
+func TestApproveRoutesWithPolicyLargeRouteSet(t *testing.T) {
+	routes := make([]netip.Prefix, 16*1024)
+
+	ip := netip.MustParseAddr("10.0.0.0")
+	for i := range routes {
+		routes[i] = netip.PrefixFrom(ip, 32)
+		ip = ip.Next()
+	}
+
+	unannounced := netip.MustParsePrefix("192.0.2.0/24")
+	refused := netip.MustParsePrefix("203.0.113.0/24")
+
+	current := append(slices.Clone(routes[:len(routes)/2]), unannounced)
+	announced := append(slices.Clone(routes), routes[len(routes)-1], refused)
+	currentBefore := slices.Clone(current)
+	announcedBefore := slices.Clone(announced)
+	want := append(slices.Clone(routes), unannounced)
+	user := types.User{ID: 1, Name: "router"}
+	n := &types.Node{
+		ID:             1,
+		IPv4:           new(netip.MustParseAddr("100.64.0.1")),
+		UserID:         new(user.ID),
+		User:           new(user),
+		ApprovedRoutes: current,
+	}
+	pm, err := policyv2.NewPolicyManager(
+		[]byte(`{
+		"acls": [],
+		"autoApprovers": {"routes": {"10.0.0.0/8": ["router@"]}}
+	}`),
+		[]types.User{user},
+		types.Nodes{n}.ViewSlice(),
+	)
+	require.NoError(t, err)
+
+	approved, changed := ApproveRoutesWithPolicy(
+		pm,
+		n.View(),
+		current,
+		views.SliceOf(announced),
+	)
+	require.True(t, changed)
+	require.Equal(t, want, approved)
+	require.Equal(t, currentBefore, current, "existing approvals must remain immutable")
+	require.Equal(t, announcedBefore, announced, "announcements must remain immutable")
+
+	again, changed := ApproveRoutesWithPolicy(
+		pm,
+		n.View(),
+		approved,
+		views.SliceOf(announced),
+	)
+	require.False(t, changed)
+	require.Equal(t, want, again)
+}
+
+func BenchmarkApproveRoutesWithPolicyLargeRouteSet(b *testing.B) {
+	routes := make([]netip.Prefix, 16*1024)
+
+	ip := netip.MustParseAddr("10.0.0.0")
+	for i := range routes {
+		routes[i] = netip.PrefixFrom(ip, 32)
+		ip = ip.Next()
+	}
+
+	user := types.User{ID: 1, Name: "router"}
+	n := &types.Node{
+		ID:     1,
+		IPv4:   new(netip.MustParseAddr("100.64.0.1")),
+		UserID: new(user.ID),
+		User:   new(user),
+	}
+	pm, err := policyv2.NewPolicyManager(
+		[]byte(`{
+		"acls": [],
+		"autoApprovers": {"routes": {"10.0.0.0/8": ["router@"]}}
+	}`),
+		[]types.User{user},
+		types.Nodes{n}.ViewSlice(),
+	)
+	require.NoError(b, err)
+
+	for _, retained := range []int{0, len(routes) / 2, len(routes)} {
+		b.Run(fmt.Sprintf("retained=%d", retained), func(b *testing.B) {
+			current := routes[:retained]
+
+			var (
+				approved []netip.Prefix
+				changed  bool
+			)
+
+			b.ReportAllocs()
+
+			for b.Loop() {
+				approved, changed = ApproveRoutesWithPolicy(
+					pm,
+					n.View(),
+					current,
+					views.SliceOf(routes),
+				)
+			}
+
+			if len(approved) != len(routes) || changed != (retained < len(routes)) {
+				b.Fatal("unexpected approval result")
+			}
+		})
 	}
 }

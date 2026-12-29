@@ -6,7 +6,6 @@ import (
 
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
 )
 
@@ -19,7 +18,7 @@ import (
 // as not needing a recompute.
 func TestNodeNeedsPeerRecompute(t *testing.T) {
 	users := types.Users{
-		{Model: gorm.Model{ID: 1}, Name: "user1", Email: "user1@headscale.net"},
+		{ID: 1, Name: "user1", Email: "user1@headscale.net"},
 	}
 
 	const allowAll = `{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`
@@ -35,6 +34,13 @@ func TestNodeNeedsPeerRecompute(t *testing.T) {
 		"tagOwners": {"tag:via": ["user1@"]},
 		"grants": [
 			{"src": ["*"], "dst": ["10.0.0.0/24"], "ip": ["*"], "via": ["tag:via"]}
+		]
+	}`
+
+	viaAppPol := `{
+		"tagOwners": {"tag:via": ["user1@"]},
+		"grants": [
+			{"src": ["*"], "dst": ["10.0.0.0/24"], "app": {"example.com/cap/test": [{}]}, "via": ["tag:via"]}
 		]
 	}`
 
@@ -108,6 +114,13 @@ func TestNodeNeedsPeerRecompute(t *testing.T) {
 			nodes:   types.Nodes{viaTarget, ordinary},
 			subject: viaTarget,
 			want:    true,
+		},
+		{
+			name:    "capability-only via tag does not need recompute",
+			pol:     viaAppPol,
+			nodes:   types.Nodes{viaTarget, ordinary},
+			subject: viaTarget,
+			want:    false,
 		},
 		{
 			name:    "ordinary node in a via-using tailnet does not need recompute",

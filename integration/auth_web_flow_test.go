@@ -3,13 +3,15 @@ package integration
 import (
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/integration/hsic"
 	"github.com/juanfont/headscale/integration/integrationutil"
+	"github.com/juanfont/headscale/integration/tsic"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -99,15 +101,25 @@ func TestAuthWebFlowLogoutAndReloginSameUser(t *testing.T) {
 	// Validate initial connection state
 	validateInitialConnection(t, headscale, expectedNodes)
 
-	var listNodes []*v1.Node
+	var listNodes []*clientv0.Node
 
-	t.Logf("Validating initial node count after web auth at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating initial node count after web auth at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		var err error
 
 		listNodes, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes after web authentication")
-		assert.Len(ct, listNodes, len(allClients), "Expected %d nodes after web auth, got %d", len(allClients), len(listNodes))
+		assert.Len(
+			ct,
+			listNodes,
+			len(allClients),
+			"Expected %d nodes after web auth, got %d",
+			len(allClients),
+			len(listNodes),
+		)
 	}, integrationutil.StatusReadyTimeout, 2*time.Second, "validating node count matches client count after web authentication")
 
 	nodeCountBeforeLogout := len(listNodes)
@@ -148,15 +160,29 @@ func TestAuthWebFlowLogoutAndReloginSameUser(t *testing.T) {
 
 	t.Logf("all clients logged in again")
 
-	t.Logf("Validating node persistence after logout at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating node persistence after logout at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		var err error
 
 		listNodes, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes after web flow logout")
-		assert.Len(ct, listNodes, nodeCountBeforeLogout, "Node count should remain unchanged after logout - expected %d nodes, got %d", nodeCountBeforeLogout, len(listNodes))
+		assert.Len(
+			ct,
+			listNodes,
+			nodeCountBeforeLogout,
+			"Node count should remain unchanged after logout - expected %d nodes, got %d",
+			nodeCountBeforeLogout,
+			len(listNodes),
+		)
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "validating node persistence in database after web flow logout")
-	t.Logf("node count first login: %d, after relogin: %d", nodeCountBeforeLogout, len(listNodes))
+	t.Logf(
+		"node count first login: %d, after relogin: %d",
+		nodeCountBeforeLogout,
+		len(listNodes),
+	)
 
 	// Validate connection state after relogin
 	validateReloginComplete(t, headscale, expectedNodes)
@@ -264,7 +290,7 @@ func TestAuthWebFlowReloginExpiredNode(t *testing.T) {
 			targetIP := target.MustIPv4().String()
 
 			_, err := headscale.Execute([]string{
-				"headscale", "nodes", "expire", "--identifier", selfID,
+				"headscale", "nodes", "expire", selfID,
 			})
 			require.NoError(t, err)
 
@@ -341,7 +367,12 @@ func TestAuthWebFlowReloginExpiredNode(t *testing.T) {
 				}
 
 				newKey = status.Self.PublicKey
-				assert.NotEqual(c, oldKey, newKey, "relogin of an expired node must rotate its node key")
+				assert.NotEqual(
+					c,
+					oldKey,
+					newKey,
+					"relogin of an expired node must rotate its node key",
+				)
 			}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "client must report its new node key")
 
 			for _, peer := range allClients {
@@ -357,7 +388,11 @@ func TestAuthWebFlowReloginExpiredNode(t *testing.T) {
 
 					relogged, found := status.Peer[newKey]
 					if assert.True(c, found, "peer must know the new node key") {
-						assert.False(c, relogged.Expired, "peer must clear the expired flag")
+						assert.False(
+							c,
+							relogged.Expired,
+							"peer must clear the expired flag",
+						)
 					}
 
 					stdout, _, err := peer.Execute([]string{
@@ -432,15 +467,25 @@ func TestAuthWebFlowLogoutAndReloginNewUser(t *testing.T) {
 	// Validate initial connection state
 	validateInitialConnection(t, headscale, expectedNodes)
 
-	var listNodes []*v1.Node
+	var listNodes []*clientv0.Node
 
-	t.Logf("Validating initial node count after web auth at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating initial node count after web auth at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		var err error
 
 		listNodes, err = headscale.ListNodes()
 		assert.NoError(ct, err, "Failed to list nodes after initial web authentication")
-		assert.Len(ct, listNodes, len(allClients), "Expected %d nodes after web auth, got %d", len(allClients), len(listNodes))
+		assert.Len(
+			ct,
+			listNodes,
+			len(allClients),
+			"Expected %d nodes after web auth, got %d",
+			len(allClients),
+			len(listNodes),
+		)
 	}, integrationutil.StatusReadyTimeout, 2*time.Second, "validating node count matches client count after initial web authentication")
 
 	nodeCountBeforeLogout := len(listNodes)
@@ -478,7 +523,7 @@ func TestAuthWebFlowLogoutAndReloginNewUser(t *testing.T) {
 		}
 
 		// Register all clients as user1 (this is where cross-user registration happens)
-		// This simulates: headscale auth register --auth-id <id> --user user1
+		// This simulates: headscale auth register <id> user1
 		_ = scenario.runHeadscaleRegister("user1", body)
 	}
 
@@ -486,27 +531,44 @@ func TestAuthWebFlowLogoutAndReloginNewUser(t *testing.T) {
 	for _, client := range allClients {
 		err := client.WaitForRunning(integrationutil.PeerSyncTimeout())
 		if err != nil {
-			t.Fatalf("%s tailscale node has not reached running: %s", client.Hostname(), err)
+			t.Fatalf(
+				"%s tailscale node has not reached running: %s",
+				client.Hostname(),
+				err,
+			)
 		}
 	}
 
 	t.Logf("all clients logged back in as user1")
 
-	var user1Nodes []*v1.Node
+	var user1Nodes []*clientv0.Node
 
-	t.Logf("Validating user1 node count after relogin at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating user1 node count after relogin at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		var err error
 
 		user1Nodes, err = headscale.ListNodes("user1")
 		assert.NoError(ct, err, "Failed to list nodes for user1 after web flow relogin")
-		assert.Len(ct, user1Nodes, len(allClients), "User1 should have all %d clients after web flow relogin, got %d nodes", len(allClients), len(user1Nodes))
+		assert.Len(
+			ct,
+			user1Nodes,
+			len(allClients),
+			"User1 should have all %d clients after web flow relogin, got %d nodes",
+			len(allClients),
+			len(user1Nodes),
+		)
 	}, integrationutil.HAConvergeTimeout, 2*time.Second, "validating user1 has all client nodes after web flow user switch relogin")
 
 	// Collect expected node IDs for user1 after relogin
 	expectedUser1Nodes := make([]types.NodeID, 0, len(user1Nodes))
 	for _, node := range user1Nodes {
-		expectedUser1Nodes = append(expectedUser1Nodes, types.NodeID(node.GetId()))
+		expectedUser1Nodes = append(
+			expectedUser1Nodes,
+			types.NodeID(mustParseID(node.Id)),
+		)
 	}
 
 	// Validate connection state after relogin as user1
@@ -514,24 +576,53 @@ func TestAuthWebFlowLogoutAndReloginNewUser(t *testing.T) {
 
 	// Validate that user2's old nodes still exist in database (but are expired/offline)
 	// When CLI registration creates new nodes for user1, user2's old nodes remain
-	var user2Nodes []*v1.Node
+	var user2Nodes []*clientv0.Node
 
-	t.Logf("Validating user2 old nodes remain in database after CLI registration to user1 at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating user2 old nodes remain in database after CLI registration to user1 at %s",
+		time.Now().Format(TimestampFormat),
+	)
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		var err error
 
 		user2Nodes, err = headscale.ListNodes("user2")
-		assert.NoError(ct, err, "Failed to list nodes for user2 after CLI registration to user1")
-		assert.Len(ct, user2Nodes, len(allClients)/2, "User2 should still have %d old nodes (likely expired) after CLI registration to user1, got %d nodes", len(allClients)/2, len(user2Nodes))
+		assert.NoError(
+			ct,
+			err,
+			"Failed to list nodes for user2 after CLI registration to user1",
+		)
+		assert.Len(
+			ct,
+			user2Nodes,
+			len(allClients)/2,
+			"User2 should still have %d old nodes (likely expired) after CLI registration to user1, got %d nodes",
+			len(allClients)/2,
+			len(user2Nodes),
+		)
 	}, integrationutil.StatusReadyTimeout, 2*time.Second, "validating user2 old nodes remain in database after CLI registration to user1")
 
-	t.Logf("Validating client login states after web flow user switch at %s", time.Now().Format(TimestampFormat))
+	t.Logf(
+		"Validating client login states after web flow user switch at %s",
+		time.Now().Format(TimestampFormat),
+	)
 
 	for _, client := range allClients {
 		assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 			status, err := client.Status()
-			assert.NoError(ct, err, "Failed to get status for client %s", client.Hostname())
-			assert.Equal(ct, "user1@test.no", status.User[status.Self.UserID].LoginName, "Client %s should be logged in as user1 after web flow user switch, got %s", client.Hostname(), status.User[status.Self.UserID].LoginName)
+			assert.NoError(
+				ct,
+				err,
+				"Failed to get status for client %s",
+				client.Hostname(),
+			)
+			assert.Equal(
+				ct,
+				"user1@test.no",
+				status.User[status.Self.UserID].LoginName,
+				"Client %s should be logged in as user1 after web flow user switch, got %s",
+				client.Hostname(),
+				status.User[status.Self.UserID].LoginName,
+			)
 		}, integrationutil.StatusReadyTimeout, 2*time.Second, "validating %s is logged in as user1 after web flow user switch", client.Hostname())
 	}
 
@@ -544,4 +635,65 @@ func TestAuthWebFlowLogoutAndReloginNewUser(t *testing.T) {
 	})
 
 	assertPingAll(t, allClients, allAddrs)
+}
+
+// runPageCommand runs, word for word, the command that a login or SSH-check
+// page tells the admin to run, with user for the page's placeholder.
+func runPageCommand(t *testing.T, headscale ControlServer, body, user string) {
+	t.Helper()
+
+	words, err := pageCommand(body, user)
+	require.NoError(t, err)
+
+	// The auth ID answers the request, so it stays out of the CI logs.
+	shown := slices.Clone(words)
+	for i, w := range shown {
+		if strings.HasPrefix(w, "hskey-authreq-") {
+			shown[i] = "hskey-authreq-***"
+		}
+	}
+
+	t.Logf("the page says to run: %q", shown)
+
+	_, err = headscale.Execute(words)
+	require.NoError(t, err, "the command the page prints must work")
+}
+
+// TestAuthWebFlowPageCommand registers a waiting node with the command its
+// login page prints, as an admin who copies it does.
+func TestAuthWebFlowPageCommand(t *testing.T) {
+	IntegrationSkip(t)
+
+	scenario, err := NewScenario(ScenarioSpec{Users: []string{"user1"}})
+	require.NoError(t, err)
+
+	defer scenario.ShutdownAssertNoPanics(t)
+
+	err = scenario.CreateHeadscaleEnvWithLoginURL(nil, hsic.WithTestName("webauthpage"))
+	requireNoErrHeadscaleEnv(t, err)
+
+	headscale, err := scenario.Headscale()
+	require.NoError(t, err)
+
+	client, err := scenario.CreateTailscaleNode(
+		"head",
+		tsic.WithNetwork(scenario.networks[scenario.testDefaultNetwork]),
+	)
+	require.NoError(t, err)
+
+	loginURL, err := client.LoginWithURL(headscale.GetEndpoint())
+	require.NoError(t, err)
+
+	body, err := doLoginURL(client.Hostname(), loginURL)
+	require.NoError(t, err)
+
+	runPageCommand(t, headscale, body, "user1")
+
+	require.NoError(t, client.WaitForRunning(integrationutil.PeerSyncTimeout()))
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		nodes, err := headscale.ListNodes("user1")
+		assert.NoError(c, err)
+		assert.Len(c, nodes, 1, "the node the page named belongs to user1")
+	}, integrationutil.ScaledTimeout(20*time.Second), integrationutil.FastPoll, "waiting for the registered node")
 }

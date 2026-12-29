@@ -6,12 +6,14 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"tailscale.com/util/cmpver"
+	"tailscale.com/util/rands"
 )
 
 // URL parsing errors.
@@ -24,13 +26,9 @@ var (
 )
 
 func TailscaleVersionNewerOrEqual(minimum, toCheck string) bool {
-	if cmpver.Compare(minimum, toCheck) <= 0 ||
+	return cmpver.Compare(minimum, toCheck) <= 0 ||
 		toCheck == "unstable" ||
-		toCheck == "head" {
-		return true
-	}
-
-	return false
+		toCheck == "head"
 }
 
 // ParseLoginURLFromCLILogin parses the output of the tailscale up command to extract the login URL.
@@ -44,7 +42,12 @@ func ParseLoginURLFromCLILogin(output string) (*url.URL, error) {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
 			if urlStr != "" {
-				return nil, fmt.Errorf("%w: %s and %s", ErrMultipleURLsFound, urlStr, line)
+				return nil, fmt.Errorf(
+					"%w: %s and %s",
+					ErrMultipleURLsFound,
+					urlStr,
+					line,
+				)
 			}
 
 			urlStr = line
@@ -94,6 +97,19 @@ type Traceroute struct {
 	Err error
 }
 
+// parseLatency parses a traceroute latency token such as "1.5" or "<1",
+// returning the duration rounded to the nearest microsecond. The second
+// return value reports whether the token was a valid number.
+func parseLatency(tok string) (time.Duration, bool) {
+	ms, err := strconv.ParseFloat(strings.TrimPrefix(tok, "<"), 64)
+	if err != nil {
+		return 0, false
+	}
+
+	// Round to nearest microsecond to avoid floating point precision issues.
+	return time.Duration(ms * float64(time.Millisecond)).Round(time.Microsecond), true
+}
+
 // ParseTraceroute parses the output of the traceroute command and returns a [Traceroute] struct.
 func ParseTraceroute(output string) (Traceroute, error) {
 	lines := strings.Split(strings.TrimSpace(output), "\n")
@@ -102,7 +118,9 @@ func ParseTraceroute(output string) (Traceroute, error) {
 	}
 
 	// Parse the header line - handle both 'traceroute' and 'tracert' (Windows)
-	headerRegex := regexp.MustCompile(`(?i)(?:traceroute|tracing route) to ([^ ]+) (?:\[([^\]]+)\]|\(([^)]+)\))`)
+	headerRegex := regexp.MustCompile(
+		`(?i)(?:traceroute|tracing route) to ([^ ]+) (?:\[([^\]]+)\]|\(([^)]+)\))`,
+	)
 
 	headerMatches := headerRegex.FindStringSubmatch(lines[0])
 	if len(headerMatches) < 2 {
@@ -171,7 +189,11 @@ func ParseTraceroute(output string) (Traceroute, error) {
 			firstSpace := strings.Index(remainder, " ")
 			if firstSpace > 0 {
 				firstPart := remainder[:firstSpace]
-				if _, err := strconv.ParseFloat(strings.TrimPrefix(firstPart, "<"), 64); err == nil { //nolint:noinlineerr
+				//nolint:noinlineerr
+				if _, err := strconv.ParseFloat(
+					strings.TrimPrefix(firstPart, "<"),
+					64,
+				); err == nil {
 					latencyFirst = true
 				}
 			}
@@ -185,13 +207,8 @@ func ParseTraceroute(output string) (Traceroute, error) {
 					break
 				}
 				// Extract and remove the latency from the beginning
-				latStr := strings.TrimPrefix(remainder[latMatch[2]:latMatch[3]], "<")
-
-				ms, err := strconv.ParseFloat(latStr, 64)
-				if err == nil {
-					// Round to nearest microsecond to avoid floating point precision issues
-					duration := time.Duration(ms * float64(time.Millisecond))
-					latencies = append(latencies, duration.Round(time.Microsecond))
+				if d, ok := parseLatency(remainder[latMatch[2]:latMatch[3]]); ok {
+					latencies = append(latencies, d)
 				}
 
 				remainder = strings.TrimSpace(remainder[latMatch[1]:])
@@ -232,14 +249,8 @@ func ParseTraceroute(output string) (Traceroute, error) {
 			latencyMatches := latencyRegex.FindAllStringSubmatch(remainder, -1)
 			for _, match := range latencyMatches {
 				if len(match) > 1 {
-					// Remove '<' prefix if present (e.g., "<1 ms")
-					latStr := strings.TrimPrefix(match[1], "<")
-
-					ms, err := strconv.ParseFloat(latStr, 64)
-					if err == nil {
-						// Round to nearest microsecond to avoid floating point precision issues
-						duration := time.Duration(ms * float64(time.Millisecond))
-						latencies = append(latencies, duration.Round(time.Microsecond))
+					if d, ok := parseLatency(match[1]); ok {
+						latencies = append(latencies, d)
 					}
 				}
 			}
@@ -269,15 +280,10 @@ func ParseTraceroute(output string) (Traceroute, error) {
 }
 
 func IsCI() bool {
-	if _, ok := os.LookupEnv("CI"); ok {
-		return true
-	}
+	_, ci := os.LookupEnv("CI")
+	_, gh := os.LookupEnv("GITHUB_RUN_ID")
 
-	if _, ok := os.LookupEnv("GITHUB_RUN_ID"); ok {
-		return true
-	}
-
-	return false
+	return ci || gh
 }
 
 // GenerateRegistrationKey generates a vanity key for tracking web authentication
@@ -285,14 +291,46 @@ func IsCI() bool {
 // it's purely for observability and correlating log entries during the registration process.
 func GenerateRegistrationKey() (string, error) {
 	const (
-		registerKeyPrefix = "hskey-reg-" //nolint:gosec // This is a vanity key for logging, not a credential
+		//nolint:gosec // This is a vanity key for logging, not a credential
+		registerKeyPrefix = "hskey-reg-"
 		registerKeyLength = 64
 	)
 
-	randomPart, err := GenerateRandomStringURLSafe(registerKeyLength)
-	if err != nil {
-		return "", fmt.Errorf("generating registration key: %w", err)
+	return registerKeyPrefix + rands.HexString(registerKeyLength), nil
+}
+
+// WalkErrTree calls fn on err and every error below it, wrapped and joined
+// ones included. It follows each error's own Unwrap: errors.As would jump
+// past the head and miss a join inside a single-Unwrap chain.
+func WalkErrTree(err error, fn func(error)) {
+	if err == nil {
+		return
 	}
 
-	return registerKeyPrefix + randomPart, nil
+	fn(err)
+
+	switch x := err.(type) { //nolint:errorlint // walks the tree itself
+	case interface{ Unwrap() error }:
+		WalkErrTree(x.Unwrap(), fn)
+	case interface{ Unwrap() []error }:
+		for _, e := range x.Unwrap() {
+			WalkErrTree(e, fn)
+		}
+	}
+}
+
+// ScalarText is a number or bool as text.
+func ScalarText(v reflect.Value) (string, bool) {
+	switch {
+	case v.Kind() == reflect.Bool:
+		return strconv.FormatBool(v.Bool()), true
+	case v.CanInt():
+		return strconv.FormatInt(v.Int(), 10), true
+	case v.CanUint():
+		return strconv.FormatUint(v.Uint(), 10), true
+	case v.CanFloat():
+		return strconv.FormatFloat(v.Float(), 'f', -1, 64), true
+	}
+
+	return "", false
 }

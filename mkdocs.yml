@@ -22,7 +22,7 @@ theme:
     - content.action.view
     - content.code.annotate
     - content.code.copy
-    # - content.tabs.link
+    - content.tabs.link
     - content.tooltips
     # - header.autohide
     # - navigation.expand
@@ -89,8 +89,8 @@ plugins:
         iOS-client.md: usage/connect/apple.md#ios
         oidc.md: ref/oidc.md
         ref/exit-node.md: ref/routes.md
-        ref/remote-cli.md: ref/api.md#grpc
-        remote-cli.md: ref/api.md#grpc
+        ref/remote-cli.md: ref/api.md#remote-control
+        remote-cli.md: ref/api.md#remote-control
         reverse-proxy.md: ref/integration/reverse-proxy.md
         tls.md: ref/tls.md
         web-ui.md: ref/integration/web-ui.md
@@ -113,7 +113,7 @@ extra:
     - icon: fontawesome/brands/discord
       link: https://discord.gg/c84AZQhmpx
   headscale:
-    version: 0.29.9
+    version: 0.30.0-beta.1
 
 # Extensions
 markdown_extensions:
@@ -175,6 +175,7 @@ nav:
           - Build from source: setup/install/source.md
           - Development builds: setup/install/main.md
       - Upgrade: setup/upgrade.md
+      - Upgrade this fork to 0.30: setup/upgrade-fork-0.30.md
   - Usage:
       - Getting started: usage/getting-started.md
       - Connect a node:
@@ -183,15 +184,17 @@ nav:
           - Windows: usage/connect/windows.md
   - Reference:
       - Configuration: ref/configuration.md
+      - Configuration options: ref/configuration-options.md
       - Registration methods: ref/registration.md
       - OpenID Connect: ref/oidc.md
       - Routes: ref/routes.md
       - TLS: ref/tls.md
       - Policy: ref/policy.md
       - DNS: ref/dns.md
-      - Serve (HTTPS certificates): ref/serve.md
+      - Serve and HTTPS certificates: ref/serve.md
       - DERP: ref/derp.md
       - API: ref/api.md
+      - Command line: ref/cli.md
       - Tags: ref/tags.md
       - Debug: ref/debug.md
       - Integration:

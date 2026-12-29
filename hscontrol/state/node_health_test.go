@@ -10,15 +10,21 @@ import (
 )
 
 func TestGivenNameMapsToValidFQDNCheck(t *testing.T) {
-	cfg := &types.Config{BaseDomain: "example.com"}
+	cfg := &types.Config{DNSConfig: types.DNSConfig{BaseDomain: "example.com"}}
 
-	_, _, ok := givenNameMapsToValidFQDN.check((&types.Node{ID: 1, GivenName: "valid"}).View(), cfg)
+	_, _, ok := givenNameMapsToValidFQDN.check(
+		(&types.Node{ID: 1, GivenName: "valid"}).View(),
+		cfg,
+	)
 	require.True(t, ok, "a valid given name must pass the check")
 
-	problem, fixHint, ok := givenNameMapsToValidFQDN.check((&types.Node{ID: 7, GivenName: ""}).View(), cfg)
+	problem, fixHint, ok := givenNameMapsToValidFQDN.check(
+		(&types.Node{ID: 7, GivenName: ""}).View(),
+		cfg,
+	)
 	require.False(t, ok, "an empty given name must fail the check")
 	require.NotEmpty(t, problem)
-	require.Contains(t, fixHint, "rename 7", "fix hint must name the offending node")
+	require.Contains(t, fixHint, "set 7 --name", "fix hint must name the offending node")
 }
 
 func TestExpiryIsEncodableCheck(t *testing.T) {
@@ -45,8 +51,12 @@ func TestExpiryIsEncodableCheck(t *testing.T) {
 
 		if !ok {
 			require.NotEmpty(t, problem)
-			require.Equal(t, "headscale nodes expire --identifier 7", fixHint,
-				"the fix must name the node and keep an expired one expired")
+			require.Equal(
+				t,
+				"headscale nodes expire 7",
+				fixHint,
+				"the fix must name the node and keep an expired one expired",
+			)
 		}
 	}
 }
@@ -59,7 +69,7 @@ func TestScanNodeHealthReportsInvalidNameWithoutMutating(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := database.CreateUserForTest("scan-user")
@@ -72,7 +82,7 @@ func TestScanNodeHealthReportsInvalidNameWithoutMutating(t *testing.T) {
 		Update("given_name", "").Error)
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -81,7 +91,12 @@ func TestScanNodeHealthReportsInvalidNameWithoutMutating(t *testing.T) {
 	var badFinding *nodeHealthFinding
 
 	for i := range findings {
-		require.NotEqual(t, good.ID, findings[i].nodeID, "a valid node must not be reported")
+		require.NotEqual(
+			t,
+			good.ID,
+			findings[i].nodeID,
+			"a valid node must not be reported",
+		)
 
 		if findings[i].nodeID == bad.ID {
 			badFinding = &findings[i]
@@ -89,12 +104,24 @@ func TestScanNodeHealthReportsInvalidNameWithoutMutating(t *testing.T) {
 	}
 
 	require.NotNil(t, badFinding, "a node with an invalid name must be reported")
-	require.Contains(t, badFinding.fixHint, "rename", "finding must carry an actionable fix")
+	require.Contains(
+		t,
+		badFinding.fixHint,
+		"--name",
+		"finding must carry an actionable fix",
+	)
 
 	// Log-only: neither the scan nor boot may rewrite the stored name.
 	nv, ok := s.GetNodeByID(bad.ID)
 	require.True(t, ok)
 	require.Empty(t, nv.GivenName(), "boot scan must not mutate the stored name")
+
+	require.Equal(
+		t,
+		[]NodeHealthProblem{{Code: "node_name_invalid", Nodes: []types.NodeID{bad.ID}}},
+		s.NodeHealthProblems(),
+		"one problem per failing check, naming its nodes",
+	)
 }
 
 // TestBatchSetNodeHealthUnchangedSkipsWrite ensures asking for the health
@@ -113,10 +140,46 @@ func TestBatchSetNodeHealthUnchangedSkipsWrite(t *testing.T) {
 	// The node starts with Unhealthy=false. Asking for "healthy=true"
 	// means Unhealthy stays false — no change.
 	for range 20 {
-		changed := s.BatchSetNodeHealth(map[types.NodeID]bool{nodeID: true})
-		require.False(t, changed,
-			"unchanged health write must not report a route-primary change")
-		require.Same(t, initialSnapshot, s.nodeStore.data.Load(),
-			"unchanged health write must not publish a new snapshot")
+		changed := s.BatchSetNodeHealth(
+			map[types.NodeID]HealthVerdict{nodeID: {Healthy: true}},
+		)
+		require.False(
+			t,
+			changed,
+			"unchanged health write must not report a route-primary change",
+		)
+		require.Same(
+			t,
+			initialSnapshot,
+			s.nodeStore.data.Load(),
+			"unchanged health write must not publish a new snapshot",
+		)
 	}
+}
+
+func TestNodeProblems(t *testing.T) {
+	s := &State{cfg: &types.Config{DNSConfig: types.DNSConfig{BaseDomain: "example.com"}}}
+
+	require.Equal(
+		t,
+		[]string{},
+		s.NodeProblems((&types.Node{ID: 1, GivenName: "good"}).View()),
+	)
+
+	far := time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	require.Equal(
+		t,
+		[]string{"node_name_invalid", "node_expiry_invalid"},
+		s.NodeProblems((&types.Node{ID: 2, Expiry: &far}).View()),
+	)
+
+	// With key expiry disabled the stored time is never sent, so it breaks
+	// nothing.
+	require.Equal(
+		t,
+		[]string{},
+		s.NodeProblems(
+			(&types.Node{ID: 3, GivenName: "off", Expiry: &far, KeyExpiryDisabled: true}).View(),
+		),
+	)
 }

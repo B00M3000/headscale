@@ -1,6 +1,9 @@
 package types
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,29 +14,34 @@ import (
 	"strings"
 	"time"
 
-	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
+	hsdns "github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/policy/matcher"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog"
 	"go4.org/netipx"
-	"google.golang.org/protobuf/types/known/timestamppb"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/key"
+	"tailscale.com/types/opt"
 	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
+	"tailscale.com/util/set"
 )
 
 var (
 	ErrNodeAddressesInvalid = errors.New("parsing node addresses")
-	ErrHostnameTooLong      = errors.New("hostname too long, cannot accept more than 255 ASCII chars")
-	ErrNodeHasNoGivenName   = errors.New("node has no given name")
-	ErrNodeUserHasNoName    = errors.New("node user has no name")
-	ErrCannotRemoveAllTags  = errors.New("cannot remove all tags from node")
-	ErrInvalidNodeView      = errors.New("cannot convert invalid NodeView to tailcfg.Node")
-	ErrExpiryOutOfRange     = errors.New(
+	ErrHostnameTooLong      = errors.New(
+		"hostname too long, cannot accept more than 255 ASCII chars",
+	)
+	ErrNodeHasNoGivenName  = errors.New("node has no given name")
+	ErrNodeUserHasNoName   = errors.New("node user has no name")
+	ErrCannotRemoveAllTags = errors.New("cannot remove all tags from node")
+	ErrInvalidNodeView     = errors.New(
+		"cannot convert invalid NodeView to tailcfg.Node",
+	)
+	ErrExpiryOutOfRange = errors.New(
 		"key expiry is outside the years 0 to 9999 in UTC",
 	)
 	ErrHostinfoTooLarge = errors.New("hostinfo too large")
@@ -43,11 +51,11 @@ var (
 // [netip.Prefix] values representing the routes for that node.
 type RouteFunc func(id NodeID) []netip.Prefix
 
-// nodeAttrDisableIPv4 is the policy nodeAttr key that suppresses the
+// NodeAttrDisableIPv4 is the policy nodeAttr key that suppresses the
 // node's own IPv4 CGNAT prefix in [tailcfg.Node.Addresses] and
 // [tailcfg.Node.AllowedIPs]. Subnet routes the node advertises remain.
 // See https://tailscale.com/docs/reference/troubleshooting/network-configuration/cgnat-conflicts.
-const nodeAttrDisableIPv4 tailcfg.NodeCapability = "disable-ipv4"
+const NodeAttrDisableIPv4 nodecap.Cap = "disable-ipv4"
 
 // filterIPv4 returns ps with every IPv4 prefix dropped. Used by
 // [NodeView.TailNode] when the node carries the disable-ipv4 nodeAttr.
@@ -71,12 +79,14 @@ type ViaRouteResult struct {
 	// Include contains prefixes this peer should serve to this viewer (via-designated).
 	Include []netip.Prefix
 	// Exclude contains prefixes steered to OTHER peers (suppress from global primary).
+	// Two via grants can list one prefix in both; Include wins.
 	Exclude []netip.Prefix
 	// UsePrimary contains prefixes from [ViaRouteResult.Include] where a regular
 	// (non-via) grant also covers the prefix. In these cases HA
 	// primary election wins — only the primary router should get
 	// the route in [tailcfg.Node.AllowedIPs]. When a prefix is NOT in [ViaRouteResult.UsePrimary],
-	// per-viewer via steering applies.
+	// per-viewer via steering applies. Exit routes have no election, so
+	// they are never here.
 	UsePrimary []netip.Prefix
 }
 
@@ -84,10 +94,6 @@ type (
 	NodeID  uint64
 	NodeIDs []NodeID
 )
-
-func (n NodeIDs) Len() int           { return len(n) }
-func (n NodeIDs) Less(i, j int) bool { return n[i] < n[j] }
-func (n NodeIDs) Swap(i, j int)      { n[i], n[j] = n[j], n[i] }
 
 func (id NodeID) StableID() tailcfg.StableNodeID {
 	return tailcfg.StableNodeID(strconv.FormatUint(uint64(id), util.Base10))
@@ -103,6 +109,16 @@ func (id NodeID) Uint64() uint64 {
 
 func (id NodeID) String() string {
 	return strconv.FormatUint(id.Uint64(), util.Base10)
+}
+
+// StringID returns the node's id as a decimal string, the form the HTTP APIs
+// render it as.
+func (node *Node) StringID() string {
+	if node == nil {
+		return ""
+	}
+
+	return node.ID.String()
 }
 
 func ParseNodeID(s string) (NodeID, error) {
@@ -134,6 +150,10 @@ type Node struct {
 	IPv4 *netip.Addr `gorm:"column:ipv4;serializer:text"`
 	IPv6 *netip.Addr `gorm:"column:ipv6;serializer:text"`
 
+	// LastControlAddress is the source IP most recently observed on an
+	// authenticated control connection from this node.
+	LastControlAddress *netip.Addr `gorm:"column:last_control_address;serializer:text"`
+
 	// Hostname represents the name given by the Tailscale
 	// client during registration
 	Hostname string
@@ -153,20 +173,39 @@ type Node struct {
 
 	RegisterMethod string
 
+	// CreatedByUserID is the user whose key or login last registered the
+	// node in place, as Tailscale keeps a device's user: the maker of a tagged
+	// node's key, or the user who took the node back. An admin's tag change
+	// keeps it. Nil when unknown: the node is older than the column, its key
+	// was an OAuth client's, or that user was deleted.
+	CreatedByUserID *uint `gorm:"column:created_by_user_id"`
+
 	// Tags is the definitive owner for tagged nodes.
 	// When non-empty, the node is "tagged" and tags define its identity.
 	// Empty for user-owned nodes.
 	// Tags cannot be removed once set (one-way transition).
 	Tags Strings `gorm:"column:tags;serializer:json"`
 
-	// When a node has been created with a [PreAuthKey], we need to
-	// prevent the preauthkey from being deleted before the node.
-	// The preauthkey can define "tags" of the node so we need it
-	// around.
+	// When a node has been created with a pre-auth key, we keep the key
+	// credential around: it can define the node's tags and must not be deleted
+	// before the node. The association is to the unified [Credential] (kind
+	// authkey), which is what auth_key_id references.
 	AuthKeyID *uint64 `sql:"DEFAULT:NULL"`
-	AuthKey   *PreAuthKey
+	AuthKey   *Credential
+
+	// Ephemeral is taken from the key the node was created with. Logging in
+	// again with another key keeps it, as Tailscale does; a user claiming a
+	// tagged node clears it.
+	Ephemeral bool `gorm:"default:false"`
+
+	Approved bool `gorm:"not null;default:false"`
 
 	Expiry *time.Time
+
+	// KeyExpiryDisabled keeps the node from expiring while it is set; Expiry
+	// is kept, and counts again once it is cleared. Tailscale stores the two
+	// apart the same way.
+	KeyExpiryDisabled bool `gorm:"default:false"`
 
 	// LastSeen is when the node was last in contact with
 	// headscale. It is best effort and not persisted.
@@ -177,6 +216,11 @@ type Node struct {
 	// announces at the moment.
 	// See [Node.Hostinfo]
 	ApprovedRoutes Prefixes `gorm:"column:approved_routes;serializer:json"`
+
+	// AutoApprovedRoutes are the approved routes only auto-approval granted.
+	// The node loses one when it stops announcing it; a route an admin
+	// approved stays.
+	AutoApprovedRoutes Prefixes `gorm:"column:auto_approved_routes;serializer:json"`
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -206,6 +250,12 @@ type Node struct {
 	// and Disconnect logs it. Runtime-only.
 	SessionEpoch uint64 `gorm:"-"`
 
+	// SessionStart is when the node's current run of control sessions
+	// began: [State.Connect] sets it as the first of them opens, and an
+	// overlapping reconnect keeps it. Primary election prefers the
+	// oldest. Runtime-only.
+	SessionStart time.Time `gorm:"-"`
+
 	// CapVer is the capability version from the node's latest MapRequest,
 	// sent to peers as [tailcfg.Node.Cap]. Clients gate peer protocol
 	// features on it (e.g. hybrid WireGuard handshakes), so peers must see
@@ -226,6 +276,16 @@ func (ns Nodes) ViewSlice() views.Slice[NodeView] {
 	return views.SliceOf(vs)
 }
 
+// RenameNodeCommand and ExpireNodeCommand are the CLI commands the server
+// names to fix a node; the CLI's tests check that they parse.
+func RenameNodeCommand(id NodeID) string {
+	return fmt.Sprintf("headscale nodes set %d --name <name>", id)
+}
+
+func ExpireNodeCommand(id NodeID) string {
+	return fmt.Sprintf("headscale nodes expire %d", id)
+}
+
 // IsExpired returns whether the node registration has expired.
 func (node *Node) IsExpired() bool {
 	return node.IsExpiredAt(time.Now())
@@ -233,6 +293,10 @@ func (node *Node) IsExpired() bool {
 
 // IsExpiredAt reports whether the node registration has expired at now.
 func (node *Node) IsExpiredAt(now time.Time) bool {
+	if node.KeyExpiryDisabled {
+		return false
+	}
+
 	// If Expiry is not set, the client has not indicated that
 	// it wants an expiry time, it is therefore considered
 	// to mean "not expired"
@@ -261,7 +325,7 @@ func (node *Node) ShouldBeOnline() bool {
 // IsEphemeral returns if the node is registered as an Ephemeral node.
 // https://tailscale.com/docs/features/ephemeral-nodes
 func (node *Node) IsEphemeral() bool {
-	return node.AuthKey != nil && node.AuthKey.Ephemeral
+	return node.Ephemeral
 }
 
 // IPs returns the node's allocated Tailscale addresses. Order is
@@ -283,13 +347,7 @@ func (node *Node) IPs() []netip.Addr {
 
 // HasIP reports if a node has a given IP address.
 func (node *Node) HasIP(i netip.Addr) bool {
-	for _, ip := range node.IPs() {
-		if ip.Compare(i) == 0 {
-			return true
-		}
-	}
-
-	return false
+	return slices.Contains(node.IPs(), i)
 }
 
 // IsTagged reports if a device is tagged and therefore should not be treated
@@ -300,7 +358,8 @@ func (node *Node) IsTagged() bool {
 }
 
 // IsUserOwned returns true if node is owned by a user (not tagged).
-// Tagged nodes may have a UserID for "created by" tracking, but the tag is the owner.
+// Tags own a tagged node, so it has no UserID; who registered it is
+// CreatedByUserID, which never makes it the user's.
 func (node *Node) IsUserOwned() bool {
 	return !node.IsTagged()
 }
@@ -345,16 +404,19 @@ func (node *Node) Prefixes() []netip.Prefix {
 }
 
 // ExitRoutes returns the node's approved exit routes (0.0.0.0/0
-// and/or ::/0). Consumed unconditionally by RoutesForPeer when the
-// viewer uses an exit node; excluded from [Node.CanAccessRoute] which only
-// handles non-exit routing.
+// and/or ::/0). [Node.CanAccessRoutes] offers them only to a viewer whose
+// rules reach the internet.
 func (node *Node) ExitRoutes() []netip.Prefix {
-	var routes []netip.Prefix
+	return node.approvedRoutes(true)
+}
 
-	for _, route := range node.AnnouncedRoutes() {
-		if tsaddr.IsExitRoute(route) && slices.Contains(node.ApprovedRoutes, route) {
-			routes = append(routes, route)
-		}
+// OfferedExitRoutes returns the exit routes peers are given: both or none.
+// Tailscale offers a node approved for one address family as an exit node to
+// no one, though it still serves the rules its route covers.
+func (node *Node) OfferedExitRoutes() []netip.Prefix {
+	routes := node.ExitRoutes()
+	if len(routes) != len(tsaddr.ExitRoutes()) {
+		return nil
 	}
 
 	return routes
@@ -400,6 +462,25 @@ func (node *Node) AppendToIPSet(build *netipx.IPSetBuilder) {
 	}
 }
 
+// RouteRanges returns sorted, disjoint ranges covering valid route prefixes.
+func RouteRanges(prefixes []netip.Prefix) []netipx.IPRange {
+	if len(prefixes) == 0 {
+		return nil
+	}
+
+	var builder netipx.IPSetBuilder
+
+	for _, prefix := range prefixes {
+		if prefix.IsValid() {
+			builder.AddPrefix(prefix)
+		}
+	}
+
+	set, _ := builder.IPSet()
+
+	return set.Ranges()
+}
+
 // CanAccess reports whether node may reach node2 under the given
 // matchers. A node owns two source identities for ACL purposes:
 //   - its own IPs (regular peer membership)
@@ -410,17 +491,23 @@ func (node *Node) AppendToIPSet(build *netipx.IPSetBuilder) {
 // matching node2's IPs, node2's approved subnet routes, or "the
 // internet" when node2 is an exit node — grants access.
 func (node *Node) CanAccess(matchers []matcher.Match, node2 *Node) bool {
-	return node.canAccess(matchers, node2, node.SubnetRoutes(), node2.SubnetRoutes(), node2.IsExitNode())
+	return node.canAccess(
+		matchers,
+		node2,
+		RouteRanges(node.SubnetRoutes()),
+		RouteRanges(node2.SubnetRoutes()),
+		node2.IsExitNode(),
+	)
 }
 
 // canAccess is [Node.CanAccess] with the snapshot-stable route data supplied by
-// the caller. The peer-map build precomputes each node's SubnetRoutes and
+// the caller. The peer-map build precomputes each node's route ranges and
 // exit-node status once and passes them here, so the O(n^2) pair scan does not
 // recompute them for every pair.
 func (node *Node) canAccess(
 	matchers []matcher.Match,
 	node2 *Node,
-	srcRoutes, dstRoutes []netip.Prefix,
+	srcRoutes, dstRoutes []netipx.IPRange,
 	dstIsExit bool,
 ) bool {
 	src := node.IPs()
@@ -428,7 +515,7 @@ func (node *Node) canAccess(
 
 	for _, m := range matchers {
 		srcMatchesIP := m.SrcsContainsIPs(src...)
-		srcMatchesRoutes := len(srcRoutes) > 0 && m.SrcsOverlapsPrefixes(srcRoutes...)
+		srcMatchesRoutes := len(srcRoutes) > 0 && m.SrcsOverlapsRanges(srcRoutes)
 
 		if !srcMatchesIP && !srcMatchesRoutes {
 			continue
@@ -438,7 +525,7 @@ func (node *Node) canAccess(
 			return true
 		}
 
-		if len(dstRoutes) > 0 && m.DestsOverlapsPrefixes(dstRoutes...) {
+		if len(dstRoutes) > 0 && m.DestsOverlapsRanges(dstRoutes) {
 			return true
 		}
 
@@ -450,56 +537,74 @@ func (node *Node) canAccess(
 	return false
 }
 
-// CanAccessRoute determines whether a specific route prefix should be
-// visible to this node based on the given matchers.
-//
-// Unlike [Node.CanAccess], this function intentionally does NOT check
-// [matcher.Match.DestsIsTheInternet]. Exit routes (0.0.0.0/0, ::/0) are handled by
-// RoutesForPeer (state.go) which adds them unconditionally from
-// [Node.ExitRoutes], not through ACL-based route filtering. The
-// [matcher.Match.DestsIsTheInternet] check in [Node.CanAccess] exists solely for peer
-// visibility determination (should two nodes see each other), which
-// is a separate concern from route prefix authorization.
-//
-// Additionally, autogroup:internet is explicitly skipped during filter
-// rule compilation (filter.go), so no matchers ever contain "the
-// internet" from internet-targeted ACLs. Wildcard "*" dests produce
-// matchers where [matcher.Match.DestsOverlapsPrefixes](0.0.0.0/0) already returns
-// true, so the check would be redundant for that case.
+// CanAccessRoute reports whether [Node.CanAccessRoutes] keeps route.
 func (node *Node) CanAccessRoute(matchers []matcher.Match, route netip.Prefix) bool {
-	src := node.IPs()
+	return len(node.CanAccessRoutes(matchers, []netip.Prefix{route})) > 0
+}
+
+// CanAccessRoutes returns the authorized routes in input order, evaluating the
+// node's matcher membership once for the whole list.
+//
+// Exit routes (0.0.0.0/0, ::/0) are kept only for a rule from the node to the
+// internet ([matcher.Match.DestsIsTheInternet]), the test [Node.CanAccess]
+// applies to exit nodes: every destination overlaps /0, so overlap would offer
+// them for any rule.
+func (node *Node) CanAccessRoutes(
+	matchers []matcher.Match,
+	routes []netip.Prefix,
+) []netip.Prefix {
+	if len(routes) == 0 || len(matchers) == 0 {
+		return nil
+	}
+
+	ips := node.IPs()
 	subnetRoutes := node.SubnetRoutes()
+	isExit := node.IsExitNode()
+	sides := make([]struct{ isSrc, isDst bool }, len(matchers))
 
-	for _, matcher := range matchers {
-		if matcher.SrcsContainsIPs(src...) && matcher.DestsOverlapsPrefixes(route) {
-			return true
-		}
-
-		if matcher.SrcsOverlapsPrefixes(route) && matcher.DestsContainsIP(src...) {
-			return true
-		}
-
+	for i, m := range matchers {
 		// A subnet router acts on behalf of its advertised subnets.
 		// If the node's approved subnet routes overlap the source set
 		// and the route overlaps the destination set, the router needs
 		// this route to forward traffic from its local subnet.
-		if len(subnetRoutes) > 0 {
-			if matcher.SrcsOverlapsPrefixes(subnetRoutes...) &&
-				matcher.DestsOverlapsPrefixes(route) {
-				return true
+		sides[i].isSrc = m.SrcsContainsIPs(ips...) ||
+			m.SrcsOverlapsPrefixes(subnetRoutes...)
+
+		// Reverse: traffic from the route's subnet is destined for
+		// this node's subnets; the router needs the route for return
+		// traffic. An exit node serves a rule's internet destinations,
+		// so it is on that side too, as [Node.CanAccess] has it.
+		sides[i].isDst = m.DestsContainsIP(ips...) ||
+			m.DestsOverlapsPrefixes(subnetRoutes...) ||
+			(isExit && m.DestsIsTheInternet())
+	}
+
+	var result []netip.Prefix
+
+	for _, route := range routes {
+		exit := tsaddr.IsExitRoute(route)
+
+		for i, m := range matchers {
+			if exit {
+				if sides[i].isSrc && m.DestsIsTheInternet() {
+					result = append(result, route)
+
+					break
+				}
+
+				continue
 			}
 
-			// Reverse: traffic from the route's subnet is destined for
-			// this node's subnets; the router needs the route for return
-			// traffic.
-			if matcher.SrcsOverlapsPrefixes(route) &&
-				matcher.DestsOverlapsPrefixes(subnetRoutes...) {
-				return true
+			if (sides[i].isSrc && m.DestsOverlapsPrefixes(route)) ||
+				(sides[i].isDst && m.SrcsOverlapsPrefixes(route)) {
+				result = append(result, route)
+
+				break
 			}
 		}
 	}
 
-	return false
+	return result
 }
 
 func (nodes Nodes) FilterByIP(ip netip.Addr) Nodes {
@@ -517,65 +622,6 @@ func (nodes Nodes) FilterByIP(ip netip.Addr) Nodes {
 	}
 
 	return found
-}
-
-func (nodes Nodes) ContainsNodeKey(nodeKey key.NodePublic) bool {
-	for _, node := range nodes {
-		if node.NodeKey == nodeKey {
-			return true
-		}
-	}
-
-	return false
-}
-
-func (node *Node) Proto() *v1.Node {
-	nodeProto := &v1.Node{
-		Id:         uint64(node.ID),
-		MachineKey: node.MachineKey.String(),
-
-		NodeKey:  node.NodeKey.String(),
-		DiscoKey: node.DiscoKey.String(),
-
-		// TODO(kradalby): replace list with v4, v6 field?
-		IpAddresses: node.IPsAsString(),
-		Name:        node.Hostname,
-		GivenName:   node.GivenName,
-		User:        nil, // Will be set below based on node type
-		Tags:        node.Tags,
-		Online:      node.IsOnline != nil && *node.IsOnline,
-
-		// Only ApprovedRoutes and AvailableRoutes is set here. SubnetRoutes has
-		// to be populated manually with PrimaryRoute, to ensure it includes the
-		// routes that are actively served from the node.
-		ApprovedRoutes:  util.PrefixesToString(node.ApprovedRoutes),
-		AvailableRoutes: util.PrefixesToString(node.AnnouncedRoutes()),
-
-		RegisterMethod: node.RegisterMethodToV1Enum(),
-
-		CreatedAt: timestamppb.New(node.CreatedAt),
-	}
-
-	// Set User field based on node ownership
-	// Note: User will be set to [TaggedDevices] in the gRPC layer (grpcv1.go)
-	// for proper [tailcfg.MapResponse] formatting
-	if node.User != nil {
-		nodeProto.User = node.User.Proto()
-	}
-
-	if node.AuthKey != nil {
-		nodeProto.PreAuthKey = node.AuthKey.Proto()
-	}
-
-	if node.LastSeen != nil {
-		nodeProto.LastSeen = timestamppb.New(*node.LastSeen)
-	}
-
-	if node.Expiry != nil {
-		nodeProto.Expiry = timestamppb.New(*node.Expiry)
-	}
-
-	return nodeProto
 }
 
 func (node *Node) GetFQDN(baseDomain string) (string, error) {
@@ -638,7 +684,9 @@ func ValidateExpiry(expiry time.Time) (time.Time, error) {
 	utc := expiry.UTC()
 	if year := utc.Year(); year < 0 || year > 9999 {
 		return time.Time{}, fmt.Errorf(
-			"%w: %s", ErrExpiryOutOfRange, expiry.Format(time.RFC3339),
+			"%w: %s",
+			ErrExpiryOutOfRange,
+			expiry.Format(time.RFC3339),
 		)
 	}
 
@@ -661,21 +709,38 @@ func (node *Node) AnnouncedRoutes() []netip.Prefix {
 // announces and are approved. Also used by [Node.CanAccess] and [Node.CanAccessRoute] as part
 // of the subnet-router-as-source identity.
 //
-// IMPORTANT: This method is used for internal data structures and should NOT be
-// used for the gRPC Proto conversion. For Proto, SubnetRoutes must be populated
-// manually with PrimaryRoutes to ensure it includes only routes actively served
-// by the node. See the comment in [Node.Proto] method and the implementation in
-// grpcv1.go/nodesToProto.
+// IMPORTANT: This method reflects announced-and-approved routes. API
+// responses that need the routes actively served by the node must
+// populate SubnetRoutes from the primary-route election instead.
 func (node *Node) SubnetRoutes() []netip.Prefix {
+	return node.approvedRoutes(false)
+}
+
+func (node *Node) approvedRoutes(exit bool) []netip.Prefix {
+	// Only the requested kind goes in the set, so finding the exit routes of
+	// a large subnet router stays cheap.
+	var approved set.Set[netip.Prefix]
+
+	for _, route := range node.ApprovedRoutes {
+		if tsaddr.IsExitRoute(route) == exit {
+			if approved == nil {
+				approved = make(set.Set[netip.Prefix])
+			}
+
+			approved.Add(route)
+		}
+	}
+
+	if len(approved) == 0 {
+		return nil
+	}
+
 	var routes []netip.Prefix
 
 	for _, route := range node.AnnouncedRoutes() {
-		if tsaddr.IsExitRoute(route) {
-			continue
-		}
-
-		if slices.Contains(node.ApprovedRoutes, route) {
+		if approved.Contains(route) {
 			routes = append(routes, route)
+			approved.Delete(route)
 		}
 	}
 
@@ -735,7 +800,11 @@ func ValidateHostinfo(hi *tailcfg.Hostinfo) error {
 	}
 
 	if len(hi.Hostname) > MaxHostnameLength {
-		return fmt.Errorf("%w: hostname exceeds %d bytes", ErrHostinfoTooLarge, MaxHostnameLength)
+		return fmt.Errorf(
+			"%w: hostname exceeds %d bytes",
+			ErrHostinfoTooLarge,
+			MaxHostnameLength,
+		)
 	}
 
 	if len(hi.RoutableIPs) > MaxRoutableIPs {
@@ -743,7 +812,11 @@ func ValidateHostinfo(hi *tailcfg.Hostinfo) error {
 	}
 
 	if len(hi.RequestTags) > MaxRequestTags {
-		return fmt.Errorf("%w: more than %d requested tags", ErrHostinfoTooLarge, MaxRequestTags)
+		return fmt.Errorf(
+			"%w: more than %d requested tags",
+			ErrHostinfoTooLarge,
+			MaxRequestTags,
+		)
 	}
 
 	// Encoding also counts fields added upstream without a local field list.
@@ -758,7 +831,12 @@ func ValidateHostinfo(hi *tailcfg.Hostinfo) error {
 		}
 
 		if len(encoded) > MaxHostinfoSize {
-			return fmt.Errorf("%w: %d bytes, limit %d", ErrHostinfoTooLarge, len(encoded), MaxHostinfoSize)
+			return fmt.Errorf(
+				"%w: %d bytes, limit %d",
+				ErrHostinfoTooLarge,
+				len(encoded),
+				MaxHostinfoSize,
+			)
 		}
 	}
 
@@ -775,38 +853,22 @@ func (node *Node) PeerChangeFromMapRequest(req tailcfg.MapRequest) tailcfg.PeerC
 		NodeID: tailcfg.NodeID(node.ID), //nolint:gosec // NodeID is bounded
 	}
 
-	if node.NodeKey.String() != req.NodeKey.String() {
-		ret.Key = &req.NodeKey
-	}
-
 	if node.DiscoKey.String() != req.DiscoKey.String() {
 		ret.DiscoKey = &req.DiscoKey
 	}
 
-	if node.Hostinfo != nil &&
-		node.Hostinfo.NetInfo != nil &&
-		req.Hostinfo != nil &&
-		req.Hostinfo.NetInfo != nil &&
-		node.Hostinfo.NetInfo.PreferredDERP != req.Hostinfo.NetInfo.PreferredDERP {
-		ret.DERPRegion = req.Hostinfo.NetInfo.PreferredDERP
-	}
-
 	if req.Hostinfo != nil && req.Hostinfo.NetInfo != nil {
-		// If there is no stored Hostinfo or NetInfo, use
-		// the new PreferredDERP.
-		if node.Hostinfo == nil {
-			ret.DERPRegion = req.Hostinfo.NetInfo.PreferredDERP
-		} else if node.Hostinfo.NetInfo == nil {
-			ret.DERPRegion = req.Hostinfo.NetInfo.PreferredDERP
-		} else if node.Hostinfo.NetInfo.PreferredDERP != req.Hostinfo.NetInfo.PreferredDERP {
-			// If there is a PreferredDERP check if it has changed.
+		// Use the new PreferredDERP when there is no stored Hostinfo or
+		// NetInfo, or when the stored PreferredDERP has changed.
+		if node.Hostinfo == nil || node.Hostinfo.NetInfo == nil ||
+			node.Hostinfo.NetInfo.PreferredDERP != req.Hostinfo.NetInfo.PreferredDERP {
 			ret.DERPRegion = req.Hostinfo.NetInfo.PreferredDERP
 		}
 	}
 
 	// Compare endpoints using order-independent comparison
 	if EndpointsChanged(node.Endpoints, req.Endpoints) {
-		ret.Endpoints = req.Endpoints
+		ret.Endpoints = slices.Clone(req.Endpoints)
 	}
 
 	now := time.Now()
@@ -818,44 +880,12 @@ func (node *Node) PeerChangeFromMapRequest(req tailcfg.MapRequest) tailcfg.PeerC
 // EndpointsChanged compares two endpoint slices and returns true if they differ.
 // The comparison is order-independent - endpoints are sorted before comparison.
 func EndpointsChanged(oldEndpoints, newEndpoints []netip.AddrPort) bool {
-	if len(oldEndpoints) != len(newEndpoints) {
-		return true
-	}
-
-	if len(oldEndpoints) == 0 {
-		return false
-	}
-
-	// Make copies to avoid modifying the original slices
-	oldCopy := slices.Clone(oldEndpoints)
-	newCopy := slices.Clone(newEndpoints)
-
-	// Sort both slices to enable order-independent comparison
-	slices.SortFunc(oldCopy, netip.AddrPort.Compare)
-	slices.SortFunc(newCopy, netip.AddrPort.Compare)
-
-	return !slices.Equal(oldCopy, newCopy)
-}
-
-func (node *Node) RegisterMethodToV1Enum() v1.RegisterMethod {
-	switch node.RegisterMethod {
-	case "authkey":
-		return v1.RegisterMethod_REGISTER_METHOD_AUTH_KEY
-	case "oidc":
-		return v1.RegisterMethod_REGISTER_METHOD_OIDC
-	case "cli":
-		return v1.RegisterMethod_REGISTER_METHOD_CLI
-	default:
-		return v1.RegisterMethod_REGISTER_METHOD_UNSPECIFIED
-	}
+	return !equalUnordered(oldEndpoints, newEndpoints, netip.AddrPort.Compare)
 }
 
 // ApplyPeerChange takes a [tailcfg.PeerChange] struct and updates the node.
+// Key is ignored: only registration rotates the node key.
 func (node *Node) ApplyPeerChange(change *tailcfg.PeerChange) {
-	if change.Key != nil {
-		node.NodeKey = *change.Key
-	}
-
 	if change.DiscoKey != nil {
 		node.DiscoKey = *change.DiscoKey
 	}
@@ -932,10 +962,22 @@ func (node *Node) DebugString() string {
 		fmt.Fprintf(&sb, "\tTagged: %v\n", node.Tags)
 
 		if node.User != nil {
-			fmt.Fprintf(&sb, "\tCreated by: %s (%d, %q)\n", node.User.Display(), node.User.ID, node.User.Username())
+			fmt.Fprintf(
+				&sb,
+				"\tCreated by: %s (%d, %q)\n",
+				node.User.Display(),
+				node.User.ID,
+				node.User.Username(),
+			)
 		}
 	} else if node.User != nil {
-		fmt.Fprintf(&sb, "\tUser-owned: %s (%d, %q)\n", node.User.Display(), node.User.ID, node.User.Username())
+		fmt.Fprintf(
+			&sb,
+			"\tUser-owned: %s (%d, %q)\n",
+			node.User.Display(),
+			node.User.ID,
+			node.User.Username(),
+		)
 	} else {
 		fmt.Fprintf(&sb, "\tOrphaned: no user or tags\n")
 	}
@@ -959,6 +1001,51 @@ func (nv NodeView) MarshalZerologObject(e *zerolog.Event) {
 
 	nv.ж.MarshalZerologObject(e)
 }
+
+// CertDomain returns the name the node may get a TLS certificate for with
+// `tailscale cert`: its MagicDNS name without the trailing dot, exactly as
+// the client matches it against its own name.
+func (nv NodeView) CertDomain(cfg *Config) (string, bool) {
+	// A device that waits for approval is not part of the tailnet, and a
+	// certificate would outlive the wait.
+	if !nv.Valid() || !nv.Approved() || !cfg.DNSConfig.Certificates.Enabled {
+		return "", false
+	}
+
+	fqdn, err := nv.GetFQDN(cfg.DNSConfig.BaseDomain)
+	if err != nil {
+		return "", false
+	}
+
+	domain := strings.TrimSuffix(fqdn, ".")
+
+	// Names from before renames were lowercased can differ from another
+	// node's name by case only, while the challenge record cannot.
+	if domain != strings.ToLower(domain) || len(ACMEChallengePrefix+domain) > 253 {
+		return "", false
+	}
+
+	// A node names itself through its hostname, so it must not get a
+	// certificate for a name the operator gave to a service. A wildcard
+	// order shares its challenge record with the bare name, so names
+	// below the node's are covered too.
+	if cfg.extraRecordAt(domain, true) {
+		return "", false
+	}
+
+	// A node may publish only its own name's challenge, which keeps it from
+	// other names' certificates only where the provider answers each name's
+	// challenge apart.
+	if iso, ok := cfg.DNSProvider().(hsdns.Isolator); ok && !iso.Isolates(domain) {
+		return "", false
+	}
+
+	return domain, true
+}
+
+// ACMEChallengePrefix is prepended to a certificate name to form the TXT
+// record name of its ACME DNS-01 challenge.
+const ACMEChallengePrefix = "_acme-challenge."
 
 // Owner returns the owner for display purposes.
 // For tagged nodes, returns [TaggedDevices]. For user-owned nodes, returns the user.
@@ -1000,12 +1087,13 @@ func (nv NodeView) CanAccess(matchers []matcher.Match, node2 NodeView) bool {
 	return nv.ж.CanAccess(matchers, node2.ж)
 }
 
-// CanAccessWithRoutes is [NodeView.CanAccess] with precomputed route data, used
+// CanAccessWithRoutes is [NodeView.CanAccess] with precomputed route ranges, used
 // by the peer-map build to avoid recomputing each node's routes per pair.
+// Callers must pass sorted, disjoint ranges, as returned by [RouteRanges].
 func (nv NodeView) CanAccessWithRoutes(
 	matchers []matcher.Match,
 	node2 NodeView,
-	srcRoutes, dstRoutes []netip.Prefix,
+	srcRoutes, dstRoutes []netipx.IPRange,
 	dstIsExit bool,
 ) bool {
 	if !nv.Valid() || !node2.Valid() {
@@ -1023,12 +1111,26 @@ func (nv NodeView) CanAccessRoute(matchers []matcher.Match, route netip.Prefix) 
 	return nv.ж.CanAccessRoute(matchers, route)
 }
 
-func (nv NodeView) AnnouncedRoutes() []netip.Prefix {
+// CanAccessRoutes is [Node.CanAccessRoutes] for a node view.
+func (nv NodeView) CanAccessRoutes(
+	matchers []matcher.Match,
+	routes []netip.Prefix,
+) []netip.Prefix {
 	if !nv.Valid() {
 		return nil
 	}
 
-	return nv.ж.AnnouncedRoutes()
+	return nv.ж.CanAccessRoutes(matchers, routes)
+}
+
+// AnnouncedRoutes is [Node.AnnouncedRoutes] as a read-only view: the slice
+// belongs to the shared NodeStore snapshot.
+func (nv NodeView) AnnouncedRoutes() views.Slice[netip.Prefix] {
+	if !nv.Valid() {
+		return views.Slice[netip.Prefix]{}
+	}
+
+	return views.SliceOf(nv.ж.AnnouncedRoutes())
 }
 
 func (nv NodeView) SubnetRoutes() []netip.Prefix {
@@ -1071,6 +1173,16 @@ func (nv NodeView) RequestTagsSlice() views.Slice[string] {
 	return nv.Hostinfo().RequestTags()
 }
 
+// StringID returns the node's id as a decimal string, the form the HTTP APIs
+// render it as.
+func (nv NodeView) StringID() string {
+	if !nv.Valid() {
+		return ""
+	}
+
+	return nv.ID().String()
+}
+
 // IsTagged reports if a device is tagged
 // and therefore should not be treated as a
 // user owned device.
@@ -1086,16 +1198,31 @@ func (nv NodeView) IsTagged() bool {
 
 // ClaimableBy reports whether a login by userID takes this tagged node back
 // as that user's device, rather than adding a device beside it: userID owns
-// or created the key it joined with. Tagging clears a node's user, so a node
-// that joined by login records no former owner and nobody claims it.
+// the key it joined with, or made it when tags owned the key from the start.
+// Tagging clears a node's user, so a node that joined by login records no
+// former owner and nobody claims it.
 func (nv NodeView) ClaimableBy(userID UserID) bool {
 	if !nv.IsTagged() || nv.RegisterMethod() != util.RegisterMethodAuthKey {
 		return false
 	}
 
 	k := nv.AuthKey()
+	if !k.Valid() {
+		return false
+	}
 
-	return k.Valid() && k.UserID().Valid() && UserID(k.UserID().Get()) == userID
+	// A key with an owner speaks for its owner only, whoever made it: the
+	// legacy APIs name the maker of a tagged key here, and a user's key made
+	// by another user's API key must not let that user take the owner's node.
+	if k.UserID().Valid() {
+		return UserID(k.UserID().Get()) == userID
+	}
+
+	// A key that tags owned from the start, as /api/headscale/v0 makes it,
+	// records its maker apart. A user's key whose owner was deleted has no
+	// tags, and nobody claims its node.
+	return k.Tags().Len() > 0 && k.CreatedByUserID().Valid() &&
+		UserID(k.CreatedByUserID().Get()) == userID
 }
 
 // IsExpired returns whether the node registration has expired.
@@ -1114,6 +1241,76 @@ func (nv NodeView) IsExpiredAt(now time.Time) bool {
 	}
 
 	return nv.ж.IsExpiredAt(now)
+}
+
+// KeyExpiry is the expiry clients are sent: none while expiry is disabled,
+// whatever time is kept for when it is enabled again.
+func (nv NodeView) KeyExpiry() (time.Time, bool) {
+	if !nv.Valid() || nv.KeyExpiryDisabled() {
+		return time.Time{}, false
+	}
+
+	return nv.Expiry().GetOk()
+}
+
+// Revision is a short opaque text that changes when what an admin decides
+// about the node changes: its owner, tags, approved routes, name or key
+// expiry. Nothing the node reports, nor its online state, moves it, so a
+// write guarded by it fails only on a real conflict. It is computed, never
+// stored; the expiry is [NodeView.KeyExpiry], what clients are sent.
+func (nv NodeView) Revision() string {
+	if !nv.Valid() {
+		return ""
+	}
+
+	h := sha256.New()
+	field := func(s string) {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(s)))
+		h.Write([]byte(s))
+	}
+
+	if uid := nv.UserID(); uid.Valid() && !nv.IsTagged() {
+		field(strconv.FormatUint(uint64(uid.Get()), util.Base10))
+	} else {
+		field("")
+	}
+
+	tags := nv.Tags().AsSlice()
+	slices.Sort(tags)
+	field(strings.Join(tags, ","))
+
+	routes := nv.ApprovedRoutes().AsSlice()
+	slices.SortFunc(routes, netip.Prefix.Compare)
+
+	rs := make([]string, len(routes))
+	for i, r := range routes {
+		rs[i] = r.String()
+	}
+
+	field(strings.Join(rs, ","))
+	field(nv.GivenName())
+
+	// PostgreSQL keeps microseconds; a finer time would not survive a
+	// restart, and the revision with it.
+	if exp, ok := nv.KeyExpiry(); ok {
+		exp = exp.Truncate(time.Microsecond)
+		field(
+			strconv.FormatInt(
+				exp.Unix(),
+				util.Base10,
+			) + "." + strconv.Itoa(
+				exp.Nanosecond(),
+			),
+		)
+	} else {
+		field("")
+	}
+
+	// The switch is shown even with no time stored.
+	field(strconv.FormatBool(nv.KeyExpiryDisabled()))
+	field(strconv.FormatBool(nv.Approved()))
+
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 // Online reports the node's last known connectivity.
@@ -1166,6 +1363,14 @@ func (nv NodeView) ExitRoutes() []netip.Prefix {
 	return nv.ж.ExitRoutes()
 }
 
+func (nv NodeView) OfferedExitRoutes() []netip.Prefix {
+	if !nv.Valid() {
+		return nil
+	}
+
+	return nv.ж.OfferedExitRoutes()
+}
+
 func (nv NodeView) IsExitNode() bool {
 	if !nv.Valid() {
 		return false
@@ -1181,15 +1386,6 @@ func (nv NodeView) RequestTags() []string {
 	}
 
 	return nv.Hostinfo().RequestTags().AsSlice()
-}
-
-// Proto converts the [NodeView] to a protobuf representation.
-func (nv NodeView) Proto() *v1.Node {
-	if !nv.Valid() {
-		return nil
-	}
-
-	return nv.ж.Proto()
 }
 
 // HasIP reports if a node has a given IP address.
@@ -1259,35 +1455,17 @@ func (nv NodeView) IPsAsString() []string {
 	return nv.ж.IPsAsString()
 }
 
-// HasNetworkChanges checks if the node has network-related changes.
-// Returns true if IPs, announced routes, or approved routes changed.
-// This is primarily used for policy cache invalidation. Route slices
-// are compared order-insensitively since clients may re-advertise the
-// same routes in a different order.
-func (nv NodeView) HasNetworkChanges(other NodeView) bool {
-	if !slices.Equal(nv.IPs(), other.IPs()) {
-		return true
-	}
-
-	if !equalPrefixesUnordered(nv.AnnouncedRoutes(), other.AnnouncedRoutes()) {
-		return true
-	}
-
-	if !equalPrefixesUnordered(nv.SubnetRoutes(), other.SubnetRoutes()) {
-		return true
-	}
-
-	if !equalPrefixesUnordered(nv.ExitRoutes(), other.ExitRoutes()) {
-		return true
-	}
-
-	return false
-}
-
 // equalPrefixesUnordered reports whether a and b contain the same
 // prefixes, order-independent. Inputs are cloned before sorting so
 // callers' slices are not mutated.
 func equalPrefixesUnordered(a, b []netip.Prefix) bool {
+	return equalUnordered(a, b, netip.Prefix.Compare)
+}
+
+// equalUnordered reports whether a and b contain the same elements,
+// order-independent. Inputs are cloned before sorting so callers'
+// slices are not mutated.
+func equalUnordered[E comparable](a, b []E, cmp func(E, E) int) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -1295,10 +1473,17 @@ func equalPrefixesUnordered(a, b []netip.Prefix) bool {
 	ac := slices.Clone(a)
 	bc := slices.Clone(b)
 
-	slices.SortFunc(ac, netip.Prefix.Compare)
-	slices.SortFunc(bc, netip.Prefix.Compare)
+	slices.SortFunc(ac, cmp)
+	slices.SortFunc(bc, cmp)
 
 	return slices.Equal(ac, bc)
+}
+
+// Unchanged snapshots share immutable slices, so pointer equality avoids a scan.
+func sameSlice[E comparable](a, b []E) bool {
+	aView, bView := views.SliceOf(a), views.SliceOf(b)
+
+	return aView.MapKey() == bView.MapKey() || views.SliceEqual(aView, bView)
 }
 
 // HasPolicyChange reports whether the node has changes that affect
@@ -1307,7 +1492,7 @@ func equalPrefixesUnordered(a, b []netip.Prefix) bool {
 // and enabled exit routes because autogroup:internet and exit-node
 // reduction depend on which exit nodes are advertised-and-approved.
 func (nv NodeView) HasPolicyChange(other NodeView) bool {
-	if nv.TypedUserID() != other.TypedUserID() {
+	if nv.Approved() != other.Approved() || nv.TypedUserID() != other.TypedUserID() {
 		return true
 	}
 
@@ -1324,6 +1509,11 @@ func (nv NodeView) HasPolicyChange(other NodeView) bool {
 
 	if !slices.Equal(nv.IPs(), other.IPs()) {
 		return true
+	}
+
+	if sameSlice(nv.ж.AnnouncedRoutes(), other.ж.AnnouncedRoutes()) &&
+		sameSlice(nv.ж.ApprovedRoutes, other.ж.ApprovedRoutes) {
+		return false
 	}
 
 	if !equalPrefixesUnordered(nv.SubnetRoutes(), other.SubnetRoutes()) {
@@ -1354,7 +1544,7 @@ func (nv NodeView) TailNode(
 		return nil, ErrInvalidNodeView
 	}
 
-	hostname, err := nv.GetFQDN(cfg.BaseDomain)
+	hostname, err := nv.GetFQDN(cfg.DNSConfig.BaseDomain)
 	if err != nil {
 		return nil, err
 	}
@@ -1364,10 +1554,7 @@ func (nv NodeView) TailNode(
 		derp = nv.Hostinfo().NetInfo().PreferredDERP()
 	}
 
-	var keyExpiry time.Time
-	if nv.Expiry().Valid() {
-		keyExpiry = nv.Expiry().Get()
-	}
+	keyExpiry, _ := nv.KeyExpiry()
 
 	// Fail here, where the mapper drops just this peer, rather than in
 	// json.Marshal, which fails the whole response.
@@ -1382,7 +1569,7 @@ func (nv NodeView) TailNode(
 	// subnet routes -- even IPv4 ones -- survive: routes belong to
 	// the routing layer, not the node's identity. Mirrors the SaaS
 	// captures in testdata/nodeattrs_results/nodeattrs-attr-c1{5,6}-disable-ipv4*.
-	_, ipv4Disabled := selfPolicyCaps[nodeAttrDisableIPv4]
+	_, ipv4Disabled := selfPolicyCaps[NodeAttrDisableIPv4]
 
 	addresses := nv.Prefixes()
 	if ipv4Disabled {
@@ -1391,8 +1578,13 @@ func (nv NodeView) TailNode(
 
 	// routeFunc returns ALL routes (subnet + exit) for this node.
 	allRoutes := primaryRouteFunc(nv.ID())
-	allowedIPs := slices.Concat(addresses, allRoutes)
-	slices.SortFunc(allowedIPs, netip.Prefix.Compare)
+
+	// Own addresses lead, as on SaaS: `tailscale whois` prints AllowedIPs[2:]
+	// as the peer's routes.
+	allowedIPs := slices.Concat(
+		addresses,
+		slices.SortedFunc(slices.Values(allRoutes), netip.Prefix.Compare),
+	)
 
 	// PrimaryRoutes only includes non-exit subnet routes for HA tracking.
 	var primaryRoutes []netip.Prefix
@@ -1406,14 +1598,25 @@ func (nv NodeView) TailNode(
 	// Baseline caps every node receives, regardless of policy. Mirrors
 	// what Tailscale SaaS emits for a default tailnet.
 	// cfg.Taildrop.Enabled gates CapabilityFileSharing.
+	// cfg.DNSConfig.Certificates.Enabled gates HTTPS, without which
+	// `tailscale serve` refuses to serve HTTPS.
 	capMap := tailcfg.NodeCapMap{
-		nodecap.Admin:                   []tailcfg.RawMessage{},
 		nodecap.SSH:                     []tailcfg.RawMessage{},
 		nodecap.SSHEnvironmentVariables: []tailcfg.RawMessage{},
 	}
 
+	// Headscale has no user roles, so every user counts as an admin. A tagged
+	// node has no user to hold the role, and SaaS does not stamp it either.
+	if !nv.IsTagged() {
+		capMap[nodecap.Admin] = []tailcfg.RawMessage{}
+	}
+
 	if cfg.Taildrop.Enabled {
-		capMap[tailcfg.CapabilityFileSharing] = []tailcfg.RawMessage{}
+		capMap[nodecap.FileSharing] = []tailcfg.RawMessage{}
+	}
+
+	if _, ok := nv.CertDomain(cfg); ok {
+		capMap[nodecap.HTTPS] = []tailcfg.RawMessage{}
 	}
 
 	// default-auto-update is always emitted; the value is a JSON bool
@@ -1426,7 +1629,7 @@ func (nv NodeView) TailNode(
 		autoUpdateVal = tailcfg.RawMessage("true")
 	}
 
-	capMap[tailcfg.NodeAttrDefaultAutoUpdate] = []tailcfg.RawMessage{autoUpdateVal}
+	capMap[nodecap.DefaultAutoUpdate] = []tailcfg.RawMessage{autoUpdateVal}
 
 	// Policy nodeAttrs overlay the baseline on the self view. Peers
 	// pass nil; their CapMap is replaced downstream by [policyv2.PeerCapMap].
@@ -1445,7 +1648,6 @@ func (nv NodeView) TailNode(
 		Key:       nv.NodeKey(),
 		KeyExpiry: keyExpiry,
 
-		Machine:       nv.MachineKey(),
 		DiscoKey:      nv.DiscoKey(),
 		Addresses:     addresses,
 		PrimaryRoutes: primaryRoutes,
@@ -1459,17 +1661,61 @@ func (nv NodeView) TailNode(
 
 		Tags: nv.Tags().AsSlice(),
 
-		MachineAuthorized: !nv.IsExpired(),
-		Expired:           nv.IsExpired(),
+		Expired: nv.IsExpired(),
 	}
 
-	// Set LastSeen only for offline nodes to avoid confusing Tailscale clients
-	// during rapid reconnection cycles. Online nodes should not have LastSeen set
-	// as this can make clients interpret them as "not online" despite Online=true.
+	// Only an offline entry has LastSeen, as on Tailscale SaaS. An online peer
+	// can still show one on a client, which keeps it through an online patch.
 	if nv.LastSeen().Valid() && nv.IsOnline().Valid() && !nv.IsOnline().Get() {
 		lastSeen := nv.LastSeen().Get()
 		tNode.LastSeen = &lastSeen
 	}
 
 	return &tNode, nil
+}
+
+// SelfHostinfo is the part of a node's reported Hostinfo that its own map
+// entry carries, as on Tailscale SaaS.
+func SelfHostinfo(hi tailcfg.HostinfoView) tailcfg.HostinfoView {
+	if !hi.Valid() {
+		return hi
+	}
+
+	return (&tailcfg.Hostinfo{
+		Hostname:    hi.Hostname(),
+		RequestTags: hi.RequestTags().AsSlice(),
+		RoutableIPs: hi.RoutableIPs().AsSlice(),
+		Services:    hi.Services().AsSlice(),
+	}).View()
+}
+
+// PeerHostinfo is the part of a node's reported Hostinfo that its peers are
+// sent, as on Tailscale SaaS. Clients find a peer's DNS proxy by its
+// capability version, so the service announcing it is left out. Empty
+// fields stay nil, so two results compare equal by content.
+func PeerHostinfo(hi tailcfg.HostinfoView) tailcfg.HostinfoView {
+	if !hi.Valid() {
+		return hi
+	}
+
+	out := &tailcfg.Hostinfo{
+		Hostname: hi.Hostname(),
+		OS:       hi.OS(),
+	}
+
+	for _, s := range hi.Services().All() {
+		if s.Proto != tailcfg.PeerAPIDNS {
+			out.Services = append(out.Services, s)
+		}
+	}
+
+	if hi.SSH_HostKeys().Len() > 0 {
+		out.SSH_HostKeys = hi.SSH_HostKeys().AsSlice()
+	}
+
+	if hi.AppConnector().EqualBool(true) {
+		out.AppConnector = opt.NewBool(true)
+	}
+
+	return out.View()
 }

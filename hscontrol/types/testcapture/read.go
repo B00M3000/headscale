@@ -1,12 +1,14 @@
 package testcapture
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
-	"github.com/tailscale/hujson"
+	"github.com/juanfont/headscale/hscontrol/util"
 )
 
 // ErrUnsupportedSchemaVersion is returned by [Read] when a capture
@@ -22,41 +24,43 @@ var ErrUnsupportedSchemaVersion = errors.New("testcapture: unsupported schema ve
 // The returned [Capture]'s [Capture.CapturedAt] is the value recorded in the file
 // (not "now").
 func Read(path string) (*Capture, error) {
-	data, err := os.ReadFile(path)
+	c, err := readCapture(path)
 	if err != nil {
-		return nil, fmt.Errorf("testcapture: read %s: %w", path, err)
-	}
-
-	var c Capture
-
-	err = unmarshalHuJSON(data, &c)
-	if err != nil {
-		return nil, fmt.Errorf("testcapture: %s: %w", path, err)
+		return nil, fmt.Errorf("testcapture: %w", err)
 	}
 
 	if c.SchemaVersion > SchemaVersion {
-		return nil, fmt.Errorf("%w: %s has version %d, binary supports %d",
-			ErrUnsupportedSchemaVersion, path, c.SchemaVersion, SchemaVersion)
+		return nil, fmt.Errorf(
+			"%w: %s has version %d, binary supports %d",
+			ErrUnsupportedSchemaVersion,
+			path,
+			c.SchemaVersion,
+			SchemaVersion,
+		)
 	}
 
 	return &c, nil
 }
 
-// unmarshalHuJSON parses HuJSON bytes (JSON with comments / trailing
-// commas) into v. Comments are stripped via [hujson.Value.Standardize] before
-// [json.Unmarshal] is called.
-func unmarshalHuJSON(data []byte, v any) error {
-	ast, err := hujson.Parse(data)
+// Write emits a line-comment header followed by JSON. Avoid building a
+// HuJSON syntax tree for every node and step in those captures.
+func readCapture(path string) (Capture, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("hujson parse: %w", err)
+		return Capture{}, err
 	}
 
-	ast.Standardize()
+	if filepath.Ext(path) == ".hujson" {
+		body := data
+		for bytes.HasPrefix(body, []byte("//")) {
+			_, body, _ = bytes.Cut(body, []byte("\n"))
+		}
 
-	err = json.Unmarshal(ast.Pack(), v)
-	if err != nil {
-		return fmt.Errorf("json unmarshal: %w", err)
+		var c Capture
+		if json.Unmarshal(body, &c) == nil {
+			return c, nil
+		}
 	}
 
-	return nil
+	return util.UnmarshalByExt[Capture](path, data)
 }

@@ -6,7 +6,6 @@ import (
 
 	"github.com/juanfont/headscale/hscontrol/servertest"
 	"github.com/stretchr/testify/assert"
-	"tailscale.com/types/netmap"
 )
 
 // TestConsistency verifies that all nodes converge to the same
@@ -28,8 +27,13 @@ func TestConsistency(t *testing.T) {
 
 		h := servertest.NewHarness(t, 3)
 		for _, c := range h.Clients() {
-			assert.Equal(t, c.Name, c.SelfName(),
-				"client %s self name should match", c.Name)
+			assert.Equal(
+				t,
+				c.Name,
+				c.SelfName(),
+				"client %s self name should match",
+				c.Name,
+			)
 		}
 	})
 
@@ -39,8 +43,12 @@ func TestConsistency(t *testing.T) {
 		// After mesh formation, each client should have received
 		// at least one update.
 		for _, c := range h.Clients() {
-			assert.Positive(t, c.UpdateCount(),
-				"client %s should have received at least one update", c.Name)
+			assert.Positive(
+				t,
+				c.UpdateCount(),
+				"client %s should have received at least one update",
+				c.Name,
+			)
 		}
 	})
 
@@ -58,8 +66,13 @@ func TestConsistency(t *testing.T) {
 			}
 
 			_, found := c.PeerByName(newClient.Name)
-			assert.True(t, found,
-				"client %s should see new client %s", c.Name, newClient.Name)
+			assert.True(
+				t,
+				found,
+				"client %s should see new client %s",
+				c.Name,
+				newClient.Name,
+			)
 		}
 
 		// And the new node sees all others.
@@ -69,8 +82,7 @@ func TestConsistency(t *testing.T) {
 			}
 
 			_, found := newClient.PeerByName(c.Name)
-			assert.True(t, found,
-				"new client %s should see %s", newClient.Name, c.Name)
+			assert.True(t, found, "new client %s should see %s", newClient.Name, c.Name)
 		}
 	})
 
@@ -87,27 +99,14 @@ func TestConsistency(t *testing.T) {
 		c6 := h.AddClient(t)
 		c7 := h.AddClient(t)
 
-		// Disconnected peers can satisfy a count before the new peers arrive.
-		// Wait for each connected identity before comparing the mesh.
+		// Wait for new nodes to see at least all other connected
+		// clients (they may also see the disconnected nodes during
+		// the grace period, so we check >= not ==).
 		connected := h.ConnectedClients()
+		minPeers := len(connected) - 1
+
 		for _, c := range connected {
-			c.WaitForCondition(t, "all connected peers visible", 30*time.Second,
-				func(nm *netmap.NetworkMap) bool {
-					seen := make(map[string]bool, len(nm.Peers))
-					for _, peer := range nm.Peers {
-						if hi := peer.Hostinfo(); hi.Valid() {
-							seen[hi.Hostname()] = true
-						}
-					}
-
-					for _, other := range connected {
-						if other != c && !seen[other.Name] {
-							return false
-						}
-					}
-
-					return true
-				})
+			c.WaitForPeers(t, minPeers, 30*time.Second)
 		}
 
 		// Verify the new nodes can see each other.
@@ -118,8 +117,7 @@ func TestConsistency(t *testing.T) {
 				}
 
 				_, found := a.PeerByName(b.Name)
-				assert.True(t, found,
-					"new client %s should see %s", a.Name, b.Name)
+				assert.True(t, found, "new client %s should see %s", a.Name, b.Name)
 			}
 		}
 

@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/juanfont/headscale/integration/dsic"
 	"github.com/juanfont/headscale/integration/hsic"
 	"github.com/juanfont/headscale/integration/integrationutil"
@@ -17,14 +16,14 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/util/rands"
 )
 
 func TestDERPVerifyEndpoint(t *testing.T) {
 	IntegrationSkip(t)
 
 	// Generate random hostname for the headscale instance
-	hash, err := util.GenerateRandomStringDNSSafe(6)
-	require.NoError(t, err)
+	hash := rands.HexString(6)
 
 	testName := "derpverify"
 	hostname := fmt.Sprintf("hs-%s-%s", testName, hash)
@@ -32,7 +31,9 @@ func TestDERPVerifyEndpoint(t *testing.T) {
 	headscalePort := 8080
 
 	// Create cert for headscale
-	caHeadscale, certHeadscale, keyHeadscale, err := integrationutil.CreateCertificate(hostname)
+	caHeadscale, certHeadscale, keyHeadscale, err := integrationutil.CreateCertificate(
+		hostname,
+	)
 	require.NoError(t, err)
 
 	spec := ScenarioSpec{
@@ -45,13 +46,20 @@ func TestDERPVerifyEndpoint(t *testing.T) {
 	require.NoError(t, err)
 	defer scenario.ShutdownAssertNoPanics(t)
 
-	derper, err := scenario.CreateDERPServer("head",
+	derper, err := scenario.CreateDERPServer(
+		"head",
 		dsic.WithCACert(caHeadscale),
-		dsic.WithVerifyClientURL(fmt.Sprintf("https://%s/verify", net.JoinHostPort(hostname, strconv.Itoa(headscalePort)))),
+		dsic.WithVerifyClientURL(
+			fmt.Sprintf(
+				"https://%s/verify",
+				net.JoinHostPort(hostname, strconv.Itoa(headscalePort)),
+			),
+		),
 	)
 	require.NoError(t, err)
 
 	derpRegion := tailcfg.DERPRegion{
+		RegionID:   900,
 		RegionCode: "test-derpverify",
 		RegionName: "TestDerpVerify",
 		Nodes: []*tailcfg.DERPNode{
@@ -80,11 +88,13 @@ func TestDERPVerifyEndpoint(t *testing.T) {
 	// tailscale clients trust it. [hsic.WithCustomTLS] and [hsic.WithDERPConfig]
 	// configure headscale to use the external DERP server created
 	// above instead of the default embedded one.
-	err = scenario.CreateHeadscaleEnv([]tsic.Option{tsic.WithCACert(derper.GetCert())},
+	err = scenario.CreateHeadscaleEnv(
+		[]tsic.Option{tsic.WithCACert(derper.GetCert())},
 		hsic.WithHostname(hostname),
 		hsic.WithPort(headscalePort),
 		hsic.WithCustomTLS(caHeadscale, certHeadscale, keyHeadscale),
-		hsic.WithDERPConfig(derpMap))
+		hsic.WithDERPConfig(derpMap),
+	)
 	requireNoErrHeadscaleEnv(t, err)
 
 	allClients, err := scenario.ListTailscaleClients()
@@ -108,9 +118,14 @@ func DERPVerify(
 ) {
 	t.Helper()
 
-	c := derphttp.NewRegionClient(nodeKey, t.Logf, netmon.NewStatic(), func() *tailcfg.DERPRegion {
-		return &region
-	})
+	c := derphttp.NewRegionClient(
+		nodeKey,
+		t.Logf,
+		netmon.NewStatic(),
+		func() *tailcfg.DERPRegion {
+			return &region
+		},
+	)
 	defer c.Close()
 
 	var result error
@@ -127,8 +142,15 @@ func DERPVerify(
 	}
 
 	if expectSuccess && result != nil {
-		t.Fatalf("DERP verify failed unexpectedly for client %s. Expected success but got error: %v", nodeKey.Public(), result)
+		t.Fatalf(
+			"DERP verify failed unexpectedly for client %s. Expected success but got error: %v",
+			nodeKey.Public(),
+			result,
+		)
 	} else if !expectSuccess && result == nil {
-		t.Fatalf("DERP verify succeeded unexpectedly for client %s. Expected failure but it succeeded.", nodeKey.Public())
+		t.Fatalf(
+			"DERP verify succeeded unexpectedly for client %s. Expected failure but it succeeded.",
+			nodeKey.Public(),
+		)
 	}
 }

@@ -1,6 +1,9 @@
 package templates
 
 import (
+	"cmp"
+	"strings"
+
 	"github.com/chasefleming/elem-go"
 	"github.com/chasefleming/elem-go/attrs"
 	"github.com/chasefleming/elem-go/styles"
@@ -13,6 +16,7 @@ import (
 // detail (hostname, OS, machine-key fingerprint) for the user to
 // recognise whether the device they are about to claim is in fact
 // theirs.
+// The form and user fields are also used for SSH check confirmations.
 type RegisterConfirmInfo struct {
 	// FormAction is the absolute or relative URL the confirm form
 	// POSTs to. Typically /register/confirm/{auth_id}.
@@ -26,8 +30,7 @@ type RegisterConfirmInfo struct {
 	// the cookie set by the OIDC callback before the POST is honoured.
 	CSRFToken string
 
-	// User is the OIDC-authenticated identity the device will be
-	// registered to if the user confirms.
+	// User is the OIDC-authenticated identity approving the request.
 	User string
 
 	// Hostname is the hostname the registering tailscaled instance
@@ -41,6 +44,12 @@ type RegisterConfirmInfo struct {
 	// MachineKey is the short fingerprint of the registering machine
 	// key. The full key is intentionally not shown.
 	MachineKey string
+
+	// ExistingNode is the stored node name, empty for a new device.
+	ExistingNode string
+
+	// Tags are the ownership tags requested by the registering client.
+	Tags []string
 }
 
 // RegisterConfirm renders an interstitial page that asks the
@@ -50,16 +59,83 @@ type RegisterConfirmInfo struct {
 // silently complete a phishing-style registration when the victim's
 // IdP allows silent SSO.
 func RegisterConfirm(info RegisterConfirmInfo) *elem.Element {
-	deviceList := deviceTable(
-		[4][2]string{
-			{"Hostname", info.Hostname},
-			{"OS", displayOrUnknown(info.OS)},
-			{"Machine key", info.MachineKey},
-			{"Registered to", info.User},
+	rows := []deviceRow{
+		{
+			"Hostname",
+			elem.Text(info.Hostname),
 		},
-	)
+		{
+			"OS",
+			elem.Text(cmp.Or(info.OS, "(unknown)")),
+		},
+		{
+			"Machine key",
+			Code(elem.Text(info.MachineKey)),
+		},
+		{
+			"Existing node",
+			elem.Text(cmp.Or(info.ExistingNode, "None, this is a new device")),
+		},
+	}
+	if len(info.Tags) > 0 {
+		rows = append(
+			rows,
+			deviceRow{"Registered to", elem.Text(strings.Join(info.Tags, ", "))},
+			deviceRow{"Approved by", elem.Text(info.User)},
+		)
+	} else {
+		rows = append(rows, deviceRow{"Registered to", elem.Text(info.User)})
+	}
 
-	form := elem.Form(
+	deviceList := deviceTable(rows)
+
+	return page(
+		"Headscale - Confirm node registration",
+		H2(elem.Text("Confirm node registration")),
+		P(elem.Text(
+			"A device is asking to be added to your tailnet. "+
+				"Please review the details below and confirm that this device is yours.",
+		)),
+		deviceList,
+		confirmForm(info, "Confirm registration"),
+		P(elem.Text(
+			"If you do not recognise this device, close this window. "+
+				"The registration request will expire automatically.",
+		)),
+	)
+}
+
+// SSHCheckConfirm asks the owner to approve the source and destination node pair.
+func SSHCheckConfirm(
+	info RegisterConfirmInfo,
+	source, destination string,
+) *elem.Element {
+	return page(
+		"Headscale - Confirm SSH session",
+		H2(elem.Text("Confirm SSH session")),
+		P(elem.Text(
+			"An SSH session is waiting for your approval. "+
+				"Review the source and destination nodes before continuing.",
+		)),
+		deviceTable([]deviceRow{
+			{"From", elem.Text(source)},
+			{"To", elem.Text(destination)},
+			{"Approved by", elem.Text(info.User)},
+		}),
+		P(elem.Text(
+			"Approval also allows new SSH sessions between these two nodes "+
+				"without asking again until the check period ends.",
+		)),
+		confirmForm(info, "Approve SSH session"),
+		P(elem.Text(
+			"If you do not recognise this request, close this window. "+
+				"The request will expire automatically.",
+		)),
+	)
+}
+
+func confirmForm(info RegisterConfirmInfo, buttonText string) *elem.Element {
+	return elem.Form(
 		attrs.Props{
 			attrs.Method: "POST",
 			attrs.Action: info.FormAction,
@@ -71,71 +147,53 @@ func RegisterConfirm(info RegisterConfirmInfo) *elem.Element {
 		}),
 		elem.Button(
 			attrs.Props{attrs.Type: "submit"},
-			elem.Text("Confirm registration"),
-		),
-	)
-
-	return HtmlStructure(
-		elem.Title(nil, elem.Text("Headscale - Confirm node registration")),
-		mdTypesetBody(
-			headscaleLogo(),
-			H2(elem.Text("Confirm node registration")),
-			P(elem.Text(
-				"A device is asking to be added to your tailnet. "+
-					"Please review the details below and confirm that this device is yours.",
-			)),
-			deviceList,
-			form,
-			P(elem.Text(
-				"If you do not recognise this device, close this window. "+
-					"The registration request will expire automatically.",
-			)),
-			pageFooter(),
+			elem.Text(buttonText),
 		),
 	)
 }
 
-func deviceTable(rows [4][2]string) *elem.Element {
+type deviceRow struct {
+	label string
+	value elem.Node
+}
+
+func deviceTable(rows []deviceRow) *elem.Element {
 	tableRows := make([]elem.Node, 0, len(rows))
 	for _, row := range rows {
-		val := elem.Node(elem.Text(row[1]))
-		if row[0] == "Machine key" {
-			val = Code(elem.Text(row[1]))
-		}
-
-		tableRows = append(tableRows, elem.Tr(nil,
-			elem.Td(attrs.Props{
-				attrs.Style: styles.Props{
-					styles.Padding:      "0.5rem 1rem 0.5rem 0",
-					styles.FontWeight:   "600",
-					styles.WhiteSpace:   "nowrap",
-					styles.Color:        "var(--md-default-fg-color--light)",
-					styles.BorderBottom: cssBorderHS,
-				}.ToInline(),
-			}, elem.Text(row[0])),
-			elem.Td(attrs.Props{
-				attrs.Style: styles.Props{
-					styles.Padding:      "0.5rem 0",
-					styles.BorderBottom: cssBorderHS,
-				}.ToInline(),
-			}, val),
+		tableRows = append(tableRows, elem.Tr(
+			nil,
+			elem.Td(
+				attrs.Props{
+					attrs.Style: styles.Props{
+						styles.Padding:      "0.5rem 1rem 0.5rem 0",
+						styles.FontWeight:   "600",
+						styles.WhiteSpace:   "nowrap",
+						styles.Color:        "var(--md-default-fg-color--light)",
+						styles.BorderBottom: cssBorderHS,
+					}.ToInline(),
+				},
+				elem.Text(row.label),
+			),
+			elem.Td(
+				attrs.Props{
+					attrs.Style: styles.Props{
+						styles.Padding:      "0.5rem 0",
+						styles.BorderBottom: cssBorderHS,
+					}.ToInline(),
+				},
+				row.value,
+			),
 		))
 	}
 
-	return elem.Table(attrs.Props{
-		attrs.Style: styles.Props{
-			styles.Width:          "100%",
-			styles.BorderCollapse: "collapse",
-			styles.MarginTop:      "1em",
-			styles.MarginBottom:   "1.5em",
-		}.ToInline(),
-	}, tableRows...)
-}
-
-func displayOrUnknown(s string) string {
-	if s == "" {
-		return "(unknown)"
-	}
-
-	return s
+	return elem.Table(
+		attrs.Props{
+			attrs.Style: styles.Props{
+				styles.Width:          "100%",
+				styles.BorderCollapse: "collapse",
+				styles.MarginTop:      "1em",
+				styles.MarginBottom:   "1.5em",
+			}.ToInline(),
+		},
+		tableRows...)
 }

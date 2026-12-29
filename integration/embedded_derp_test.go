@@ -125,8 +125,7 @@ func derpServerScenario(
 		// DERP clients expect the server on the standard HTTPS port.
 		hsic.WithPort(443),
 		hsic.WithConfigEnv(map[string]string{
-			"HEADSCALE_DERP_AUTO_UPDATE_ENABLED":   "true",
-			"HEADSCALE_DERP_UPDATE_FREQUENCY":      "10s",
+			"HEADSCALE_DERP_REFRESH_INTERVAL":      "10s",
 			"HEADSCALE_LISTEN_ADDR":                "0.0.0.0:443",
 			"HEADSCALE_DERP_SERVER_VERIFY_CLIENTS": "true",
 		}),
@@ -145,13 +144,28 @@ func derpServerScenario(
 	for _, client := range allClients {
 		assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 			status, err := client.Status()
-			assert.NoError(ct, err, "Failed to get status for client %s", client.Hostname())
+			assert.NoError(
+				ct,
+				err,
+				"Failed to get status for client %s",
+				client.Hostname(),
+			)
 
 			for _, health := range status.Health {
-				assert.NotContains(ct, health, "could not connect to any relay server",
-					"Client %s should be connected to DERP relay", client.Hostname())
-				assert.NotContains(ct, health, "could not connect to the 'Headscale Embedded DERP' relay server.",
-					"Client %s should be connected to Headscale Embedded DERP", client.Hostname())
+				assert.NotContains(
+					ct,
+					health,
+					"could not connect to any relay server",
+					"Client %s should be connected to DERP relay",
+					client.Hostname(),
+				)
+				assert.NotContains(
+					ct,
+					health,
+					"could not connect to the 'Headscale Embedded DERP' relay server.",
+					"Client %s should be connected to Headscale Embedded DERP",
+					client.Hostname(),
+				)
 			}
 		}, integrationutil.StatusReadyTimeout, 2*time.Second)
 	}
@@ -166,18 +180,37 @@ func derpServerScenario(
 	for _, client := range allClients {
 		assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 			status, err := client.Status()
-			assert.NoError(ct, err, "Failed to get status for client %s", client.Hostname())
+			assert.NoError(
+				ct,
+				err,
+				"Failed to get status for client %s",
+				client.Hostname(),
+			)
 
 			for _, health := range status.Health {
-				assert.NotContains(ct, health, "could not connect to any relay server",
-					"Client %s should be connected to DERP relay after first run", client.Hostname())
-				assert.NotContains(ct, health, "could not connect to the 'Headscale Embedded DERP' relay server.",
-					"Client %s should be connected to Headscale Embedded DERP after first run", client.Hostname())
+				assert.NotContains(
+					ct,
+					health,
+					"could not connect to any relay server",
+					"Client %s should be connected to DERP relay after first run",
+					client.Hostname(),
+				)
+				assert.NotContains(
+					ct,
+					health,
+					"could not connect to the 'Headscale Embedded DERP' relay server.",
+					"Client %s should be connected to Headscale Embedded DERP after first run",
+					client.Hostname(),
+				)
 			}
 		}, integrationutil.StatusReadyTimeout, 2*time.Second)
 	}
 
-	t.Logf("Run 1: %d successful pings out of %d", success, len(allClients)*len(allHostnames))
+	t.Logf(
+		"Run 1: %d successful pings out of %d",
+		success,
+		len(allClients)*len(allHostnames),
+	)
 
 	// Let the DERP updater run a couple of times to ensure it does not
 	// break the [tailcfg.DERPMap]. The updater runs on a 10s interval by default.
@@ -192,18 +225,37 @@ func derpServerScenario(
 	for _, client := range allClients {
 		assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 			status, err := client.Status()
-			assert.NoError(ct, err, "Failed to get status for client %s", client.Hostname())
+			assert.NoError(
+				ct,
+				err,
+				"Failed to get status for client %s",
+				client.Hostname(),
+			)
 
 			for _, health := range status.Health {
-				assert.NotContains(ct, health, "could not connect to any relay server",
-					"Client %s should be connected to DERP relay after second run", client.Hostname())
-				assert.NotContains(ct, health, "could not connect to the 'Headscale Embedded DERP' relay server.",
-					"Client %s should be connected to Headscale Embedded DERP after second run", client.Hostname())
+				assert.NotContains(
+					ct,
+					health,
+					"could not connect to any relay server",
+					"Client %s should be connected to DERP relay after second run",
+					client.Hostname(),
+				)
+				assert.NotContains(
+					ct,
+					health,
+					"could not connect to the 'Headscale Embedded DERP' relay server.",
+					"Client %s should be connected to Headscale Embedded DERP after second run",
+					client.Hostname(),
+				)
 			}
 		}, integrationutil.StatusReadyTimeout, 2*time.Second)
 	}
 
-	t.Logf("Run2: %d successful pings out of %d", success, len(allClients)*len(allHostnames))
+	t.Logf(
+		"Run2: %d successful pings out of %d",
+		success,
+		len(allClients)*len(allHostnames),
+	)
 
 	for _, check := range furtherAssertions {
 		check(scenario)

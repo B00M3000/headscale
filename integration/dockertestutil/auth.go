@@ -65,7 +65,8 @@ func RegistryAuth() (string, error) {
 		Password string `json:"password"`
 	}{Username: u, Password: p}
 
-	b, err := json.Marshal(auth) //nolint:gosec // G117: password field holds the Docker Hub token, intentional
+	//nolint:gosec // G117: password field holds the Docker Hub token, intentional
+	b, err := json.Marshal(auth)
 	if err != nil {
 		return "", fmt.Errorf("marshalling docker auth: %w", err)
 	}
@@ -86,10 +87,13 @@ func PullWithAuth(pool *dockertest.Pool, imageRef string) error {
 	_, err := backoff.Retry(
 		context.Background(),
 		func() (struct{}, error) {
-			err := pool.Client.PullImage(docker.PullImageOptions{
-				Repository: repo,
-				Tag:        tag,
-			}, auth)
+			err := pool.Client.PullImage(
+				docker.PullImageOptions{
+					Repository: repo,
+					Tag:        tag,
+				},
+				auth,
+			)
 			if err == nil {
 				return struct{}{}, nil
 			}
@@ -104,15 +108,20 @@ func PullWithAuth(pool *dockertest.Pool, imageRef string) error {
 		backoff.WithMaxElapsedTime(60*time.Second),
 	)
 	if err != nil {
-		return fmt.Errorf("pulling %s with auth (source=%s): %w", imageRef, AuthConfiguration().ServerAddress, err)
+		return fmt.Errorf(
+			"pulling %s with auth (source=%s): %w",
+			imageRef,
+			AuthConfiguration().ServerAddress,
+			err,
+		)
 	}
 
 	return nil
 }
 
 func splitImageRef(ref string) (string, string) {
-	if i := strings.LastIndex(ref, ":"); i >= 0 {
-		return ref[:i], ref[i+1:]
+	if before, after, ok := strings.CutLast(ref, ":"); ok {
+		return before, after
 	}
 
 	return ref, "latest"
@@ -162,10 +171,10 @@ func credentialsFromConfig() (string, string, bool) {
 		return "", "", false
 	}
 
-	parts := strings.SplitN(string(decoded), ":", 2)
-	if len(parts) != 2 {
+	user, pass, ok := strings.Cut(string(decoded), ":")
+	if !ok {
 		return "", "", false
 	}
 
-	return parts[0], parts[1], true
+	return user, pass, true
 }

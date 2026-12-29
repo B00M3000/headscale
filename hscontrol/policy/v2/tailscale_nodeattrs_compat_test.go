@@ -27,8 +27,8 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/views"
 )
 
@@ -36,9 +36,9 @@ import (
 // tool's anonymizer rewrites the SaaS users into.
 func nodeAttrsCompatUsers() types.Users {
 	return types.Users{
-		{Model: gorm.Model{ID: 1}, Name: "odin", Email: "odin@example.com"},
-		{Model: gorm.Model{ID: 2}, Name: "thor", Email: "thor@example.org"},
-		{Model: gorm.Model{ID: 3}, Name: "freya", Email: "freya@example.com"},
+		{ID: 1, Name: "odin", Email: "odin@example.com"},
+		{ID: 2, Name: "thor", Email: "thor@example.org"},
+		{ID: 3, Name: "freya", Email: "freya@example.com"},
 	}
 }
 
@@ -69,9 +69,17 @@ func buildNodeAttrsNodesFromCapture(
 			IPv6:      ptrAddr(nodeDef.IPv6),
 			Tags:      nodeDef.Tags,
 			Hostinfo: &tailcfg.Hostinfo{
-				RoutableIPs: parsePrefixes(t, nodeDef.Hostname+".RoutableIPs", nodeDef.RoutableIPs),
+				RoutableIPs: parsePrefixes(
+					t,
+					nodeDef.Hostname+".RoutableIPs",
+					nodeDef.RoutableIPs,
+				),
 			},
-			ApprovedRoutes: parsePrefixes(t, nodeDef.Hostname+".ApprovedRoutes", nodeDef.ApprovedRoutes),
+			ApprovedRoutes: parsePrefixes(
+				t,
+				nodeDef.Hostname+".ApprovedRoutes",
+				nodeDef.ApprovedRoutes,
+			),
 		}
 		autoID++
 
@@ -130,7 +138,9 @@ func parsePrefixes(t *testing.T, name string, s []string) []netip.Prefix {
 //	NO_USER_ROLES — `autogroup:admin` and `autogroup:owner` depend on
 //	    user-role and tailnet-ownership concepts headscale does not
 //	    model.
+//	TAILSCALE_DERP_IPS — see derpMapSkipReasons.
 var nodeAttrsSkipReasons = map[string]string{
+	"nodeattrs-derpmap-node-tailscale-ip":  "TAILSCALE_DERP_IPS",
 	"nodeattrs-ippool-g1-admin":            "IPPOOL_ALLOCATOR",
 	"nodeattrs-ippool-g2-group":            "IPPOOL_ALLOCATOR",
 	"nodeattrs-ippool-g3-mixed":            "IPPOOL_ALLOCATOR",
@@ -166,7 +176,7 @@ func TestNodeAttrsCompat(t *testing.T) {
 	users := nodeAttrsCompatUsers()
 
 	for _, file := range files {
-		tf := loadGrantTestFile(t, file)
+		tf := readCapture(t, file)
 
 		t.Run(tf.TestID, func(t *testing.T) {
 			t.Parallel()
@@ -219,7 +229,10 @@ func testNodeAttrsError(t *testing.T, policyJSON []byte, tf *testcapture.Capture
 	t.Errorf(
 		"%s: expected error (api_code=%d capture_error=%t msg=%q) "+
 			"but policy parsed and validated successfully",
-		tf.TestID, tf.Input.APIResponseCode, tf.Error, wantMsg,
+		tf.TestID,
+		tf.Input.APIResponseCode,
+		tf.Error,
+		wantMsg,
 	)
 }
 
@@ -239,26 +252,12 @@ func testNodeAttrsSuccess(
 	got, err := pol.compileNodeAttrs(users, nodes.ViewSlice())
 	require.NoErrorf(t, err, "%s: compileNodeAttrs", tf.TestID)
 
-	// Mirror the prod self-build: route function is irrelevant for CapMap.
-	//
-	// Taildrop.Enabled defaults to true here because every capture is
-	// taken with the SaaS default Send Files state. The Tailscale v2
-	// TailnetSettings API does not expose the Send Files toggle, so
-	// tscap cannot vary it; the off-path is covered directly by
-	// TestTaildropDisabledWithholdsFileSharingCap in servertest.
-	// TODO: wire Taildrop.Enabled from tf.Input.Tailnet.Settings.FileSharing
-	// once the field is added to the public TailnetSettings API.
-	cfg := &types.Config{Taildrop: types.TaildropConfig{Enabled: true}}
-	if v := tf.Input.Tailnet.Settings.DevicesAutoUpdatesOn; v != nil && *v {
-		cfg.AutoUpdate = types.AutoUpdateConfig{Enabled: true}
-	}
-
-	emptyRoutes := func(types.NodeID) []netip.Prefix { return nil }
+	cfg := nodeAttrsCompatConfig(tf)
 
 	selfCapMap := func(t *testing.T, node *types.Node) tailcfg.NodeCapMap {
 		t.Helper()
 
-		tn, err := node.View().TailNode(0, emptyRoutes, cfg, got[node.ID])
+		tn, err := node.View().TailNode(0, noRoutes, cfg, got[node.ID])
 		require.NoErrorf(t, err, "%s/%s: TailNode", tf.TestID, node.GivenName)
 
 		return tn.CapMap
@@ -271,10 +270,16 @@ func testNodeAttrsSuccess(
 
 		t.Run(nodeName, func(t *testing.T) {
 			node := findNodeByGivenName(nodes, nodeName)
-			require.NotNilf(t, node,
-				"node %q from capture not found in test setup", nodeName)
+			require.NotNilf(
+				t,
+				node,
+				"node %q from capture not found in test setup",
+				nodeName,
+			)
 
-			gotSelf := stripUnmodelledTailnetStateCaps(selfCapMap(t, node))
+			gotSelf := stripUnmodelledTailnetStateCaps(
+				selfCapMap(t, node),
+			)
 			wantSelf := stripUnmodelledTailnetStateCaps(
 				capMapFromView(capture.Netmap.SelfNode.CapMap()),
 			)
@@ -282,7 +287,9 @@ func testNodeAttrsSuccess(
 			if diff := cmp.Diff(wantSelf, gotSelf, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf(
 					"%s/%s: SelfNode.CapMap mismatch (-tailscale +headscale):\n%s",
-					tf.TestID, nodeName, diff,
+					tf.TestID,
+					nodeName,
+					diff,
 				)
 			}
 
@@ -295,8 +302,12 @@ func testNodeAttrsSuccess(
 					// constructed topology is almost always topology
 					// drift — fail loud so the gap is visible instead
 					// of silently dropping the comparison.
-					t.Errorf("%s/%s: capture peer %q not found in topology",
-						tf.TestID, nodeName, peerName)
+					t.Errorf(
+						"%s/%s: capture peer %q not found in topology",
+						tf.TestID,
+						nodeName,
+						peerName,
+					)
 
 					continue
 				}
@@ -308,10 +319,17 @@ func testNodeAttrsSuccess(
 					capMapFromView(peer.CapMap()),
 				)
 
-				if diff := cmp.Diff(wantPeer, gotPeer, cmpopts.EquateEmpty()); diff != "" {
+				if diff := cmp.Diff(
+					wantPeer,
+					gotPeer,
+					cmpopts.EquateEmpty(),
+				); diff != "" {
 					t.Errorf(
 						"%s/%s/peer=%s: Peer.CapMap mismatch (-tailscale +headscale):\n%s",
-						tf.TestID, nodeName, peerName, diff,
+						tf.TestID,
+						nodeName,
+						peerName,
+						diff,
 					)
 				}
 			}
@@ -319,10 +337,35 @@ func testNodeAttrsSuccess(
 	}
 }
 
+// nodeAttrsCompatConfig is the server config a capture's tailnet settings
+// stand for, as far as the self CapMap reads it.
+//
+// Taildrop.Enabled defaults to true here because every capture is
+// taken with the SaaS default Send Files state. The Tailscale v2
+// TailnetSettings API does not expose the Send Files toggle, so
+// tscap cannot vary it; the off-path is covered directly by
+// TestTaildropDisabledWithholdsFileSharingCap in servertest.
+// TODO: wire Taildrop.Enabled from tf.Input.Tailnet.Settings.FileSharing
+// once the field is added to the public TailnetSettings API.
+func nodeAttrsCompatConfig(tf *testcapture.Capture) *types.Config {
+	cfg := &types.Config{Taildrop: types.TaildropConfig{Enabled: true}}
+	if v := tf.Input.Tailnet.Settings.DevicesAutoUpdatesOn; v != nil && *v {
+		cfg.AutoUpdate = types.AutoUpdateConfig{Enabled: true}
+	}
+
+	return cfg
+}
+
+// noRoutes mirrors the self-build's route function, which the CapMap does
+// not read.
+func noRoutes(types.NodeID) []netip.Prefix { return nil }
+
 // capMapFromView materialises a captured CapMap view into the
 // [tailcfg.NodeCapMap] shape headscale renders, so both sides of the
 // diff have the same concrete type.
-func capMapFromView(view views.MapSlice[tailcfg.NodeCapability, tailcfg.RawMessage]) tailcfg.NodeCapMap {
+func capMapFromView(
+	view views.MapSlice[nodecap.Cap, tailcfg.RawMessage],
+) tailcfg.NodeCapMap {
 	if view.Len() == 0 {
 		return nil
 	}

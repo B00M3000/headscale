@@ -4,15 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/juanfont/headscale/hscontrol/capver"
+	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
@@ -50,12 +52,6 @@ type mapper struct {
 	created time.Time
 }
 
-//nolint:unused
-type patch struct {
-	timestamp time.Time
-	change    *tailcfg.PeerChange
-}
-
 func newMapper(
 	cfg *types.Config,
 	state *state.State,
@@ -74,8 +70,7 @@ func generateUserProfiles(
 	node types.NodeView,
 	peers views.Slice[types.NodeView],
 ) []tailcfg.UserProfile {
-	userMap := make(map[uint]*types.UserView)
-	ids := make([]uint, 0, len(userMap))
+	userMap := make(map[uint]types.UserView)
 
 	user := node.Owner()
 	if !user.Valid() {
@@ -86,9 +81,7 @@ func generateUserProfiles(
 		return nil
 	}
 
-	userID := user.Model().ID
-	userMap[userID] = &user
-	ids = append(ids, userID)
+	userMap[user.Model().ID] = user
 
 	for _, peer := range peers.All() {
 		peerUser := peer.Owner()
@@ -96,39 +89,17 @@ func generateUserProfiles(
 			continue
 		}
 
-		peerUserID := peerUser.Model().ID
-		userMap[peerUserID] = &peerUser
-		ids = append(ids, peerUserID)
+		userMap[peerUser.Model().ID] = peerUser
 	}
-
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
 
 	var profiles []tailcfg.UserProfile
 
-	for _, id := range ids {
-		if userMap[id] != nil {
-			profiles = append(profiles, userMap[id].TailscaleUserProfile())
-		}
+	for _, id := range slices.Sorted(maps.Keys(userMap)) {
+		profiles = append(profiles, userMap[id].TailscaleUserProfile())
 	}
 
 	return profiles
 }
-
-// nextDNSAttrPrefix is the form Tailscale uses for per-node NextDNS profile
-// selection: an "attr" entry of "nextdns:<profile-id>" overrides the resolver
-// path, and "nextdns:no-device-info" suppresses the metadata-appending step.
-// See https://tailscale.com/docs/integrations/nextdns.
-const (
-	nextDNSAttrPrefix                        = "nextdns:"
-	nextDNSAttrNoInfo tailcfg.NodeCapability = "nextdns:no-device-info"
-)
-
-// nextDNSProfileRE bounds the characters accepted in a `nextdns:<profile>`
-// suffix. NextDNS profile IDs are short alphanumeric strings; restricting
-// to that charset prevents a policy author from injecting `?`, `/`, `@`,
-// or `..` into the resolver URL via a crafted cap name.
-var nextDNSProfileRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 func generateDNSConfig(
 	cfg *types.Config,
@@ -136,9 +107,6 @@ func generateDNSConfig(
 	capMap tailcfg.NodeCapMap,
 ) *tailcfg.DNSConfig {
 	dnsConfig := cfg.CloneTailcfgDNSConfig()
-	if dnsConfig == nil {
-		return nil
-	}
 
 	profile := nextDNSProfileFromCapMap(capMap)
 	if profile != "" {
@@ -151,7 +119,7 @@ func generateDNSConfig(
 		}
 	}
 
-	if _, suppressMetadata := capMap[nextDNSAttrNoInfo]; !suppressMetadata {
+	if _, suppressMetadata := capMap[policyv2.NextDNSAttrNoInfo]; !suppressMetadata {
 		addNextDNSMetadata(dnsConfig.Resolvers, node)
 		addNextDNSMetadata(dnsConfig.FallbackResolvers, node)
 
@@ -161,14 +129,19 @@ func generateDNSConfig(
 		}
 	}
 
-	// Advertise the node's FQDN as a domain headscale will help provision a
-	// TLS certificate for (tailscale serve / tailscale cert). The client
-	// treats HTTPS serve as unavailable unless CertDomains is set. The
-	// names must be FQDNs without a trailing dot or "_acme-challenge."
-	// prefix.
-	if cfg.DNSConfig.HTTPSCerts.Enabled {
-		if fqdn, err := node.GetFQDN(cfg.BaseDomain); err == nil {
-			dnsConfig.CertDomains = []string{strings.TrimSuffix(fqdn, ".")}
+	if domain, ok := node.CertDomain(cfg); ok {
+		dnsConfig.CertDomains = []string{domain}
+	}
+
+	// An exit node refuses to proxy these names. Without this, where its OS
+	// resolver reaches MagicDNS, a client allowed only to use the exit node can
+	// read its view of the tailnet through it. Two gaps are deliberate. Without
+	// MagicDNS, base_domain can be a public domain whose names clients ask the
+	// exit node for, so node names stay readable. Reverse lookups stay open, as
+	// on Tailscale SaaS.
+	if dnsConfig.Proxied && cfg.DNSConfig.BaseDomain != "" {
+		dnsConfig.ExitNodeFilteredSet = []string{
+			"." + strings.ToLower(cfg.DNSConfig.BaseDomain),
 		}
 	}
 
@@ -186,7 +159,7 @@ func generateDNSConfig(
 // order in Go is randomised, so taking the literal first match would
 // cause the chosen profile to flip between reloads when a node has
 // multiple `nextdns:` caps. The profile string is also validated
-// against [nextDNSProfileRE] so a crafted cap cannot inject path or
+// against [policyv2.NextDNSProfileRE] so a crafted cap cannot inject path or
 // query characters into the resolver URL.
 func nextDNSProfileFromCapMap(capMap tailcfg.NodeCapMap) string {
 	if len(capMap) == 0 {
@@ -195,21 +168,19 @@ func nextDNSProfileFromCapMap(capMap tailcfg.NodeCapMap) string {
 
 	candidates := make([]string, 0, len(capMap))
 
-	for cap := range capMap {
-		if cap == nextDNSAttrNoInfo {
+	for attr := range capMap {
+		if attr == policyv2.NextDNSAttrNoInfo {
 			continue
 		}
 
-		profile, ok := strings.CutPrefix(string(cap), nextDNSAttrPrefix)
+		profile, ok := strings.CutPrefix(string(attr), policyv2.NextDNSAttrPrefix)
 		if !ok || profile == "" {
 			continue
 		}
 
-		if !nextDNSProfileRE.MatchString(profile) {
-			log.Warn().
-				Str("cap", string(cap)).
-				Msg("nextdns profile rejected: must match [A-Za-z0-9._-]{1,64}")
-
+		// Skipped in silence: the policy warns once when it loads, and this
+		// check guards the URL splice.
+		if !policyv2.NextDNSProfileRE.MatchString(profile) {
 			continue
 		}
 
@@ -265,6 +236,7 @@ func addNextDNSMetadata(resolvers []*dnstype.Resolver, node types.NodeView) {
 		}
 
 		q := u.Query()
+		q.Set("device_id", string(node.ID().StableID()))
 		q.Set("device_name", node.Hostname())
 
 		// Guard Hostinfo().Valid() before dereferencing OS(): a node loaded
@@ -333,9 +305,10 @@ func (m *mapper) selfMapResponse(
 // [handleNodeChange]. It sends:
 //   - PeersChanged for remaining peers (their AllowedIPs may have changed due to policy)
 //   - Updated PacketFilters
-//   - Updated SSHPolicy, dropped per connection when unchanged;
-//     see [connectionEntry.withSSHPolicyDelta]
-//   - Optionally, the node's own self info (when includeSelf is true)
+//   - Updated SSHPolicy (SSH rules may reference users/groups that changed);
+//     dropped per connection when unchanged, see [connectionEntry.withSSHPolicyDelta]
+//   - The node's own self info, which renders from the same state as peers;
+//     dropped per connection when unchanged, see [connectionEntry.withSelfDelta]
 //
 // DNSConfig is left out: it forces clients into a full netmap rebuild, and
 // the node's DNS config inputs arrive with its own [change.SelfUpdate], see
@@ -343,24 +316,17 @@ func (m *mapper) selfMapResponse(
 //
 // This avoids the issue where an empty Peers slice is interpreted by Tailscale
 // clients as "no change" rather than "no peers".
-// When includeSelf is true, the node's self info is included so that a node
-// whose own attributes changed (e.g., tags via admin API) sees its updated
-// self info along with the new packet filters.
 func (m *mapper) policyChangeResponse(
 	nodeID types.NodeID,
 	capVer tailcfg.CapabilityVersion,
 	currentPeers views.Slice[types.NodeView],
-	includeSelf bool,
 ) (*tailcfg.MapResponse, error) {
 	builder := m.NewMapResponseBuilder(nodeID).
 		WithDebugType(policyResponseDebug).
 		WithCapabilityVersion(capVer).
 		WithPacketFilters().
-		WithSSHPolicy()
-
-	if includeSelf {
-		builder = builder.WithSelfNode()
-	}
+		WithSSHPolicy().
+		WithSelfNode()
 
 	// Send remaining peers in PeersChanged - their AllowedIPs may have
 	// changed due to the policy update (e.g., different routes allowed).
@@ -382,7 +348,8 @@ func (m *mapper) buildFromChange(
 	resp *change.Change,
 ) (*tailcfg.MapResponse, error) {
 	if resp.IsEmpty() {
-		return nil, nil //nolint:nilnil // Empty response means nothing to send, not an error
+		//nolint:nilnil // Empty response means nothing to send, not an error
+		return nil, nil
 	}
 
 	// If this is a self-update (the changed node is the receiving node),
@@ -422,15 +389,29 @@ func (m *mapper) buildFromChange(
 		builder.WithSSHPolicy()
 	}
 
+	patches := m.filterVisiblePeerPatches(nodeID, resp.PeerPatches)
+	peersChanged := resp.PeersChanged
+
+	if capver.FirstPeerMutationOnly(capVer) {
+		var resend []types.NodeID
+
+		patches, resend = splitRepeatedMagicsockPatches(patches)
+		peersChanged = append(slices.Clone(peersChanged), resend...)
+	}
+
 	if resp.SendAllPeers {
 		peers := m.state.ListPeers(nodeID)
 		builder.WithUserProfiles(peers)
 		builder.WithPeers(peers)
 	} else {
-		if len(resp.PeersChanged) > 0 {
-			peers := m.state.ListPeers(nodeID, resp.PeersChanged...)
-			builder.WithUserProfiles(peers)
-			builder.WithPeerChanges(peers)
+		if len(peersChanged) > 0 {
+			// Visibility may leave none of the changed peers for this
+			// recipient; the profiles would then carry only its own
+			// user, which it already holds.
+			if peers := m.state.ListPeers(nodeID, peersChanged...); peers.Len() > 0 {
+				builder.WithUserProfiles(peers)
+				builder.WithPeerChanges(peers)
+			}
 		}
 
 		if len(resp.PeersRemoved) > 0 {
@@ -438,7 +419,6 @@ func (m *mapper) buildFromChange(
 		}
 	}
 
-	patches := m.filterVisiblePeerPatches(nodeID, resp.PeerPatches)
 	if len(patches) > 0 {
 		builder.WithPeerChangedPatch(patches)
 	}
@@ -475,6 +455,44 @@ func (m *mapper) filterVisiblePeerPatches(
 	return filterByVisible(visible, patches, func(p *tailcfg.PeerChange) tailcfg.NodeID {
 		return p.NodeID
 	})
+}
+
+// splitRepeatedMagicsockPatches takes out the patches of every peer that would
+// change magicsock (DERP or endpoints) more than once, for
+// [capver.FirstPeerMutationOnly] clients, and returns those peers to resend
+// whole. A whole peer comes with UserProfiles, which keeps the response off
+// the client's patch-only path, so magicsock gets the full netmap.
+func splitRepeatedMagicsockPatches(
+	patches []*tailcfg.PeerChange,
+) ([]*tailcfg.PeerChange, []types.NodeID) {
+	count := map[tailcfg.NodeID]int{}
+
+	for _, p := range patches {
+		if p.DERPRegion != 0 {
+			count[p.NodeID]++
+		}
+
+		if p.Endpoints != nil {
+			count[p.NodeID]++
+		}
+	}
+
+	var resend []types.NodeID
+
+	for id, n := range count {
+		if n > 1 {
+			//nolint:gosec // NodeID types are equivalent
+			resend = append(resend, types.NodeID(id))
+		}
+	}
+
+	if resend == nil {
+		return patches, nil
+	}
+
+	return slices.DeleteFunc(slices.Clone(patches), func(p *tailcfg.PeerChange) bool {
+		return count[p.NodeID] > 1
+	}), resend
 }
 
 // filterByVisible keeps only the items whose key resolves to a NodeID present
@@ -536,7 +554,9 @@ func (m *mapper) debugMapResponses() (map[types.NodeID][]tailcfg.MapResponse, er
 	return ReadMapResponsesFromDirectory(debugDumpMapResponsePath)
 }
 
-func ReadMapResponsesFromDirectory(dir string) (map[types.NodeID][]tailcfg.MapResponse, error) {
+func ReadMapResponsesFromDirectory(
+	dir string,
+) (map[types.NodeID][]tailcfg.MapResponse, error) {
 	nodes, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err

@@ -19,16 +19,7 @@ var traceableSince = time.Date(2026, 10, 29, 0, 0, 0, 0, time.UTC)
 // traceableSince that name no commit. Capture one again with a build of a
 // pushed tscap commit, then delete its entry: a listed file that names a
 // commit, or is gone, fails.
-var untraceable = map[string]bool{
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-accept-agent.hujson":   true,
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-accept-default.hujson": true,
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-accept-local.hujson":   true,
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-accept-remote.hujson":  true,
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-check-agent.hujson":    true,
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-check-default.hujson":  true,
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-check-local.hujson":    true,
-	"policy/v2/testdata/ssh_results/forwarding/ssh-forwarding-check-remote.hujson":   true,
-}
+var untraceable = map[string]bool{}
 
 var (
 	// toolCommit is tool_version as a build of a commit stamps it.
@@ -57,7 +48,8 @@ func TestCapturesNameTheirCommit(t *testing.T) {
 		}
 
 		rel = filepath.ToSlash(rel)
-		if d.IsDir() || filepath.Ext(path) != ".hujson" || !strings.Contains("/"+rel, "/testdata/") {
+		if d.IsDir() || filepath.Ext(path) != ".hujson" ||
+			!strings.Contains("/"+rel, "/testdata/") {
 			return nil
 		}
 
@@ -77,7 +69,11 @@ func TestCapturesNameTheirCommit(t *testing.T) {
 				t.Errorf("%s names a commit now; delete its untraceable entry", rel)
 			}
 		case !capturedAt.Before(traceableSince) && !toolCommit.MatchString(tool):
-			t.Errorf("%s: tool_version %q names no commit; capture it again with a build of a pushed tscap commit", rel, tool)
+			t.Errorf(
+				"%s: tool_version %q names no commit; capture it again with a build of a pushed tscap commit",
+				rel,
+				tool,
+			)
 		}
 
 		return nil
@@ -92,7 +88,10 @@ func TestCapturesNameTheirCommit(t *testing.T) {
 
 	for rel := range untraceable {
 		if !listed[rel] {
-			t.Errorf("%s is listed as untraceable but is no capture; delete its entry", rel)
+			t.Errorf(
+				"%s is listed as untraceable but is no capture; delete its entry",
+				rel,
+			)
 		}
 	}
 }
@@ -134,7 +133,11 @@ func provenance(t *testing.T, path string) (time.Time, string, bool) {
 	}
 
 	if haveAt != haveV {
-		t.Fatalf("%s: has only one of captured_at and tool_version (scan: %v)", path, s.Err())
+		t.Fatalf(
+			"%s: has only one of captured_at and tool_version (scan: %v)",
+			path,
+			s.Err(),
+		)
 	}
 
 	return capturedAt, tool, haveAt

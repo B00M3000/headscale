@@ -33,6 +33,9 @@ RUN mkdir -p /var/run/headscale
 COPY --from=builder /go/bin/headscale /usr/local/bin/headscale
 COPY --from=builder /go/bin/dlv /usr/local/bin/dlv
 
+# The cobra CLI before 0.30 had no --version: a revert fails here.
+RUN headscale --version
+
 # Copy source code for delve source-level debugging
 COPY --from=builder /go/src/headscale /go/src/headscale
 

@@ -3,21 +3,22 @@ package db
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/go-gormigrate/gormigrate/v2"
 	"github.com/juanfont/headscale/hscontrol/db/sqliteconfig"
-	"github.com/juanfont/headscale/hscontrol/policy"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog/log"
 	"github.com/tailscale/squibble"
 	"gorm.io/driver/postgres"
@@ -37,25 +38,80 @@ var errDatabaseNotSupported = errors.New("database type not supported")
 
 var errForeignKeyConstraintsViolated = errors.New("foreign key constraints violated")
 
-const (
-	maxIdleConns       = 100
-	maxOpenConns       = 100
-	contextTimeoutSecs = 10
-)
+const contextTimeout = 10 * time.Second
 
 type HSDatabase struct {
 	DB  *gorm.DB
 	cfg *types.Config
+	// asIs is a database opened by OpenAsIs, which Close leaves as it is.
+	asIs bool
+	// othersOpen is a database of OpenAsIs that another process has open.
+	othersOpen bool
+
+	// lock keeps a second server off the database until Close.
+	lock io.Closer
 }
 
 // NewHeadscaleDatabase creates a new database connection and runs migrations.
-// It accepts the full configuration to allow migrations access to policy settings.
-//
-//nolint:gocyclo // complex database initialization with many migrations
-func NewHeadscaleDatabase(cfg *types.Config) (*HSDatabase, error) {
-	dbConn, err := openDB(cfg.Database)
+// It holds the database against a second server until Close, and fails with
+// [ErrDatabaseInUse] when another holds it.
+func NewHeadscaleDatabase(ctx context.Context, cfg *types.Config) (*HSDatabase, error) {
+	return newHeadscaleDatabase(ctx, cfg, true)
+}
+
+// NewHeadscaleDatabaseShared is [NewHeadscaleDatabase] without the server
+// lock, for a second handle beside the server's: a tool that only reads
+// while a server may run, or a test that seeds a database a state also has
+// open.
+func NewHeadscaleDatabaseShared(
+	ctx context.Context,
+	cfg *types.Config,
+) (*HSDatabase, error) {
+	return newHeadscaleDatabase(ctx, cfg, false)
+}
+
+//nolint:gocyclo // migration closures inflate the count; each is linear
+func newHeadscaleDatabase(
+	ctx context.Context,
+	cfg *types.Config,
+	exclusive bool,
+) (_ *HSDatabase, err error) {
+	var lock io.Closer
+
+	// SQLite: before opening, so a second server never touches the file.
+	// A :memory: database is private to its connection: nothing to share.
+	if exclusive && cfg.Database.IsSQLite() && cfg.SQLitePath() != ":memory:" {
+		lock, err = lockSQLite(cfg.SQLitePath())
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	dbConn, err := openDB(cfg.Database, cfg.SQLitePath())
 	if err != nil {
+		closeLock(lock)
+
 		return nil, err
+	}
+
+	defer func() {
+		if err != nil {
+			closeGorm(dbConn)
+			closeLock(lock)
+		}
+	}()
+
+	// PostgreSQL: before the migrations.
+	if exclusive && cfg.Database.Type == types.DatabasePostgres {
+		lock, err = lockPostgresDB(ctx, dbConn, cfg.Database.Postgres.MaxOpenConnections)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	err = checkMinimumMigration(dbConn)
+	if err != nil {
+		return nil, fmt.Errorf("version check: %w", err)
 	}
 
 	err = checkVersionUpgradePath(dbConn)
@@ -63,763 +119,23 @@ func NewHeadscaleDatabase(cfg *types.Config) (*HSDatabase, error) {
 		return nil, fmt.Errorf("version check: %w", err)
 	}
 
-	migrations := gormigrate.New(
-		dbConn,
-		gormigrate.DefaultOptions,
-		[]*gormigrate.Migration{
-			// New migrations must be added as transactions at the end of this list.
-			// Migrations start from v0.25.0. If upgrading from v0.24.x or earlier,
-			// you must first upgrade to v0.25.1 before upgrading to this version.
-
-			// v0.25.0
-			{
-				// Add a constraint to routes ensuring they cannot exist without a node.
-				ID: "202501221827",
-				Migrate: func(tx *gorm.DB) error {
-					// Remove any invalid routes associated with a node that does not exist.
-					if tx.Migrator().HasTable(&types.Route{}) && tx.Migrator().HasTable(&types.Node{}) { //nolint:staticcheck // SA1019: Route kept for migrations
-						err := tx.Exec("delete from routes where node_id not in (select id from nodes)").Error
-						if err != nil {
-							return err
-						}
-					}
-
-					// Remove any invalid routes without a node_id.
-					if tx.Migrator().HasTable(&types.Route{}) { //nolint:staticcheck // SA1019: Route kept for migrations
-						err := tx.Exec("delete from routes where node_id is null").Error
-						if err != nil {
-							return err
-						}
-					}
-
-					err := tx.AutoMigrate(&types.Route{}) //nolint:staticcheck // SA1019: Route kept for migrations
-					if err != nil {
-						return fmt.Errorf("automigrating types.Route: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			// Add back constraint so you cannot delete preauth keys that
-			// is still used by a node.
-			{
-				ID: "202501311657",
-				Migrate: func(tx *gorm.DB) error {
-					err := tx.AutoMigrate(&types.PreAuthKey{})
-					if err != nil {
-						return fmt.Errorf("automigrating types.PreAuthKey: %w", err)
-					}
-
-					err = tx.AutoMigrate(&types.Node{})
-					if err != nil {
-						return fmt.Errorf("automigrating types.Node: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			// Ensure there are no nodes referring to a deleted preauthkey.
-			{
-				ID: "202502070949",
-				Migrate: func(tx *gorm.DB) error {
-					if tx.Migrator().HasTable(&types.PreAuthKey{}) {
-						err := tx.Exec(`
-UPDATE nodes
-SET auth_key_id = NULL
-WHERE auth_key_id IS NOT NULL
-AND auth_key_id NOT IN (
-    SELECT id FROM pre_auth_keys
-);
-							`).Error
-						if err != nil {
-							return fmt.Errorf("setting auth_key to null on nodes with non-existing keys: %w", err)
-						}
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			// v0.26.0
-			// Migrate all routes from the Route table to the new field ApprovedRoutes
-			// in the Node table. Then drop the Route table.
-			{
-				ID: "202502131714",
-				Migrate: func(tx *gorm.DB) error {
-					if !tx.Migrator().HasColumn(&types.Node{}, "approved_routes") {
-						err := tx.Migrator().AddColumn(&types.Node{}, "approved_routes")
-						if err != nil {
-							return fmt.Errorf("adding column types.Node: %w", err)
-						}
-					}
-
-					nodeRoutes := map[uint64][]netip.Prefix{}
-
-					var routes []types.Route //nolint:staticcheck // SA1019: Route kept for migrations
-
-					err = tx.Find(&routes).Error
-					if err != nil {
-						return fmt.Errorf("fetching routes: %w", err)
-					}
-
-					for _, route := range routes {
-						if route.Enabled {
-							nodeRoutes[route.NodeID] = append(nodeRoutes[route.NodeID], route.Prefix)
-						}
-					}
-
-					for nodeID, routes := range nodeRoutes {
-						slices.SortFunc(routes, netip.Prefix.Compare)
-						routes = slices.Compact(routes)
-
-						data, _ := json.Marshal(routes)
-
-						err = tx.Model(&types.Node{}).Where("id = ?", nodeID).Update("approved_routes", data).Error
-						if err != nil {
-							return fmt.Errorf("saving approved routes to new column: %w", err)
-						}
-					}
-
-					// Drop the old table.
-					_ = tx.Migrator().DropTable(&types.Route{}) //nolint:staticcheck // SA1019: Route kept for migrations
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				ID: "202502171819",
-				Migrate: func(tx *gorm.DB) error {
-					// This migration originally removed the last_seen column
-					// from the node table, but it was added back in
-					// 202505091439.
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			// Add back last_seen column to node table.
-			{
-				ID: "202505091439",
-				Migrate: func(tx *gorm.DB) error {
-					// Add back last_seen column to node table if it does not exist.
-					// This is a workaround for the fact that the last_seen column
-					// was removed in the 202502171819 migration, but only for some
-					// beta testers.
-					if !tx.Migrator().HasColumn(&types.Node{}, "last_seen") {
-						_ = tx.Migrator().AddColumn(&types.Node{}, "last_seen")
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			// Fix the provider identifier for users that have a double slash in the
-			// provider identifier.
-			{
-				ID: "202505141324",
-				Migrate: func(tx *gorm.DB) error {
-					users, err := ListUsers(tx)
-					if err != nil {
-						return fmt.Errorf("listing users: %w", err)
-					}
-
-					for _, user := range users {
-						user.ProviderIdentifier.String = types.CleanIdentifier(user.ProviderIdentifier.String)
-
-						err := tx.Save(user).Error
-						if err != nil {
-							return fmt.Errorf("saving user: %w", err)
-						}
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			// v0.27.0
-			// Schema migration to ensure all tables match the expected schema.
-			// This migration recreates all tables to match the exact structure in schema.sql,
-			// preserving all data during the process.
-			// Only SQLite will be migrated for consistency.
-			{
-				ID: "202507021200",
-				Migrate: func(tx *gorm.DB) error {
-					// Only run on SQLite
-					if cfg.Database.Type != types.DatabaseSqlite {
-						log.Info().Msg("skipping schema migration on non-SQLite database")
-						return nil
-					}
-
-					log.Info().Msg("starting schema recreation with table renaming")
-
-					// Rename existing tables to _old versions
-					tablesToRename := []string{"users", "pre_auth_keys", "api_keys", "nodes", "policies"}
-
-					// Check if routes table exists and drop it (should have been migrated already)
-					var routesExists bool
-
-					err := tx.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='routes'").Row().Scan(&routesExists)
-					if err == nil && routesExists {
-						log.Info().Msg("dropping leftover routes table")
-
-						err := tx.Exec("DROP TABLE routes").Error
-						if err != nil {
-							return fmt.Errorf("dropping routes table: %w", err)
-						}
-					}
-
-					// Drop all indexes first to avoid conflicts
-					indexesToDrop := []string{
-						"idx_users_deleted_at",
-						"idx_provider_identifier",
-						"idx_name_provider_identifier",
-						"idx_name_no_provider_identifier",
-						"idx_api_keys_prefix",
-						"idx_policies_deleted_at",
-					}
-
-					for _, index := range indexesToDrop {
-						_ = tx.Exec("DROP INDEX IF EXISTS " + index).Error
-					}
-
-					for _, table := range tablesToRename {
-						// Check if table exists before renaming
-						var exists bool
-
-						err := tx.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table).Row().Scan(&exists)
-						if err != nil {
-							return fmt.Errorf("checking if table %s exists: %w", table, err)
-						}
-
-						if exists {
-							// Drop old table if it exists from previous failed migration
-							_ = tx.Exec("DROP TABLE IF EXISTS " + table + "_old").Error
-
-							// Rename current table to _old
-							err := tx.Exec("ALTER TABLE " + table + " RENAME TO " + table + "_old").Error
-							if err != nil {
-								return fmt.Errorf("renaming table %s to %s_old: %w", table, table, err)
-							}
-						}
-					}
-
-					// Create new tables with correct schema
-					tableCreationSQL := []string{
-						`CREATE TABLE users(
-  id integer PRIMARY KEY AUTOINCREMENT,
-  name text,
-  display_name text,
-  email text,
-  provider_identifier text,
-  provider text,
-  profile_pic_url text,
-  created_at datetime,
-  updated_at datetime,
-  deleted_at datetime
-)`,
-						`CREATE TABLE pre_auth_keys(
-  id integer PRIMARY KEY AUTOINCREMENT,
-  key text,
-  user_id integer,
-  reusable numeric,
-  ephemeral numeric DEFAULT false,
-  used numeric DEFAULT false,
-  tags text,
-  expiration datetime,
-  created_at datetime,
-  CONSTRAINT fk_pre_auth_keys_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
-)`,
-						`CREATE TABLE api_keys(
-  id integer PRIMARY KEY AUTOINCREMENT,
-  prefix text,
-  hash blob,
-  expiration datetime,
-  last_seen datetime,
-  created_at datetime
-)`,
-						`CREATE TABLE nodes(
-  id integer PRIMARY KEY AUTOINCREMENT,
-  machine_key text,
-  node_key text,
-  disco_key text,
-  endpoints text,
-  host_info text,
-  ipv4 text,
-  ipv6 text,
-  hostname text,
-  given_name varchar(63),
-  user_id integer,
-  register_method text,
-  forced_tags text,
-  auth_key_id integer,
-  last_seen datetime,
-  expiry datetime,
-  approved_routes text,
-  created_at datetime,
-  updated_at datetime,
-  deleted_at datetime,
-  CONSTRAINT fk_nodes_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-  CONSTRAINT fk_nodes_auth_key FOREIGN KEY(auth_key_id) REFERENCES pre_auth_keys(id)
-)`,
-						`CREATE TABLE policies(
-  id integer PRIMARY KEY AUTOINCREMENT,
-  data text,
-  created_at datetime,
-  updated_at datetime,
-  deleted_at datetime
-)`,
-					}
-
-					for _, createSQL := range tableCreationSQL {
-						err := tx.Exec(createSQL).Error
-						if err != nil {
-							return fmt.Errorf("creating new table: %w", err)
-						}
-					}
-
-					// Copy data directly using SQL
-					dataCopySQL := []string{
-						`INSERT INTO users (id, name, display_name, email, provider_identifier, provider, profile_pic_url, created_at, updated_at, deleted_at)
-             SELECT id, name, display_name, email, provider_identifier, provider, profile_pic_url, created_at, updated_at, deleted_at
-             FROM users_old`,
-
-						`INSERT INTO pre_auth_keys (id, key, user_id, reusable, ephemeral, used, tags, expiration, created_at)
-             SELECT id, key, user_id, reusable, ephemeral, used, tags, expiration, created_at
-             FROM pre_auth_keys_old`,
-
-						`INSERT INTO api_keys (id, prefix, hash, expiration, last_seen, created_at)
-             SELECT id, prefix, hash, expiration, last_seen, created_at
-             FROM api_keys_old`,
-
-						`INSERT INTO nodes (id, machine_key, node_key, disco_key, endpoints, host_info, ipv4, ipv6, hostname, given_name, user_id, register_method, forced_tags, auth_key_id, last_seen, expiry, approved_routes, created_at, updated_at, deleted_at)
-             SELECT id, machine_key, node_key, disco_key, endpoints, host_info, ipv4, ipv6, hostname, given_name, user_id, register_method, forced_tags, auth_key_id, last_seen, expiry, approved_routes, created_at, updated_at, deleted_at
-             FROM nodes_old`,
-
-						`INSERT INTO policies (id, data, created_at, updated_at, deleted_at)
-             SELECT id, data, created_at, updated_at, deleted_at
-             FROM policies_old`,
-					}
-
-					for _, copySQL := range dataCopySQL {
-						err := tx.Exec(copySQL).Error
-						if err != nil {
-							return fmt.Errorf("copying data: %w", err)
-						}
-					}
-
-					// Create indexes
-					indexes := []string{
-						"CREATE INDEX idx_users_deleted_at ON users(deleted_at)",
-						`CREATE UNIQUE INDEX idx_provider_identifier ON users(
-  provider_identifier
-) WHERE provider_identifier IS NOT NULL`,
-						`CREATE UNIQUE INDEX idx_name_provider_identifier ON users(
-  name,
-  provider_identifier
-)`,
-						`CREATE UNIQUE INDEX idx_name_no_provider_identifier ON users(
-  name
-) WHERE provider_identifier IS NULL`,
-						"CREATE UNIQUE INDEX idx_api_keys_prefix ON api_keys(prefix)",
-						"CREATE INDEX idx_policies_deleted_at ON policies(deleted_at)",
-					}
-
-					for _, indexSQL := range indexes {
-						err := tx.Exec(indexSQL).Error
-						if err != nil {
-							return fmt.Errorf("creating index: %w", err)
-						}
-					}
-
-					// Drop old tables only after everything succeeds
-					for _, table := range tablesToRename {
-						err := tx.Exec("DROP TABLE IF EXISTS " + table + "_old").Error
-						if err != nil {
-							log.Warn().Str("table", table+"_old").Err(err).Msg("failed to drop old table, but migration succeeded")
-						}
-					}
-
-					log.Info().Msg("schema recreation completed successfully")
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			// v0.27.1
-			{
-				// Drop all tables that are no longer in use and has existed.
-				// They potentially still present from broken migrations in the past.
-				ID: "202510311551",
-				Migrate: func(tx *gorm.DB) error {
-					for _, oldTable := range []string{"namespaces", "machines", "shared_machines", "kvs", "pre_auth_key_acl_tags", "routes"} {
-						err := tx.Migrator().DropTable(oldTable)
-						if err != nil {
-							log.Trace().Str("table", oldTable).
-								Err(err).
-								Msg("Error dropping old table, continuing...")
-						}
-					}
-
-					return nil
-				},
-				Rollback: func(tx *gorm.DB) error {
-					return nil
-				},
-			},
-			{
-				// Drop all indices that are no longer in use and has existed.
-				// They potentially still present from broken migrations in the past.
-				// They should all be cleaned up by the db engine, but we are a bit
-				// conservative to ensure all our previous mess is cleaned up.
-				ID: "202511101554-drop-old-idx",
-				Migrate: func(tx *gorm.DB) error {
-					for _, oldIdx := range []struct{ name, table string }{
-						{"idx_namespaces_deleted_at", "namespaces"},
-						{"idx_routes_deleted_at", "routes"},
-						{"idx_shared_machines_deleted_at", "shared_machines"},
-					} {
-						err := tx.Migrator().DropIndex(oldIdx.table, oldIdx.name)
-						if err != nil {
-							log.Trace().
-								Str("index", oldIdx.name).
-								Str("table", oldIdx.table).
-								Err(err).
-								Msg("Error dropping old index, continuing...")
-						}
-					}
-
-					return nil
-				},
-				Rollback: func(tx *gorm.DB) error {
-					return nil
-				},
-			},
-
-			// Migrations **above** this points will be REMOVED in version **0.29.0**
-			// This is to clean up a lot of old migrations that is seldom used
-			// and carries a lot of technical debt.
-			// Any new migrations should be added after the comment below and follow
-			// the rules it sets out.
-
-			// From this point, the following rules must be followed:
-			// - NEVER use gorm.AutoMigrate, write the exact migration steps needed
-			// - AutoMigrate depends on the struct staying exactly the same, which it won't over time.
-			// - Never write migrations that requires foreign keys to be disabled.
-			// - ALL errors in migrations must be handled properly.
-
-			{
-				// Add columns for prefix and hash for pre auth keys, implementing
-				// them with the same security model as api keys.
-				ID: "202511011637-preauthkey-bcrypt",
-				Migrate: func(tx *gorm.DB) error {
-					// Check and add prefix column if it doesn't exist
-					if !tx.Migrator().HasColumn(&types.PreAuthKey{}, "prefix") {
-						err := tx.Migrator().AddColumn(&types.PreAuthKey{}, "prefix")
-						if err != nil {
-							return fmt.Errorf("adding prefix column: %w", err)
-						}
-					}
-
-					// Check and add hash column if it doesn't exist
-					if !tx.Migrator().HasColumn(&types.PreAuthKey{}, "hash") {
-						err := tx.Migrator().AddColumn(&types.PreAuthKey{}, "hash")
-						if err != nil {
-							return fmt.Errorf("adding hash column: %w", err)
-						}
-					}
-
-					// Create partial unique index to allow multiple legacy keys (NULL/empty prefix)
-					// while enforcing uniqueness for new bcrypt-based keys
-					err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_pre_auth_keys_prefix ON pre_auth_keys(prefix) WHERE prefix IS NOT NULL AND prefix != ''").Error
-					if err != nil {
-						return fmt.Errorf("creating prefix index: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				ID: "202511122344-remove-newline-index",
-				Migrate: func(tx *gorm.DB) error {
-					// Reformat multi-line indexes to single-line for consistency
-					// This migration drops and recreates the three user identity indexes
-					// to match the single-line format expected by schema validation
-
-					// Drop existing multi-line indexes
-					dropIndexes := []string{
-						`DROP INDEX IF EXISTS idx_provider_identifier`,
-						`DROP INDEX IF EXISTS idx_name_provider_identifier`,
-						`DROP INDEX IF EXISTS idx_name_no_provider_identifier`,
-					}
-
-					for _, dropSQL := range dropIndexes {
-						err := tx.Exec(dropSQL).Error
-						if err != nil {
-							return fmt.Errorf("dropping index: %w", err)
-						}
-					}
-
-					// Recreate indexes in single-line format
-					createIndexes := []string{
-						`CREATE UNIQUE INDEX idx_provider_identifier ON users(provider_identifier) WHERE provider_identifier IS NOT NULL`,
-						`CREATE UNIQUE INDEX idx_name_provider_identifier ON users(name, provider_identifier)`,
-						`CREATE UNIQUE INDEX idx_name_no_provider_identifier ON users(name) WHERE provider_identifier IS NULL`,
-					}
-
-					for _, createSQL := range createIndexes {
-						err := tx.Exec(createSQL).Error
-						if err != nil {
-							return fmt.Errorf("creating index: %w", err)
-						}
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				// Rename forced_tags column to tags in nodes table.
-				// This must run after migration 202505141324 which creates tables with forced_tags.
-				ID: "202511131445-node-forced-tags-to-tags",
-				Migrate: func(tx *gorm.DB) error {
-					// Rename the column from forced_tags to tags
-					err := tx.Migrator().RenameColumn(&types.Node{}, "forced_tags", "tags")
-					if err != nil {
-						return fmt.Errorf("renaming forced_tags to tags: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				// Migrate RequestTags from host_info JSON to tags column.
-				// In 0.27.x, tags from --advertise-tags (ValidTags) were stored only in
-				// host_info.RequestTags, not in the tags column (formerly forced_tags).
-				// This migration validates RequestTags against the policy's tagOwners
-				// and merges validated tags into the tags column.
-				// Fixes: https://github.com/juanfont/headscale/issues/3006
-				ID: "202601121700-migrate-hostinfo-request-tags",
-				Migrate: func(tx *gorm.DB) error {
-					// 1. Load policy from file or database based on configuration
-					policyData, err := PolicyBytes(tx, cfg)
-					if err != nil {
-						log.Warn().Err(err).Msg("failed to load policy, skipping RequestTags migration (tags will be validated on node reconnect)")
-						return nil
-					}
-
-					if len(policyData) == 0 {
-						log.Info().Msg("no policy found, skipping RequestTags migration (tags will be validated on node reconnect)")
-						return nil
-					}
-
-					// 2. Load users and nodes to create PolicyManager
-					users, err := ListUsers(tx)
-					if err != nil {
-						return fmt.Errorf("loading users for RequestTags migration: %w", err)
-					}
-
-					nodes, err := ListNodes(tx)
-					if err != nil {
-						return fmt.Errorf("loading nodes for RequestTags migration: %w", err)
-					}
-
-					// 3. Create PolicyManager (handles HuJSON parsing, groups, nested tags, etc.)
-					polMan, err := policy.NewPolicyManager(policyData, users, nodes.ViewSlice())
-					if err != nil {
-						log.Warn().Err(err).Msg("failed to parse policy, skipping RequestTags migration (tags will be validated on node reconnect)")
-						return nil
-					}
-
-					// 4. Process each node
-					for _, node := range nodes {
-						if node.Hostinfo == nil {
-							continue
-						}
-
-						requestTags := node.Hostinfo.RequestTags
-						if len(requestTags) == 0 {
-							continue
-						}
-
-						existingTags := node.Tags
-
-						var validatedTags, rejectedTags []string
-
-						nodeView := node.View()
-
-						for _, tag := range requestTags {
-							if polMan.NodeCanHaveTag(nodeView, tag) {
-								if !slices.Contains(existingTags, tag) {
-									validatedTags = append(validatedTags, tag)
-								}
-							} else {
-								rejectedTags = append(rejectedTags, tag)
-							}
-						}
-
-						if len(validatedTags) == 0 {
-							if len(rejectedTags) > 0 {
-								log.Debug().
-									EmbedObject(node).
-									Strs("rejected_tags", rejectedTags).
-									Msg("RequestTags rejected during migration (not authorized)")
-							}
-
-							continue
-						}
-
-						mergedTags := append(slices.Clone(existingTags), validatedTags...)
-						slices.Sort(mergedTags)
-						mergedTags = slices.Compact(mergedTags)
-
-						tagsJSON, err := json.Marshal(mergedTags)
-						if err != nil {
-							return fmt.Errorf("serializing merged tags for node %d: %w", node.ID, err)
-						}
-
-						err = tx.Exec("UPDATE nodes SET tags = ? WHERE id = ?", string(tagsJSON), node.ID).Error
-						if err != nil {
-							return fmt.Errorf("updating tags for node %d: %w", node.ID, err)
-						}
-
-						log.Info().
-							EmbedObject(node).
-							Strs("validated_tags", validatedTags).
-							Strs("rejected_tags", rejectedTags).
-							Strs("existing_tags", existingTags).
-							Strs("merged_tags", mergedTags).
-							Msg("Migrated validated RequestTags from host_info to tags column")
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				// Clear user_id on tagged nodes.
-				// Tagged nodes are owned by their tags, not a user.
-				// Previously user_id was kept as "created by" tracking,
-				// but this prevents deleting users whose nodes have been
-				// tagged, and the ON DELETE CASCADE FK would destroy the
-				// tagged nodes if the user were deleted.
-				//
-				// A nil tags slice marshals to the JSON literal 'null', so
-				// untagged nodes can carry tags='null'. That spelling must be
-				// excluded alongside '[]' and '' or untagged nodes lose their
-				// user. Nodes already detached by the earlier version of this
-				// migration are repaired by the recovery migration below.
-				// Fixes: https://github.com/juanfont/headscale/issues/3077
-				// Fixes: https://github.com/juanfont/headscale/issues/3323
-				ID: "202602201200-clear-tagged-node-user-id",
-				Migrate: func(tx *gorm.DB) error {
-					err := tx.Exec(`
-UPDATE nodes
-SET user_id = NULL
-WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null';
-						`).Error
-					if err != nil {
-						return fmt.Errorf("clearing user_id on tagged nodes: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				// Clear zero-time node expiry values to NULL.
-				// Versions before 0.28 persisted a pointer to a zero
-				// time.Time as '0001-01-01 00:00:00+00:00' rather than
-				// NULL, which 0.29 reports as an expired node. This
-				// normalises the existing rows so the column once
-				// again means "no expiry" when unset.
-				ID: "202605221435-clear-zero-time-node-expiry",
-				Migrate: func(tx *gorm.DB) error {
-					err := tx.Exec(`
-UPDATE nodes
-SET expiry = NULL
-WHERE expiry IS NOT NULL AND expiry < '1900-01-01';
-						`).Error
-					if err != nil {
-						return fmt.Errorf("clearing zero-time node expiry: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				// Recover user_id on untagged nodes detached by the earlier
-				// version of 202602201200-clear-tagged-node-user-id, which
-				// treated tags='null' as tagged and cleared the user. This
-				// repairs databases that already upgraded to 0.29.0; fresh
-				// upgrades are protected by the fixed migration above and find
-				// nothing to repair. Recovery is best-effort: the owner is
-				// re-derived from the node's pre-auth key, so nodes registered
-				// via CLI/OIDC (no pre-auth key) cannot be recovered and must
-				// be reassigned manually.
-				// Fixes: https://github.com/juanfont/headscale/issues/3323
-				ID: "202606181200-recover-null-tags-node-user-id",
-				Migrate: func(tx *gorm.DB) error {
-					err := tx.Exec(`
-UPDATE nodes
-SET user_id = (
-	SELECT pak.user_id FROM pre_auth_keys pak WHERE pak.id = nodes.auth_key_id
-)
-WHERE user_id IS NULL
-	AND auth_key_id IS NOT NULL
-	AND (tags IS NULL OR tags = '' OR tags = '[]' OR tags = 'null');
-						`).Error
-					if err != nil {
-						return fmt.Errorf("recovering user_id on untagged nodes: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-			{
-				// Clear stale key expiry on tagged nodes. A tagged node is
-				// owned by its tags and never expires (KB 1068), but a buggy
-				// handleLogout stamped a past expiry on it, leaving it
-				// permanently Expired and unable to re-authenticate. The
-				// buggy writer is fixed, so this only repairs rows written
-				// before the upgrade; a fixed server cannot recreate them.
-				// Match the tagged-node predicate the earlier
-				// clear-tagged-node-user-id migration uses (a nil tags slice
-				// marshals to 'null', so exclude it).
-				// Fixes: https://github.com/juanfont/headscale/issues/3371
-				ID: "202607241200-clear-tagged-node-expiry",
-				Migrate: func(tx *gorm.DB) error {
-					err := tx.Exec(`
-UPDATE nodes
-SET expiry = NULL
-WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
-	AND expiry IS NOT NULL;
-						`).Error
-					if err != nil {
-						return fmt.Errorf("clearing expiry on tagged nodes: %w", err)
-					}
-
-					return nil
-				},
-				Rollback: func(db *gorm.DB) error { return nil },
-			},
-		},
-	)
+	migrations := gormigrate.New(dbConn, gormigrate.DefaultOptions, migrationList())
 
 	migrations.InitSchema(func(tx *gorm.DB) error {
-		// Create all tables using AutoMigrate
-		err := tx.AutoMigrate(
-			&types.User{},
-			&types.PreAuthKey{},
-			&types.APIKey{},
-			&types.Node{},
-			&types.Policy{},
-		)
+		// Credentials use the migration's explicit DDL (AutoMigrate cannot
+		// express its CHECK constraints), created before Node so the
+		// nodes.auth_key_id foreign key to credentials(id) can be created.
+		err := tx.AutoMigrate(&types.User{})
+		if err != nil {
+			return err
+		}
+
+		err = ensureCredentialsTable(tx)
+		if err != nil {
+			return err
+		}
+
+		err = tx.AutoMigrate(&types.Node{}, &types.Policy{})
 		if err != nil {
 			return err
 		}
@@ -828,12 +144,11 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 		// to ensure we can recreate them in the correct format
 		dropIndexes := []string{
 			`DROP INDEX IF EXISTS "idx_users_deleted_at"`,
-			`DROP INDEX IF EXISTS "idx_api_keys_prefix"`,
 			`DROP INDEX IF EXISTS "idx_policies_deleted_at"`,
 			`DROP INDEX IF EXISTS "idx_provider_identifier"`,
 			`DROP INDEX IF EXISTS "idx_name_provider_identifier"`,
 			`DROP INDEX IF EXISTS "idx_name_no_provider_identifier"`,
-			`DROP INDEX IF EXISTS "idx_pre_auth_keys_prefix"`,
+			`DROP INDEX IF EXISTS "idx_nodes_auth_key_id"`,
 		}
 
 		for _, dropSQL := range dropIndexes {
@@ -846,12 +161,11 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 		// Recreate indexes without backticks to match schema.sql format
 		indexes := []string{
 			`CREATE INDEX idx_users_deleted_at ON users(deleted_at)`,
-			`CREATE UNIQUE INDEX idx_api_keys_prefix ON api_keys(prefix)`,
 			`CREATE INDEX idx_policies_deleted_at ON policies(deleted_at)`,
 			`CREATE UNIQUE INDEX idx_provider_identifier ON users(provider_identifier) WHERE provider_identifier IS NOT NULL`,
 			`CREATE UNIQUE INDEX idx_name_provider_identifier ON users(name, provider_identifier)`,
 			`CREATE UNIQUE INDEX idx_name_no_provider_identifier ON users(name) WHERE provider_identifier IS NULL`,
-			`CREATE UNIQUE INDEX idx_pre_auth_keys_prefix ON pre_auth_keys(prefix) WHERE prefix IS NOT NULL AND prefix != ''`,
+			`CREATE INDEX idx_nodes_auth_key_id ON nodes(auth_key_id)`,
 		}
 
 		for _, indexSQL := range indexes {
@@ -861,7 +175,7 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 			}
 		}
 
-		return nil
+		return addDeviceApproval(tx)
 	})
 
 	err = runMigrations(cfg.Database, dbConn, migrations)
@@ -887,21 +201,26 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 	// This is currently only done on sqlite as squibble does not
 	// support Postgres and we use our sqlite schema as our source of
 	// truth.
-	if cfg.Database.Type == types.DatabaseSqlite {
+	if cfg.Database.IsSQLite() {
 		sqlConn, err := dbConn.DB()
 		if err != nil {
 			return nil, fmt.Errorf("getting DB from gorm: %w", err)
 		}
 
-		// or else it blocks...
-		sqlConn.SetMaxIdleConns(maxIdleConns)
-
-		sqlConn.SetMaxOpenConns(maxOpenConns)
-		defer sqlConn.SetMaxIdleConns(1)
-		defer sqlConn.SetMaxOpenConns(1)
-
-		ctx, cancel := context.WithTimeout(context.Background(), contextTimeoutSecs*time.Second)
+		// Read-only and short, so it finishes like the migrations before it:
+		// a stop cut short here would read as an invalid schema. The caller
+		// checks ctx after.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), contextTimeout)
 		defer cancel()
+
+		// squibble nests queries. Without WAL a second connection would
+		// hang: its opening pragmas write, and the write waits for the
+		// first connection's read.
+		conn, err := sqlConn.Conn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("getting connection for schema validation: %w", err)
+		}
+		defer conn.Close()
 
 		opts := squibble.DigestOptions{
 			IgnoreTables: []string{
@@ -913,31 +232,839 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 			},
 		}
 
-		if err := squibble.Validate(ctx, sqlConn, dbSchema, &opts); err != nil { //nolint:noinlineerr
+		//nolint:noinlineerr
+		if err := squibble.Validate(ctx, conn, dbSchema, &opts); err != nil {
 			return nil, fmt.Errorf("validating schema: %w", err)
 		}
 	}
 
 	db := HSDatabase{
-		DB:  dbConn,
-		cfg: cfg,
+		lock: lock,
+		DB:   dbConn,
+		cfg:  cfg,
 	}
 
 	return &db, err
 }
 
-func openDB(cfg types.DatabaseConfig) (*gorm.DB, error) {
+// The errors of [OpenAsIs] for a database it does not open.
+var (
+	ErrDatabaseMissing = errors.New("the database does not exist")
+	ErrNotHeadscale    = errors.New("this is not a Headscale database")
+	ErrSchemaOlder     = errors.New(
+		"the database's schema is older than this headscale's",
+	)
+	ErrSchemaUnknown = errors.New(
+		"the database has a migration that this headscale does not know",
+	)
+	// ErrInUse is a database that another connection has open, such as a
+	// server's, which a write would change under it.
+	ErrInUse = errors.New("another program has the database open")
+	// ErrNeedsRecovery is a database that a read-only open cannot read as
+	// a server would find it: a write a crash left half done, which only a
+	// writer can roll back or index.
+	ErrNeedsRecovery = errors.New(
+		"the database holds a write that was not finished, which only a writer can recover",
+	)
+)
+
+// VersionError is a database that a headscale of another minor version
+// last opened: the server refuses it, and its schema and rules are that
+// version's.
+type VersionError struct{ Stored, Current string }
+
+func (e *VersionError) Error() string {
+	return "the database was last opened by headscale " + e.Stored + ", and this is " + e.Current
+}
+
+// releasedMigrations are the migrations that releases up to v0.29 ran,
+// which this build no longer lists: a database that went through them
+// records them.
+var releasedMigrations = []string{
+	"202312101416",
+	"202312101430",
+	"202402151347",
+	"2024041121742",
+	"202406021630",
+	"202407191627",
+	"202408181235",
+	"202409271400",
+	"202412131220",
+	"202501221827",
+	"202501311657",
+	"202502070949",
+	"202502131714",
+	"202502171819",
+	"202505091439",
+	"202505141324",
+	"202505211519-node-user-optional-tags",
+	"202505231615-preauthkey-user-optional-tags-user",
+	"202507021200",
+	"202510311551",
+	"202511011637-preauthkey-bcrypt",
+	"202511101554-drop-old-idx",
+	"202511122344-remove-newline-index",
+	"202511131445-node-forced-tags-to-tags",
+	"202601121700-migrate-hostinfo-request-tags",
+	"202602201200-clear-tagged-node-user-id",
+	"202605221435-clear-zero-time-node-expiry",
+}
+
+// OpenAsIs opens the database cfg names as it is, for a tool that works on
+// the database of a stopped server: it runs no migration, writes no
+// version, creates no directory or table, and changes no setting that
+// SQLite keeps in the file. With readOnly the database is not written: a
+// read-only SQLite open, a read-only transaction on PostgreSQL; a SQLite
+// database that needs a writer to recover is ErrNeedsRecovery. A write on
+// SQLite is ErrInUse when another process has the database open with the
+// write-ahead log, as a server does from its start to its end. Refused:
+// a database with a migration this build does not know or without one it
+// lists, and one a headscale of another minor version last opened.
+func OpenAsIs(cfg *types.Config, readOnly bool) (*HSDatabase, error) {
+	silent := &gorm.Config{
+		Logger:         logger.Default.LogMode(logger.Silent),
+		TranslateError: true,
+	}
+
+	var (
+		db  *gorm.DB
+		err error
+	)
+
+	switch {
+	case cfg.Database.IsSQLite():
+		path := cfg.SQLitePath()
+
+		_, err = os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%s: %w", path, ErrDatabaseMissing)
+		}
+
+		c := sqliteconfig.ReadOnly(path)
+		if !readOnly {
+			// No journal mode, auto vacuum or synchronous: each is kept in
+			// the file or changes it, and the server sets them when it starts.
+			c = &sqliteconfig.Config{
+				Path:              path,
+				BusyTimeout:       sqliteconfig.DefaultBusyTimeout,
+				WALAutocheckpoint: -1,
+				ForeignKeys:       true,
+				TxLock:            sqliteconfig.TxLockImmediate,
+			}
+		}
+
+		u, err := c.ToURL()
+		if err != nil {
+			return nil, fmt.Errorf("building sqlite connection URL: %w", err)
+		}
+
+		// mode=rw opens the file only if it is there; ReadOnly has mode=ro.
+		// The connection is an ordinary one: in exclusive locking mode it
+		// would take the write-ahead log for itself and, closing, check it
+		// into the file and remove it under a server that has it open.
+		if !readOnly {
+			u += "&mode=rw"
+		}
+
+		db, err = gorm.Open(sqlite.Open(u), silent)
+		if err != nil {
+			return nil, sqliteAsIs(err, readOnly)
+		}
+
+		sqlDB, err := db.DB()
+		if err != nil {
+			return nil, err
+		}
+
+		sqlDB.SetMaxOpenConns(1)
+
+	case cfg.Database.Type == types.DatabasePostgres:
+		pg := cfg.Database.Postgres
+
+		pass, err := types.ResolveSecret("database.postgres.pass", string(pg.Pass))
+		if err != nil {
+			return nil, err
+		}
+
+		pg.Pass = types.Secret(pass)
+
+		dsn, err := url.Parse(pg.DSN())
+		if err != nil {
+			return nil, err
+		}
+
+		if readOnly {
+			q := dsn.Query()
+			q.Set("default_transaction_read_only", "on")
+			dsn.RawQuery = q.Encode()
+		}
+
+		db, err = gorm.Open(postgres.Open(dsn.String()), silent)
+		if err != nil {
+			return nil, err
+		}
+
+	default:
+		return nil, fmt.Errorf(
+			"database of type %s is not supported: %w",
+			cfg.Database.Type,
+			errDatabaseNotSupported,
+		)
+	}
+
+	hsdb := &HSDatabase{DB: db, cfg: cfg, asIs: true}
+
+	// The first read takes the locks and finds what a crash left; a check
+	// of a table that hides its error must not come first.
+	first := "SELECT count(*) FROM pg_catalog.pg_tables"
+	if cfg.Database.IsSQLite() {
+		first = "SELECT count(*) FROM sqlite_master"
+	}
+
+	err = db.Exec(first).Error
+	if err == nil && cfg.Database.IsSQLite() {
+		// After the first read, which opened the -shm of this connection:
+		// another process that has the database open holds it too.
+		held, herr := othersHoldWAL(cfg.SQLitePath())
+
+		switch {
+		case herr != nil:
+			err = fmt.Errorf(
+				"asking whether another program has the database open: %w",
+				herr,
+			)
+		case held && !readOnly:
+			err = fmt.Errorf("%w: another process holds its write-ahead log", ErrInUse)
+		}
+
+		hsdb.othersOpen = held
+	}
+
+	if err == nil {
+		err = checkSchema(db)
+	}
+
+	if err != nil {
+		_ = hsdb.Close()
+
+		if cfg.Database.IsSQLite() {
+			return nil, sqliteAsIs(err, readOnly)
+		}
+
+		return nil, err
+	}
+
+	return hsdb, nil
+}
+
+// sqliteAsIs is err of a SQLite database opened as it is, said by what it
+// means for the tool: busy is another connection that holds the database,
+// and a read-only open that SQLite cannot use is a database to recover.
+func sqliteAsIs(err error, readOnly bool) error {
+	switch code := sqliteCode(err); {
+	case code == sqliteBusy:
+		return fmt.Errorf("%w: %w", ErrInUse, err)
+	case readOnly && (code == sqliteReadOnly || code == sqliteCantOpen):
+		return fmt.Errorf("%w: %w", ErrNeedsRecovery, err)
+	case code == sqliteNotADB:
+		return fmt.Errorf("%w: it is not a SQLite file", ErrNotHeadscale)
+	}
+
+	return err
+}
+
+// OtherSessions is how many other sessions have the database open: on
+// PostgreSQL, the sessions of other clients, which a server on another
+// host is one of and cannot be told from; 0 on SQLite, which a write of
+// OpenAsIs holds for itself.
+func (hsdb *HSDatabase) OtherSessions() (int, error) {
+	if hsdb.cfg.Database.Type != types.DatabasePostgres {
+		return 0, nil
+	}
+
+	var n int
+
+	err := hsdb.DB.Raw("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()").
+		Scan(&n).
+		Error
+
+	return n, err
+}
+
+// OthersOpen reports whether another process had the SQLite database open
+// with the write-ahead log when OpenAsIs opened it for a read, such as a
+// server: what is stored may then not be what is in force. A write of
+// OpenAsIs is refused then.
+func (hsdb *HSDatabase) OthersOpen() bool { return hsdb.othersOpen }
+
+// The primary result codes of SQLite that OpenAsIs tells apart.
+const (
+	sqliteBusy     = 5
+	sqliteReadOnly = 8
+	sqliteCantOpen = 14
+	sqliteNotADB   = 26
+)
+
+// sqliteCode is the primary result code of a SQLite error, 0 for another.
+func sqliteCode(err error) int {
+	var e interface{ Code() int }
+	if errors.As(err, &e) {
+		return e.Code() & 0xff
+	}
+
+	return 0
+}
+
+// checkSchema holds that db is a database of this build: every migration
+// it lists recorded, none recorded that neither it nor a release before
+// it ran, and last opened by this minor version, as the server's start
+// requires. A database with no record of migrations is not Headscale's.
+func checkSchema(db *gorm.DB) error {
+	err := checkMinimumMigration(db)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrSchemaOlder, err)
+	}
+
+	if !db.Migrator().HasTable("migrations") {
+		return fmt.Errorf("%w: it has no migrations table", ErrNotHeadscale)
+	}
+
+	var ids []string
+
+	err = db.Table("migrations").Pluck("id", &ids).Error
+	if err != nil {
+		return fmt.Errorf("reading migrations: %w", err)
+	}
+
+	if len(ids) == 0 {
+		return fmt.Errorf("%w: it records no migration", ErrNotHeadscale)
+	}
+
+	known := migrationList()
+
+	for _, m := range known {
+		if !slices.Contains(ids, m.ID) {
+			return fmt.Errorf("%w: it lacks the migration %s", ErrSchemaOlder, m.ID)
+		}
+	}
+
+	for _, id := range ids {
+		listed := slices.ContainsFunc(
+			known,
+			func(m *gormigrate.Migration) bool { return m.ID == id },
+		)
+		if id != "SCHEMA_INIT" && !listed && !slices.Contains(releasedMigrations, id) {
+			return fmt.Errorf("%w: %s", ErrSchemaUnknown, id)
+		}
+	}
+
+	return checkVersion(db)
+}
+
+// checkVersion is the rule of the server's start on the stored version,
+// read as it is: a database of a release is opened only by its minor
+// version. A development build on either side is not compared, as the
+// server does not, and a database with no version table has none stored.
+func checkVersion(db *gorm.DB) error {
+	current := types.GetVersionInfo().Version
+	if isDev(current) || !db.Migrator().HasTable("database_versions") {
+		return nil
+	}
+
+	stored, err := getDatabaseVersion(db)
+	if err != nil || stored == "" || isDev(stored) {
+		return err
+	}
+
+	c, err := parseVersion(current)
+	if err != nil {
+		return fmt.Errorf("parsing current version: %w", err)
+	}
+
+	s, err := parseVersion(stored)
+	if err != nil {
+		return fmt.Errorf("parsing stored database version: %w", err)
+	}
+
+	if c.Major != s.Major || c.Minor != s.Minor {
+		return &VersionError{Stored: stored, Current: current}
+	}
+
+	return nil
+}
+
+// migrationList is every migration of this build, in order. Its IDs are the
+// schema this build knows.
+//
+//nolint:gocyclo,maintidx // migration closures inflate the count; each is linear
+func migrationList() []*gormigrate.Migration {
+	return []*gormigrate.Migration{
+		// New migrations must be added as transactions at the end of this list.
+		// Migrations start from v0.29.0; older databases are rejected by
+		// checkMinimumMigration and must upgrade one minor release at a time
+		// to the latest 0.29.x first.
+		//
+		// Rules:
+		// - NEVER use gorm.AutoMigrate, write the exact migration steps needed
+		// - AutoMigrate depends on the struct staying exactly the same, which it won't over time.
+		// - Never write migrations that requires foreign keys to be disabled.
+		// - ALL errors in migrations must be handled properly.
+		// Shipped in 0.29.1.
+		// TODO(kradalby): remove in 0.31, which upgrades only from 0.30.
+		{
+			// Recover user_id on untagged nodes detached by the earlier
+			// version of 202602201200-clear-tagged-node-user-id, which
+			// treated tags='null' as tagged and cleared the user. This
+			// repairs databases that already upgraded to 0.29.0; databases
+			// that took the fixed migration find nothing to repair.
+			// Recovery is best-effort: the owner is re-derived from the
+			// node's pre-auth key, so nodes registered via CLI/OIDC (no
+			// pre-auth key) cannot be recovered and must be reassigned
+			// manually.
+			// Fixes: https://github.com/juanfont/headscale/issues/3323
+			ID: "202606181200-recover-null-tags-node-user-id",
+			Migrate: func(tx *gorm.DB) error {
+				err := tx.Exec(`
+UPDATE nodes
+SET user_id = (
+SELECT pak.user_id FROM pre_auth_keys pak WHERE pak.id = nodes.auth_key_id
+)
+WHERE user_id IS NULL
+AND auth_key_id IS NOT NULL
+AND (tags IS NULL OR tags = '' OR tags = '[]' OR tags = 'null');
+					`).Error
+				if err != nil {
+					return fmt.Errorf("recovering user_id on untagged nodes: %w", err)
+				}
+
+				return nil
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		// 0.30 development: columns and tables that 202609231300 reads.
+		// TODO(kradalby): remove in 0.31 with the credentials migration.
+		{
+			// Add an optional owning user to API keys so the v2 API can
+			// create user-owned (untagged) auth keys, mirroring Tailscale's
+			// "key owned by the creating identity".
+			ID: "202606191500-api-key-user-id",
+			Migrate: func(tx *gorm.DB) error {
+				if !tx.Migrator().HasColumn(&types.APIKey{}, "user_id") {
+					err := tx.Migrator().AddColumn(&types.APIKey{}, "user_id")
+					if err != nil {
+						return fmt.Errorf("adding user_id to api_keys: %w", err)
+					}
+				}
+
+				return nil
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Add a free-text description to pre-auth keys, set via the
+			// v2 keys API.
+			ID: "202606191501-pre-auth-key-description",
+			Migrate: func(tx *gorm.DB) error {
+				if !tx.Migrator().HasColumn(&types.PreAuthKey{}, "description") {
+					err := tx.Migrator().AddColumn(&types.PreAuthKey{}, "description")
+					if err != nil {
+						return fmt.Errorf("adding description to pre_auth_keys: %w", err)
+					}
+				}
+
+				return nil
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Add a revoked timestamp to pre-auth keys. The v2 API's DELETE
+			// soft-revokes a key (set revoked = now) rather than destroying
+			// it; the row is reaped later by the background collector.
+			ID: "202606201200-pre-auth-key-revoked",
+			Migrate: func(tx *gorm.DB) error {
+				if !tx.Migrator().HasColumn(&types.PreAuthKey{}, "revoked") {
+					err := tx.Migrator().AddColumn(&types.PreAuthKey{}, "revoked")
+					if err != nil {
+						return fmt.Errorf("adding revoked to pre_auth_keys: %w", err)
+					}
+				}
+
+				return nil
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Add the OAuth client + access token tables backing the v2 API's
+			// OAuth client-credentials flow. They mirror the api_keys /
+			// pre_auth_keys security model: a public id/prefix plus an Argon2id
+			// hash of the secret.
+			//
+			// SQLite uses explicit DDL that matches schema.sql byte-for-byte
+			// (the squibble digest is the SQLite source of truth). Postgres,
+			// which has no digest and rejects SQLite-isms like AUTOINCREMENT,
+			// uses dialect-aware AutoMigrate, mirroring InitSchema's fresh-DB
+			// table creation so an existing Postgres deployment can upgrade.
+			ID: "202606211200-oauth-clients-and-tokens",
+			Migrate: func(tx *gorm.DB) error {
+				if tx.Migrator().HasTable(&types.OAuthClient{}) &&
+					tx.Migrator().HasTable(&types.OAuthAccessToken{}) {
+					return nil
+				}
+
+				if tx.Name() != "sqlite" {
+					return tx.AutoMigrate(&types.OAuthClient{}, &types.OAuthAccessToken{})
+				}
+
+				if !tx.Migrator().HasTable(&types.OAuthClient{}) {
+					err := tx.Exec(`CREATE TABLE oauth_clients(
+  id integer PRIMARY KEY AUTOINCREMENT,
+  client_id text,
+  secret_hash blob,
+  scopes text,
+  tags text,
+  description text,
+  user_id integer,
+  created_at datetime,
+  revoked datetime
+)`).Error
+					if err != nil {
+						return fmt.Errorf("creating oauth_clients table: %w", err)
+					}
+
+					err = tx.Exec(
+						`CREATE UNIQUE INDEX idx_oauth_clients_client_id ON oauth_clients(client_id)`,
+					).Error
+					if err != nil {
+						return fmt.Errorf("creating oauth_clients index: %w", err)
+					}
+				}
+
+				if !tx.Migrator().HasTable(&types.OAuthAccessToken{}) {
+					err := tx.Exec(`CREATE TABLE oauth_access_tokens(
+  id integer PRIMARY KEY AUTOINCREMENT,
+  prefix text,
+  hash blob,
+  client_id text,
+  scopes text,
+  tags text,
+  expiration datetime,
+  created_at datetime
+)`).Error
+					if err != nil {
+						return fmt.Errorf("creating oauth_access_tokens table: %w", err)
+					}
+
+					err = tx.Exec(
+						`CREATE UNIQUE INDEX idx_oauth_access_tokens_prefix ON oauth_access_tokens(prefix)`,
+					).Error
+					if err != nil {
+						return fmt.Errorf("creating oauth_access_tokens index: %w", err)
+					}
+				}
+
+				return nil
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		// Shipped in 0.29.3.
+		// TODO(kradalby): remove in 0.31, which upgrades only from 0.30.
+		{
+			// Clear stale key expiry on tagged nodes. A tagged node is
+			// owned by its tags and never expires (KB 1068), but a buggy
+			// handleLogout stamped a past expiry on it, leaving it
+			// permanently Expired and unable to re-authenticate. The
+			// buggy writer is fixed, so this only repairs rows written
+			// before the upgrade; a fixed server cannot recreate them.
+			// Match the tagged-node predicate of 0.29's
+			// clear-tagged-node-user-id migration (a nil tags slice
+			// marshals to 'null', so exclude it).
+			// Fixes: https://github.com/juanfont/headscale/issues/3371
+			ID: "202607241200-clear-tagged-node-expiry",
+			Migrate: func(tx *gorm.DB) error {
+				err := tx.Exec(`
+UPDATE nodes
+SET expiry = NULL
+WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
+AND expiry IS NOT NULL;
+					`).Error
+				if err != nil {
+					return fmt.Errorf("clearing expiry on tagged nodes: %w", err)
+				}
+
+				return nil
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		// 0.30: unified credentials table (InitSchema keeps ensureCredentialsTable).
+		// TODO(kradalby): remove in 0.31 with the credentials migration.
+		{
+			// Create the unified credentials table; the next migration
+			// backfills it. Explicit DDL for both dialects (no AutoMigrate).
+			ID:       "202609231200-create-credentials",
+			Migrate:  ensureCredentialsTable,
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Move every credential into the unified table and drop the
+			// per-kind tables (see migrateToCredentials).
+			ID: "202609231300-migrate-to-credentials",
+			Migrate: func(tx *gorm.DB) error {
+				// Already migrated (e.g. fresh DB via InitSchema): nothing to do.
+				if !tx.Migrator().HasTable("pre_auth_keys") &&
+					!tx.Migrator().HasTable("api_keys") {
+					return nil
+				}
+
+				return tx.Transaction(migrateToCredentials)
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Records which approved routes only auto-approval granted. It
+			// starts empty: the current policy cannot tell which earlier
+			// approvals were automatic, so all of them stay as an admin's.
+			ID: "202610211200-node-auto-approved-routes",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.Transaction(func(tx *gorm.DB) error {
+					return tx.Exec(
+						`ALTER TABLE nodes ADD COLUMN auto_approved_routes text`,
+					).Error
+				})
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Store a node's ephemeral flag on the node, taken from the
+			// key it references, so a login with another key keeps it.
+			ID: "202610211300-node-ephemeral",
+			Migrate: func(tx *gorm.DB) error {
+				// The column and backfill commit together, before gormigrate
+				// records the migration; a stop in between leaves both done.
+				if tx.Migrator().HasColumn(&types.Node{}, "ephemeral") {
+					return nil
+				}
+
+				return tx.Transaction(func(tx *gorm.DB) error {
+					colType := "numeric"
+					if tx.Name() != sqlite.DriverName {
+						colType = "boolean"
+					}
+
+					err := tx.Exec(
+						`ALTER TABLE nodes ADD COLUMN ephemeral ` + colType + ` DEFAULT false`,
+					).Error
+					if err != nil {
+						return fmt.Errorf("adding ephemeral to nodes: %w", err)
+					}
+
+					err = tx.Exec(
+						`
+UPDATE nodes SET ephemeral = true
+WHERE auth_key_id IN (
+SELECT id FROM credentials WHERE kind = ? AND ephemeral = true
+);
+						`,
+						types.CredentialPreAuthKey,
+					).Error
+					if err != nil {
+						return fmt.Errorf("backfilling ephemeral on nodes: %w", err)
+					}
+
+					return nil
+				})
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Mark the auth keys an OAuth access token makes. A database
+			// that got the credentials table from the DDL above already
+			// has the column; no released version made keys from tokens,
+			// so existing rows stay false.
+			ID: "202610221200-credential-created-by-token",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.Transaction(func(tx *gorm.DB) error {
+					if tx.Migrator().HasColumn(&types.Credential{}, "created_by_token") {
+						return nil
+					}
+
+					colType := "numeric"
+					if tx.Name() != sqlite.DriverName {
+						colType = "boolean"
+					}
+
+					err := tx.Exec(
+						`ALTER TABLE credentials ADD COLUMN created_by_token ` + colType + ` DEFAULT false`,
+					).Error
+					if err != nil {
+						return fmt.Errorf(
+							"adding created_by_token to credentials: %w",
+							err,
+						)
+					}
+
+					return nil
+				})
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// The source IP of each node's latest authenticated control
+			// connection. Existing rows stay NULL until the node next connects.
+			ID: "202611041200-node-last-control-address",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.Transaction(func(tx *gorm.DB) error {
+					if tx.Migrator().HasColumn(&types.Node{}, "last_control_address") {
+						return nil
+					}
+
+					return tx.Exec(
+						`ALTER TABLE nodes ADD COLUMN last_control_address text`,
+					).Error
+				})
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Key expiry becomes a switch beside the expiry time, as on
+			// Tailscale. Tagged nodes had expiry turned off by clearing the
+			// time; the switch now says so, so they still never expire. A
+			// tagged node with a stored time got it from an admin or a
+			// logout and expired by it, so its key expiry stays on.
+			ID: "202611171200-node-key-expiry-disabled",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.Transaction(func(tx *gorm.DB) error {
+					if tx.Migrator().HasColumn(&types.Node{}, "key_expiry_disabled") {
+						return nil
+					}
+
+					colType := "numeric"
+					if tx.Name() != sqlite.DriverName {
+						colType = "boolean"
+					}
+
+					err := tx.Exec(
+						`ALTER TABLE nodes ADD COLUMN key_expiry_disabled ` + colType + ` DEFAULT false`,
+					).Error
+					if err != nil {
+						return fmt.Errorf("adding key_expiry_disabled to nodes: %w", err)
+					}
+
+					// The tagged-node predicate of 202607241200-clear-tagged-node-expiry.
+					err = tx.Exec(`
+UPDATE nodes SET key_expiry_disabled = true
+WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
+	AND expiry IS NULL;
+						`).Error
+					if err != nil {
+						return fmt.Errorf("disabling key expiry on tagged nodes: %w", err)
+					}
+
+					return nil
+				})
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// Who made a node or a credential, apart from its owner: a
+			// tagged node keeps the user who registered it, and a key one
+			// user made for another can say so. Nothing records it today,
+			// so existing rows stay NULL. A user delete nulls it (no
+			// foreign key: nodes come from AutoMigrate on a fresh
+			// database, which would not add one).
+			ID: "202611201200-created-by-user",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.Transaction(func(tx *gorm.DB) error {
+					colType := "integer"
+					if tx.Name() != sqlite.DriverName {
+						colType = "bigint"
+					}
+
+					for _, table := range []any{&types.Node{}, &types.Credential{}} {
+						if tx.Migrator().HasColumn(table, "created_by_user_id") {
+							continue
+						}
+
+						stmt := &gorm.Statement{DB: tx}
+
+						err := stmt.Parse(table)
+						if err != nil {
+							return fmt.Errorf("reading the table of %T: %w", table, err)
+						}
+
+						err = tx.Exec(
+							`ALTER TABLE ` + stmt.Table + ` ADD COLUMN created_by_user_id ` + colType,
+						).Error
+						if err != nil {
+							return fmt.Errorf(
+								"adding created_by_user_id to %s: %w",
+								stmt.Table,
+								err,
+							)
+						}
+					}
+
+					return nil
+				})
+			},
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			// When a node first joined with an auth key. Nothing recorded
+			// it, so existing rows stay NULL: a node's creation time is not
+			// when the key it now refers to was first used, and the used
+			// flag keeps meaning what it meant.
+			ID:       "202611252300-credential-first-used",
+			Migrate:  addCredentialFirstUsed,
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+		{
+			ID:       "202612041500-device-approval",
+			Migrate:  addDeviceApproval,
+			Rollback: func(db *gorm.DB) error { return nil },
+		},
+	}
+}
+
+// addCredentialFirstUsed adds credentials.first_used.
+func addCredentialFirstUsed(tx *gorm.DB) error {
+	return tx.Transaction(func(tx *gorm.DB) error {
+		if tx.Migrator().HasColumn(&types.Credential{}, "first_used") {
+			return nil
+		}
+
+		colType := "datetime"
+		if tx.Name() != sqlite.DriverName {
+			colType = "timestamptz"
+		}
+
+		err := tx.Exec(`ALTER TABLE credentials ADD COLUMN first_used ` + colType).Error
+		if err != nil {
+			return fmt.Errorf("adding first_used to credentials: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// openDB opens the database cfg names; sqlitePath is database.sqlite.path
+// resolved.
+func openDB(cfg types.DatabaseConfig, sqlitePath string) (*gorm.DB, error) {
 	// TODO(kradalby): Integrate this with zerolog
 	var dbLogger logger.Interface
 	if cfg.Debug {
-		dbLogger = util.NewDBLogWrapper(&log.Logger, cfg.Gorm.SlowThreshold, cfg.Gorm.SkipErrRecordNotFound, cfg.Gorm.ParameterizedQueries)
+		dbLogger = util.NewDBLogWrapper(
+			&log.Logger,
+			time.Duration(cfg.Gorm.SlowThreshold)*time.Millisecond,
+			cfg.Gorm.SkipErrRecordNotFound,
+			cfg.Gorm.ParameterizedQueries,
+		)
 	} else {
 		dbLogger = logger.Default.LogMode(logger.Silent)
 	}
 
-	switch cfg.Type {
-	case types.DatabaseSqlite:
-		dir := filepath.Dir(cfg.Sqlite.Path)
+	switch {
+	case cfg.IsSQLite():
+		dir := filepath.Dir(sqlitePath)
 
 		err := util.EnsureDir(dir)
 		if err != nil {
@@ -945,15 +1072,20 @@ func openDB(cfg types.DatabaseConfig) (*gorm.DB, error) {
 		}
 
 		log.Info().
-			Str("database", types.DatabaseSqlite).
-			Str("path", cfg.Sqlite.Path).
+			Str("database", string(types.DatabaseSqlite)).
+			Str("path", sqlitePath).
 			Msg("Opening database")
 
 		// Build SQLite configuration with pragmas set at connection time
-		sqliteConfig := sqliteconfig.Default(cfg.Sqlite.Path)
+		sqliteConfig := sqliteconfig.Default(sqlitePath)
 		if cfg.Sqlite.WriteAheadLog {
-			sqliteConfig.JournalMode = sqliteconfig.JournalModeWAL
 			sqliteConfig.WALAutocheckpoint = cfg.Sqlite.WALAutoCheckPoint
+		} else {
+			// The journal mode persists in the file, so leaving it unset keeps
+			// a database an earlier run put in WAL mode there. FULL is SQLite's
+			// default for a rollback journal; NORMAL can corrupt it on power loss.
+			sqliteConfig.JournalMode = sqliteconfig.JournalModeDelete
+			sqliteConfig.Synchronous = sqliteconfig.SynchronousFull
 		}
 
 		connectionURL, err := sqliteConfig.ToURL()
@@ -961,11 +1093,17 @@ func openDB(cfg types.DatabaseConfig) (*gorm.DB, error) {
 			return nil, fmt.Errorf("building sqlite connection URL: %w", err)
 		}
 
+		// No PrepareStmt: its cache can wait on the one connection a transaction holds.
+		// An outside query can publish a pending cached statement while waiting
+		// for that connection. If the transaction requests the same statement,
+		// it waits for preparation, deadlocking both callers. The regression
+		// test TestSQLiteSameQueryInAndOutsideTransaction covers this ordering.
 		db, err := gorm.Open(
 			sqlite.Open(connectionURL),
 			&gorm.Config{
-				PrepareStmt: cfg.Gorm.PrepareStmt,
-				Logger:      dbLogger,
+				Logger: dbLogger,
+				// Callers match gorm.ErrDuplicatedKey, not driver text.
+				TranslateError: true,
 			},
 		)
 		if err != nil {
@@ -986,37 +1124,29 @@ func openDB(cfg types.DatabaseConfig) (*gorm.DB, error) {
 
 		return db, nil
 
-	case types.DatabasePostgres:
-		dbString := fmt.Sprintf(
-			"host=%s dbname=%s user=%s",
-			cfg.Postgres.Host,
-			cfg.Postgres.Name,
-			cfg.Postgres.User,
-		)
+	case cfg.Type == types.DatabasePostgres:
+		// Log the DSN without the password.
+		pg := cfg.Postgres
+		pg.Pass = ""
 
 		log.Info().
-			Str("database", types.DatabasePostgres).
-			Str("path", dbString).
+			Str(zf.Database, string(types.DatabasePostgres)).
+			Str(zf.Path, pg.DSN()).
 			Msg("Opening database")
 
-		if sslEnabled, err := strconv.ParseBool(cfg.Postgres.Ssl); err == nil { //nolint:noinlineerr
-			if !sslEnabled {
-				dbString += " sslmode=disable"
-			}
-		} else {
-			dbString += " sslmode=" + cfg.Postgres.Ssl
+		pass, err := types.ResolveSecret(
+			"database.postgres.pass",
+			string(cfg.Postgres.Pass),
+		)
+		if err != nil {
+			return nil, err
 		}
 
-		if cfg.Postgres.Port != 0 {
-			dbString += fmt.Sprintf(" port=%d", cfg.Postgres.Port)
-		}
+		pg.Pass = types.Secret(pass)
 
-		if cfg.Postgres.Pass != "" {
-			dbString += " password=" + cfg.Postgres.Pass
-		}
-
-		db, err := gorm.Open(postgres.Open(dbString), &gorm.Config{
-			Logger: dbLogger,
+		db, err := gorm.Open(postgres.Open(pg.DSN()), &gorm.Config{
+			Logger:         dbLogger,
+			TranslateError: true,
 		})
 		if err != nil {
 			return nil, err
@@ -1043,74 +1173,12 @@ func openDB(cfg types.DatabaseConfig) (*gorm.DB, error) {
 	)
 }
 
-func runMigrations(cfg types.DatabaseConfig, dbConn *gorm.DB, migrations *gormigrate.Gormigrate) error {
-	if cfg.Type == types.DatabaseSqlite {
-		// SQLite: Run migrations step-by-step, only disabling foreign keys when necessary
-
-		// List of migration IDs that require foreign keys to be disabled
-		// These are migrations that perform complex schema changes that GORM cannot handle safely with FK enabled
-		// NO NEW MIGRATIONS SHOULD BE ADDED HERE. ALL NEW MIGRATIONS MUST RUN WITH FOREIGN KEYS ENABLED.
-		migrationsRequiringFKDisabled := map[string]bool{
-			"202501221827": true, // Route table automigration with FK constraint issues
-			"202501311657": true, // PreAuthKey table automigration with FK constraint issues
-			// Add other migration IDs here as they are identified to need FK disabled
-		}
-
-		// Get the current foreign key status
-		var fkOriginallyEnabled int
-		if err := dbConn.Raw("PRAGMA foreign_keys").Scan(&fkOriginallyEnabled).Error; err != nil { //nolint:noinlineerr
-			return fmt.Errorf("checking foreign key status: %w", err)
-		}
-
-		// Get all migration IDs in order from the actual migration definitions
-		// Only IDs that are in the migrationsRequiringFKDisabled map will be processed with FK disabled
-		// any other new migrations are ran after.
-		migrationIDs := []string{
-			// v0.25.0
-			"202501221827",
-			"202501311657",
-			"202502070949",
-
-			// v0.26.0
-			"202502131714",
-			"202502171819",
-			"202505091439",
-			"202505141324",
-
-			// As of 2025-07-02, no new IDs should be added here.
-			// They will be ran by the migrations.Migrate() call below.
-		}
-
-		for _, migrationID := range migrationIDs {
-			log.Trace().Caller().Str("migration_id", migrationID).Msg("running migration")
-			needsFKDisabled := migrationsRequiringFKDisabled[migrationID]
-
-			if needsFKDisabled {
-				// Disable foreign keys for this migration
-				err := dbConn.Exec("PRAGMA foreign_keys = OFF").Error
-				if err != nil {
-					return fmt.Errorf("disabling foreign keys for migration %s: %w", migrationID, err)
-				}
-			} else {
-				// Ensure foreign keys are enabled for this migration
-				err := dbConn.Exec("PRAGMA foreign_keys = ON").Error
-				if err != nil {
-					return fmt.Errorf("enabling foreign keys for migration %s: %w", migrationID, err)
-				}
-			}
-
-			// Run up to this specific migration (will only run the next pending migration)
-			err := migrations.MigrateTo(migrationID)
-			if err != nil {
-				return fmt.Errorf("running migration %s: %w", migrationID, err)
-			}
-		}
-
-		if err := dbConn.Exec("PRAGMA foreign_keys = ON").Error; err != nil { //nolint:noinlineerr
-			return fmt.Errorf("restoring foreign keys: %w", err)
-		}
-
-		// Run the rest of the migrations
+func runMigrations(
+	cfg types.DatabaseConfig,
+	dbConn *gorm.DB,
+	migrations *gormigrate.Gormigrate,
+) error {
+	if cfg.IsSQLite() {
 		if err := migrations.Migrate(); err != nil { //nolint:noinlineerr
 			return err
 		}
@@ -1134,7 +1202,12 @@ func runMigrations(cfg types.DatabaseConfig, dbConn *gorm.DB, migrations *gormig
 		for rows.Next() {
 			var violation constraintViolation
 
-			err := rows.Scan(&violation.Table, &violation.RowID, &violation.Parent, &violation.ConstraintIndex)
+			err := rows.Scan(
+				&violation.Table,
+				&violation.RowID,
+				&violation.Parent,
+				&violation.ConstraintIndex,
+			)
 			if err != nil {
 				return err
 			}
@@ -1180,15 +1253,27 @@ func (hsdb *HSDatabase) PingDB(ctx context.Context) error {
 	return sqlDB.PingContext(ctx)
 }
 
+// Vacuum compacts a SQLite database in WAL mode, where the file otherwise
+// keeps the space of deleted rows; one opened by OpenAsIs stays as it is.
+// Interrupted by ctx, VACUUM rolls back and the database stays as it was.
+func (hsdb *HSDatabase) Vacuum(ctx context.Context) error {
+	if !hsdb.cfg.Database.IsSQLite() || !hsdb.cfg.Database.Sqlite.WriteAheadLog ||
+		hsdb.asIs {
+		return nil
+	}
+
+	return hsdb.DB.WithContext(ctx).Exec("VACUUM").Error
+}
+
 func (hsdb *HSDatabase) Close() error {
 	db, err := hsdb.DB.DB()
 	if err != nil {
 		return err
 	}
 
-	if hsdb.cfg.Database.Type == types.DatabaseSqlite && hsdb.cfg.Database.Sqlite.WriteAheadLog {
-		db.Exec("VACUUM") //nolint:errcheck,noctx
-	}
+	// The lock goes last: a second server may open the database only after
+	// this one is done with it.
+	defer closeLock(hsdb.lock)
 
 	return db.Close()
 }
@@ -1236,4 +1321,39 @@ func Write[T any](db *gorm.DB, fn func(tx *gorm.DB) (T, error)) (T, error) {
 	}
 
 	return ret, tx.Commit().Error
+}
+
+// lockPostgresDB takes the advisory lock on a connection of the pool, which
+// grows by one so max_open_conns still holds for queries.
+func lockPostgresDB(ctx context.Context, db *gorm.DB, maxOpen int) (io.Closer, error) {
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, err
+	}
+
+	if maxOpen > 0 {
+		sqlDB.SetMaxOpenConns(maxOpen + 1)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, lockTimeout)
+	defer cancel()
+
+	return lockPostgres(ctx, sqlDB)
+}
+
+// lockTimeout bounds taking the PostgreSQL lock.
+const lockTimeout = 30 * time.Second
+
+func closeLock(lock io.Closer) {
+	if lock != nil {
+		_ = lock.Close()
+	}
+}
+
+// closeGorm closes the connections under db, for a failed open.
+func closeGorm(db *gorm.DB) {
+	sqlDB, err := db.DB()
+	if err == nil {
+		_ = sqlDB.Close()
+	}
 }

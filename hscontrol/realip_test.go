@@ -50,10 +50,26 @@ func TestPrefixToIPNet(t *testing.T) {
 		in   netip.Prefix
 		want string
 	}{
-		{name: "v4", in: netip.MustParsePrefix("10.0.0.0/16"), want: "10.0.0.0/16"},
-		{name: "v4-host", in: netip.MustParsePrefix("127.0.0.1/32"), want: "127.0.0.1/32"},
-		{name: "v6", in: netip.MustParsePrefix("fd00::/8"), want: "fd00::/8"},
-		{name: "v6-host", in: netip.MustParsePrefix("::1/128"), want: "::1/128"},
+		{
+			name: "v4",
+			in:   netip.MustParsePrefix("10.0.0.0/16"),
+			want: "10.0.0.0/16",
+		},
+		{
+			name: "v4-host",
+			in:   netip.MustParsePrefix("127.0.0.1/32"),
+			want: "127.0.0.1/32",
+		},
+		{
+			name: "v6",
+			in:   netip.MustParsePrefix("fd00::/8"),
+			want: "fd00::/8",
+		},
+		{
+			name: "v6-host",
+			in:   netip.MustParsePrefix("::1/128"),
+			want: "::1/128",
+		},
 	}
 
 	for _, tt := range tests {
@@ -120,9 +136,12 @@ func TestTrustedProxyRealIP(t *testing.T) {
 			wantStripped: []string{"True-Client-IP", "X-Real-IP", "X-Forwarded-For"},
 		},
 		{
-			name:         "untrusted/keeps-unrelated-header",
-			remoteAddr:   "203.0.113.1:1234",
-			headers:      map[string]string{"User-Agent": "curl/8", "X-Real-IP": "1.2.3.4"},
+			name:       "untrusted/keeps-unrelated-header",
+			remoteAddr: "203.0.113.1:1234",
+			headers: map[string]string{
+				"User-Agent": "curl/8",
+				"X-Real-IP":  "1.2.3.4",
+			},
 			wantRemote:   "203.0.113.1:1234",
 			wantStripped: []string{"X-Real-IP"},
 			wantKept:     map[string]string{"User-Agent": "curl/8"},
@@ -133,29 +152,22 @@ func TestTrustedProxyRealIP(t *testing.T) {
 			wantRemote: "10.0.0.5:1234",
 		},
 		{
-			name:       "trusted/x-real-ip",
+			name:       "trusted/x-real-ip-ignored",
 			remoteAddr: "10.0.0.5:1234",
 			headers:    map[string]string{"X-Real-IP": "1.2.3.4"},
-			wantRemote: "1.2.3.4",
+			wantRemote: "10.0.0.5:1234",
 		},
 		{
-			name:       "trusted/true-client-ip-wins-over-others",
+			// A proxy that adds to X-Forwarded-For and passes the client's
+			// True-Client-IP and X-Real-IP through, as nginx does unless told.
+			name:       "trusted/client-set-headers-lose-to-xff",
 			remoteAddr: "10.0.0.5:1234",
 			headers: map[string]string{
 				"True-Client-IP":  "1.2.3.4",
 				"X-Real-IP":       "5.6.7.8",
 				"X-Forwarded-For": "9.10.11.12",
 			},
-			wantRemote: "1.2.3.4",
-		},
-		{
-			name:       "trusted/x-real-ip-wins-over-xff",
-			remoteAddr: "10.0.0.5:1234",
-			headers: map[string]string{
-				"X-Real-IP":       "1.2.3.4",
-				"X-Forwarded-For": "9.10.11.12",
-			},
-			wantRemote: "1.2.3.4",
+			wantRemote: "9.10.11.12",
 		},
 		{
 			name:       "trusted/xff-rightmost-walk-discards-trusted-hop",
@@ -170,9 +182,9 @@ func TestTrustedProxyRealIP(t *testing.T) {
 			wantRemote: "10.0.0.5:1234",
 		},
 		{
-			name:       "trusted/ipv6-peer-v6-real-ip",
+			name:       "trusted/ipv6-peer-v6-xff",
 			remoteAddr: "[fd00::1]:1234",
-			headers:    map[string]string{"X-Real-IP": "2001:db8::1"},
+			headers:    map[string]string{"X-Forwarded-For": "2001:db8::1"},
 			wantRemote: "2001:db8::1",
 		},
 		{
@@ -209,7 +221,13 @@ func TestTrustedProxyRealIP(t *testing.T) {
 			}
 
 			for k, v := range tt.wantKept {
-				assert.Equal(t, v, observed.Header.Get(k), "header %s should be preserved", k)
+				assert.Equal(
+					t,
+					v,
+					observed.Header.Get(k),
+					"header %s should be preserved",
+					k,
+				)
 			}
 		})
 	}

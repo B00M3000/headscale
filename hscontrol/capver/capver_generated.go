@@ -5,9 +5,6 @@ package capver
 import "tailscale.com/tailcfg"
 
 var tailscaleToCapVer = map[string]tailcfg.CapabilityVersion{
-	"v1.102": 142,
-	"v1.104": 148,
-	"v1.106": 152,
 	"v1.24":  32,
 	"v1.26":  32,
 	"v1.28":  32,
@@ -46,6 +43,9 @@ var tailscaleToCapVer = map[string]tailcfg.CapabilityVersion{
 	"v1.94":  131,
 	"v1.96":  133,
 	"v1.98":  138,
+	"v1.102": 142,
+	"v1.104": 148,
+	"v1.106": 152,
 }
 
 var capVerToTailscaleVer = map[tailcfg.CapabilityVersion]string{
@@ -92,4 +92,4 @@ const SupportedMajorMinorVersions = 10
 
 // MinSupportedCapabilityVersion represents the minimum capability version
 // supported by this Headscale instance (latest 10 minor versions)
-const MinSupportedCapabilityVersion tailcfg.CapabilityVersion = 113
+const MinSupportedCapabilityVersion tailcfg.CapabilityVersion = 123

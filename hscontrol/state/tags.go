@@ -13,12 +13,30 @@ var (
 	ErrNodeMarkedTaggedButHasNoTags = errors.New("node marked as tagged but has no tags")
 
 	// ErrNodeHasNeitherUserNorTags is returned when a node has neither a user nor tags.
-	ErrNodeHasNeitherUserNorTags = errors.New("node has neither user nor tags - must be owned by user or tagged")
+	ErrNodeHasNeitherUserNorTags = errors.New(
+		"node has neither user nor tags - must be owned by user or tagged",
+	)
 
 	// ErrRequestedTagsInvalidOrNotPermitted is returned when requested tags are invalid or not permitted.
 	// This message format matches Tailscale SaaS: "requested tags [tag:xxx] are invalid or not permitted".
 	ErrRequestedTagsInvalidOrNotPermitted = errors.New("requested tags")
 )
+
+// TagsNotPermittedError is [ErrRequestedTagsInvalidOrNotPermitted] for a
+// registration, with the tags it refused.
+type TagsNotPermittedError struct {
+	Tags []string
+}
+
+func (e *TagsNotPermittedError) Error() string {
+	return fmt.Sprintf(
+		"%s %v are invalid or not permitted",
+		ErrRequestedTagsInvalidOrNotPermitted,
+		e.Tags,
+	)
+}
+
+func (e *TagsNotPermittedError) Unwrap() error { return ErrRequestedTagsInvalidOrNotPermitted }
 
 // ErrTaggedNodeHasUser is returned when a tagged node has a [types.Node.UserID] set.
 var ErrTaggedNodeHasUser = errors.New("tagged node must not have user_id set")

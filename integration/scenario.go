@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	"github.com/juanfont/headscale/hscontrol/capver"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
@@ -42,6 +44,7 @@ import (
 	"tailscale.com/envknob"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/multierr"
+	"tailscale.com/util/rands"
 )
 
 const (
@@ -54,9 +57,15 @@ var (
 	errNoHeadscaleAvailable        = errors.New("no headscale available")
 	errNoUserAvailable             = errors.New("no user available")
 	errNoClientFound               = errors.New("client not found")
-	errInvalidHeadscaleImageFormat = errors.New("invalid HEADSCALE_INTEGRATION_HEADSCALE_IMAGE format, expected repository:tag")
-	errInvalidMockOIDCImage        = errors.New("invalid HEADSCALE_INTEGRATION_HEADSCALE_IMAGE format, expected repository:tag")
-	errMockOIDCImageRequiredInCI   = errors.New("HEADSCALE_INTEGRATION_HEADSCALE_IMAGE must be set for mock OIDC in CI")
+	errInvalidHeadscaleImageFormat = errors.New(
+		"invalid HEADSCALE_INTEGRATION_HEADSCALE_IMAGE format, expected repository:tag",
+	)
+	errInvalidMockOIDCImage = errors.New(
+		"invalid HEADSCALE_INTEGRATION_HEADSCALE_IMAGE format, expected repository:tag",
+	)
+	errMockOIDCImageRequiredInCI = errors.New(
+		"HEADSCALE_INTEGRATION_HEADSCALE_IMAGE must be set for mock OIDC in CI",
+	)
 
 	// AllVersions represents a list of Tailscale versions the suite
 	// uses to test compatibility with the [ControlServer].
@@ -67,7 +76,9 @@ var (
 	//
 	// The rest of the version represents Tailscale versions that can be
 	// found in Tailscale's apt repository.
-	AllVersions = append([]string{"head", "unstable"}, capver.TailscaleLatestMajorMinor(capver.SupportedMajorMinorVersions, true)...)
+	AllVersions = append(
+		[]string{"head", "unstable"},
+		capver.TailscaleLatestMajorMinor(capver.SupportedMajorMinorVersions, true)...)
 
 	// MustTestVersions is the minimum set of versions we should test.
 	// At the moment, this is arbitrarily chosen as:
@@ -202,7 +213,11 @@ func NewScenario(spec ScenarioSpec) (*Scenario, error) {
 	if api := version.Get("ApiVersion"); api != "" {
 		client, err := docker.NewVersionedClientFromEnv(api)
 		if err != nil {
-			return nil, fmt.Errorf("pinning docker client to API version %s: %w", api, err)
+			return nil, fmt.Errorf(
+				"pinning docker client to API version %s: %w",
+				api,
+				err,
+			)
 		}
 
 		pool.Client = client
@@ -220,7 +235,7 @@ func NewScenario(spec ScenarioSpec) (*Scenario, error) {
 		pool.MaxWait = spec.MaxWait
 	}
 
-	testHashPrefix := "hs-" + util.MustGenerateRandomStringDNSSafe(scenarioHashLength)
+	testHashPrefix := "hs-" + rands.HexString(scenarioHashLength)
 	s := &Scenario{
 		controlServers: xsync.NewMap[string, ControlServer](),
 		users:          make(map[string]*User),
@@ -234,7 +249,7 @@ func NewScenario(spec ScenarioSpec) (*Scenario, error) {
 
 	var userToNetwork map[string]*dockertest.Network
 
-	if spec.Networks != nil || len(spec.Networks) != 0 {
+	if spec.Networks != nil {
 		for name, netSpec := range s.spec.Networks {
 			networkName := testHashPrefix + "-" + name
 
@@ -245,7 +260,13 @@ func NewScenario(spec ScenarioSpec) (*Scenario, error) {
 
 			for _, user := range netSpec.Users {
 				if n2, ok := userToNetwork[user]; ok {
-					return nil, fmt.Errorf("users can only have nodes placed in one network: %s into %s but already in %s", user, network.Network.Name, n2.Network.Name) //nolint:err113
+					//nolint:err113
+					return nil, fmt.Errorf(
+						"users can only have nodes placed in one network: %s into %s but already in %s",
+						user,
+						network.Network.Name,
+						n2.Network.Name,
+					)
 				}
 
 				mak.Set(&userToNetwork, user, network)
@@ -265,7 +286,11 @@ func NewScenario(spec ScenarioSpec) (*Scenario, error) {
 				return nil, err
 			}
 
-			mak.Set(&s.extraServices, s.prefixedNetworkName(network), append(s.extraServices[s.prefixedNetworkName(network)], svc))
+			mak.Set(
+				&s.extraServices,
+				s.prefixedNetworkName(network),
+				append(s.extraServices[s.prefixedNetworkName(network)], svc),
+			)
 		}
 	}
 
@@ -290,7 +315,9 @@ func (s *Scenario) AddNetwork(name string) (*dockertest.Network, error) {
 	return s.AddNetworkWithSubnet(name, "")
 }
 
-func (s *Scenario) AddNetworkWithSubnet(name, subnet string) (*dockertest.Network, error) {
+func (s *Scenario) AddNetworkWithSubnet(
+	name, subnet string,
+) (*dockertest.Network, error) {
 	network, err := dockertestutil.GetFirstOrCreateNetworkWithSubnet(s.pool, name, subnet)
 	if err != nil {
 		return nil, fmt.Errorf("creating or getting network: %w", err)
@@ -339,7 +366,8 @@ func (s *Scenario) SubnetOfNetwork(name string) (*netip.Prefix, error) {
 	}
 
 	if len(net.Network.IPAM.Config) == 0 {
-		return nil, fmt.Errorf("no IPAM config found in network: %s", name) //nolint:err113
+		//nolint:err113
+		return nil, fmt.Errorf("no IPAM config found in network: %s", name)
 	}
 
 	pref, err := netip.ParsePrefix(net.Network.IPAM.Config[0].Subnet)
@@ -429,8 +457,6 @@ func (s *Scenario) ShutdownAssertNoPanics(t *testing.T) {
 	}
 
 	if s.mockOIDC.r != nil {
-		s.mockOIDC.r.Close()
-
 		err := s.mockOIDC.r.Close()
 		if err != nil {
 			log.Printf("tearing down oidc server: %s", err)
@@ -525,7 +551,7 @@ func (s *Scenario) CreatePreAuthKey(
 	user uint64,
 	reusable bool,
 	ephemeral bool,
-) (*v1.PreAuthKey, error) {
+) (*clientv0.CreatedAuthKey, error) {
 	if headscale, err := s.Headscale(); err == nil { //nolint:noinlineerr
 		key, err := headscale.CreateAuthKey(user, reusable, ephemeral)
 		if err != nil {
@@ -540,10 +566,15 @@ func (s *Scenario) CreatePreAuthKey(
 
 // CreatePreAuthKeyWithOptions creates a "pre authorised key" with the specified options
 // to be created in the Headscale instance on behalf of the [Scenario].
-func (s *Scenario) CreatePreAuthKeyWithOptions(opts hsic.AuthKeyOptions) (*v1.PreAuthKey, error) {
+func (s *Scenario) CreatePreAuthKeyWithOptions(
+	opts hsic.AuthKeyOptions,
+) (*clientv0.CreatedAuthKey, error) {
 	headscale, err := s.Headscale()
 	if err != nil {
-		return nil, fmt.Errorf("creating preauth key with options: %w", errNoHeadscaleAvailable)
+		return nil, fmt.Errorf(
+			"creating preauth key with options: %w",
+			errNoHeadscaleAvailable,
+		)
 	}
 
 	key, err := headscale.CreateAuthKeyWithOptions(opts)
@@ -561,10 +592,13 @@ func (s *Scenario) CreatePreAuthKeyWithTags(
 	reusable bool,
 	ephemeral bool,
 	tags []string,
-) (*v1.PreAuthKey, error) {
+) (*clientv0.CreatedAuthKey, error) {
 	headscale, err := s.Headscale()
 	if err != nil {
-		return nil, fmt.Errorf("creating preauth key with tags: %w", errNoHeadscaleAvailable)
+		return nil, fmt.Errorf(
+			"creating preauth key with tags: %w",
+			errNoHeadscaleAvailable,
+		)
 	}
 
 	key, err := headscale.CreateAuthKeyWithTags(user, reusable, ephemeral, tags)
@@ -577,7 +611,7 @@ func (s *Scenario) CreatePreAuthKeyWithTags(
 
 // CreateUser creates a [User] to be created in the
 // Headscale instance on behalf of the [Scenario].
-func (s *Scenario) CreateUser(user string) (*v1.User, error) {
+func (s *Scenario) CreateUser(user string) (*clientv0.User, error) {
 	if headscale, err := s.Headscale(); err == nil { //nolint:noinlineerr
 		u, err := headscale.CreateUser(user)
 		if err != nil {
@@ -613,7 +647,8 @@ func (s *Scenario) CreateTailscaleNode(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	opts = append(opts,
+	opts = append(
+		opts,
 		tsic.WithCACert(cert),
 		tsic.WithHeadscaleName(hostname),
 	)
@@ -667,7 +702,11 @@ func (s *Scenario) CreateTailscaleNodesInUser(
 
 			headscale, err := s.Headscale()
 			if err != nil {
-				return fmt.Errorf("creating tailscale node (version: %s): %w", version, err)
+				return fmt.Errorf(
+					"creating tailscale node (version: %s): %w",
+					version,
+					err,
+				)
 			}
 
 			cert := headscale.GetCert()
@@ -736,7 +775,11 @@ func (s *Scenario) CreateTailscaleNodesInUser(
 			return err
 		}
 
-		log.Printf("testing versions %v, MustTestVersions %v", lo.Uniq(versions), MustTestVersions)
+		log.Printf(
+			"testing versions %v, MustTestVersions %v",
+			lo.Uniq(versions),
+			MustTestVersions,
+		)
 
 		return nil
 	}
@@ -766,7 +809,11 @@ func (s *Scenario) RunTailscaleUp(
 		for _, client := range user.Clients {
 			err := client.WaitForRunning(integrationutil.PeerSyncTimeout())
 			if err != nil {
-				return fmt.Errorf("%s bringing up tailscale node: %w", client.Hostname(), err)
+				return fmt.Errorf(
+					"%s bringing up tailscale node: %w",
+					client.Hostname(),
+					err,
+				)
 			}
 		}
 
@@ -793,7 +840,11 @@ func (s *Scenario) CountTailscale() int {
 func (s *Scenario) WaitForTailscaleSync() error {
 	tsCount := s.CountTailscale()
 
-	err := s.WaitForTailscaleSyncWithPeerCount(tsCount-1, integrationutil.PeerSyncTimeout(), integrationutil.PeerSyncRetryInterval())
+	err := s.WaitForTailscaleSyncWithPeerCount(
+		tsCount-1,
+		integrationutil.PeerSyncTimeout(),
+		integrationutil.PeerSyncRetryInterval(),
+	)
 	if err != nil {
 		for _, user := range s.users {
 			for _, client := range user.Clients {
@@ -826,7 +877,10 @@ func WithPreBarrier(barrier func(context.Context) error) SyncOption {
 // WaitForTailscaleSyncPerUser blocks until each [TailscaleClient] has
 // the expected per-user peer count (necessary for policies like
 // autogroup:self where cross-user peers are invisible).
-func (s *Scenario) WaitForTailscaleSyncPerUser(timeout, retryInterval time.Duration, opts ...SyncOption) error {
+func (s *Scenario) WaitForTailscaleSyncPerUser(
+	timeout, retryInterval time.Duration,
+	opts ...SyncOption,
+) error {
 	options := syncOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -844,45 +898,39 @@ func (s *Scenario) WaitForTailscaleSyncPerUser(timeout, retryInterval time.Durat
 		}
 	}
 
-	var allErrors []error
-
-	for _, user := range s.users {
-		// Calculate expected peer count: number of nodes in this user minus 1 (self)
-		expectedPeers := len(user.Clients) - 1
-
-		for _, client := range user.Clients {
-			c := client
-			expectedCount := expectedPeers
-
-			user.syncWaitGroup.Go(func() error {
-				return c.WaitForPeers(expectedCount, timeout, retryInterval)
-			})
-		}
-
-		err := user.syncWaitGroup.Wait()
-		if err != nil {
-			allErrors = append(allErrors, err)
-		}
-	}
-
-	if len(allErrors) > 0 {
-		return multierr.New(allErrors...)
-	}
-
-	return nil
+	// Calculate expected peer count: number of nodes in this user minus 1 (self)
+	return s.waitPeers(
+		func(u *User) int { return len(u.Clients) - 1 },
+		timeout,
+		retryInterval,
+	)
 }
 
 // WaitForTailscaleSyncWithPeerCount blocks execution until all the [TailscaleClient] reports
 // to have all other [TailscaleClient]s present in their [netmap.NetworkMap].
-func (s *Scenario) WaitForTailscaleSyncWithPeerCount(peerCount int, timeout, retryInterval time.Duration) error {
+func (s *Scenario) WaitForTailscaleSyncWithPeerCount(
+	peerCount int,
+	timeout, retryInterval time.Duration,
+) error {
+	return s.waitPeers(func(*User) int { return peerCount }, timeout, retryInterval)
+}
+
+// waitPeers blocks until every [TailscaleClient] reports the expected peer
+// count returned by perUser for its owning user, fanning out per user.
+func (s *Scenario) waitPeers(
+	perUser func(*User) int,
+	timeout, retryInterval time.Duration,
+) error {
 	var allErrors []error
 
 	for _, user := range s.users {
+		expectedCount := perUser(user)
+
 		for _, client := range user.Clients {
 			c := client
 
 			user.syncWaitGroup.Go(func() error {
-				return c.WaitForPeers(peerCount, timeout, retryInterval)
+				return c.WaitForPeers(expectedCount, timeout, retryInterval)
 			})
 		}
 
@@ -945,7 +993,7 @@ func (s *Scenario) createHeadscaleEnvWithTags(
 	}
 
 	for _, user := range s.spec.Users {
-		var u *v1.User
+		var u *clientv0.User
 
 		if s.spec.OIDCSkipUserCreation {
 			// Only register locally — OIDC login will create the headscale user.
@@ -968,7 +1016,8 @@ func (s *Scenario) createHeadscaleEnvWithTags(
 
 		// For webauth with tags, only apply tags to the specified webauthTagUser
 		// (other users may not be authorized via tagOwners)
-		if withURL && webauthTagUser != "" && len(preAuthKeyTags) > 0 && user == webauthTagUser {
+		if withURL && webauthTagUser != "" && len(preAuthKeyTags) > 0 &&
+			user == webauthTagUser {
 			userOpts = append(userOpts, tsic.WithTags(preAuthKeyTags))
 		}
 
@@ -984,18 +1033,23 @@ func (s *Scenario) createHeadscaleEnvWithTags(
 			}
 		} else {
 			// Use tagged PreAuthKey if tags are provided (tags-as-identity model)
-			var key *v1.PreAuthKey
+			var key *clientv0.CreatedAuthKey
 			if len(preAuthKeyTags) > 0 {
-				key, err = s.CreatePreAuthKeyWithTags(u.GetId(), true, false, preAuthKeyTags)
+				key, err = s.CreatePreAuthKeyWithTags(
+					mustParseID(u.Id),
+					true,
+					false,
+					preAuthKeyTags,
+				)
 			} else {
-				key, err = s.CreatePreAuthKey(u.GetId(), true, false)
+				key, err = s.CreatePreAuthKey(mustParseID(u.Id), true, false)
 			}
 
 			if err != nil {
 				return err
 			}
 
-			err = s.RunTailscaleUp(user, headscale.GetEndpoint(), key.GetKey())
+			err = s.RunTailscaleUp(user, headscale.GetEndpoint(), key.Key)
 			if err != nil {
 				return err
 			}
@@ -1119,13 +1173,20 @@ func (j *debugJar) Dump(w io.Writer) {
 	for domain, paths := range j.store {
 		fmt.Fprintf(w, "Domain: %s\n", domain)
 
+		// A cookie's path can hold the auth ID (/register/confirm/<id>).
 		for path, byName := range paths {
-			fmt.Fprintf(w, "  Path: %s\n", path)
+			fmt.Fprintf(w, "  Path: %s\n", dockertestutil.Redact(path))
 
 			for _, c := range byName {
 				fmt.Fprintf(
-					w, "    %s=%s; Expires=%v; Secure=%v; HttpOnly=%v; SameSite=%v\n",
-					c.Name, c.Value, c.Expires, c.Secure, c.HttpOnly, c.SameSite,
+					w,
+					"    %s=%s; Expires=%v; Secure=%v; HttpOnly=%v; SameSite=%v\n",
+					c.Name,
+					c.Value,
+					c.Expires,
+					c.Secure,
+					c.HttpOnly,
+					c.SameSite,
 				)
 			}
 		}
@@ -1159,7 +1220,7 @@ func newLoginHTTPClient(hostname string) (*http.Client, error) {
 
 // doLoginURL visits the given login URL and returns the body as a string.
 func doLoginURL(hostname string, loginURL *url.URL) (string, error) {
-	log.Printf("%s login url: %s\n", hostname, loginURL.String())
+	log.Printf("%s login url: %s\n", hostname, dockertestutil.Redact(loginURL.String()))
 
 	hc, err := newLoginHTTPClient(hostname)
 	if err != nil {
@@ -1176,7 +1237,12 @@ func doLoginURL(hostname string, loginURL *url.URL) (string, error) {
 
 // doLoginURLWithClient performs the login request using the provided HTTP client.
 // When followRedirects is false, it will return the first redirect without following it.
-func doLoginURLWithClient(hostname string, loginURL *url.URL, hc *http.Client, followRedirects bool) (
+func doLoginURLWithClient(
+	hostname string,
+	loginURL *url.URL,
+	hc *http.Client,
+	followRedirects bool,
+) (
 	string,
 	*url.URL,
 	error,
@@ -1189,13 +1255,22 @@ func doLoginURLWithClient(hostname string, loginURL *url.URL, hc *http.Client, f
 		return "", nil, fmt.Errorf("%s login url is nil", hostname) //nolint:err113
 	}
 
-	log.Printf("%s logging in with url: %s", hostname, loginURL.String())
+	log.Printf(
+		"%s logging in with url: %s",
+		hostname,
+		dockertestutil.Redact(loginURL.String()),
+	)
 
 	ctx := context.Background()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginURL.String(), nil)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s creating http request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(
+			err,
+			"%s creating http request: %v",
+			hostname,
+			err,
+		)
 	}
 
 	originalRedirect := hc.CheckRedirect
@@ -1211,35 +1286,61 @@ func doLoginURLWithClient(hostname string, loginURL *url.URL, hc *http.Client, f
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s sending http request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(
+			err,
+			"%s sending http request: %v",
+			hostname,
+			err,
+		)
 	}
 	defer resp.Body.Close()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s reading response body: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(
+			err,
+			"%s reading response body: %v",
+			hostname,
+			err,
+		)
 	}
 
 	body := string(bodyBytes)
 
 	var redirectURL *url.URL
-	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+	if resp.StatusCode >= http.StatusMultipleChoices &&
+		resp.StatusCode < http.StatusBadRequest {
 		redirectURL, err = resp.Location()
 		if err != nil {
-			return body, nil, fmt.Errorf("%s resolving redirect location: %w", hostname, err)
+			return body, nil, dockertestutil.Redactf(
+				err,
+				"%s resolving redirect location: %v",
+				hostname,
+				err,
+			)
 		}
 	}
 
 	if followRedirects && resp.StatusCode != http.StatusOK {
-		log.Printf("body: %s", body)
+		log.Printf("body: %s", dockertestutil.Redact(body))
 
-		return body, redirectURL, fmt.Errorf("%s unexpected status code %d", hostname, resp.StatusCode) //nolint:err113
+		//nolint:err113
+		return body, redirectURL, fmt.Errorf(
+			"%s unexpected status code %d",
+			hostname,
+			resp.StatusCode,
+		)
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		log.Printf("body: %s", body)
+		log.Printf("body: %s", dockertestutil.Redact(body))
 
-		return body, redirectURL, fmt.Errorf("%s unexpected status code %d", hostname, resp.StatusCode) //nolint:err113
+		//nolint:err113
+		return body, redirectURL, fmt.Errorf(
+			"%s unexpected status code %d",
+			hostname,
+			resp.StatusCode,
+		)
 	}
 
 	if hc.Jar != nil {
@@ -1279,14 +1380,19 @@ func submitConfirmForm(
 	// Extract form action URL.
 	actionIdx := strings.Index(htmlBody, `action="`)
 	if actionIdx == -1 {
-		return "", nil, fmt.Errorf("%s confirm form: no action attribute", hostname) //nolint:err113
+		//nolint:err113
+		return "", nil, fmt.Errorf("%s confirm form: no action attribute", hostname)
 	}
 
 	actionStart := actionIdx + len(`action="`)
 
 	actionEnd := strings.Index(htmlBody[actionStart:], `"`)
 	if actionEnd == -1 {
-		return "", nil, fmt.Errorf("%s confirm form: unterminated action attribute", hostname) //nolint:err113
+		//nolint:err113
+		return "", nil, fmt.Errorf(
+			"%s confirm form: unterminated action attribute",
+			hostname,
+		)
 	}
 
 	formAction := htmlBody[actionStart : actionStart+actionEnd]
@@ -1295,24 +1401,28 @@ func submitConfirmForm(
 	// attributes in name-type-value order so we grab the whole tag.
 	before, _, ok := strings.Cut(htmlBody, `name="`+registerConfirmCSRFField+`"`)
 	if !ok {
-		return "", nil, fmt.Errorf("%s confirm form: no CSRF input", hostname) //nolint:err113
+		//nolint:err113
+		return "", nil, fmt.Errorf("%s confirm form: no CSRF input", hostname)
 	}
 
 	tagStart := strings.LastIndex(before, "<input")
 	if tagStart == -1 {
-		return "", nil, fmt.Errorf("%s confirm form: no input tag for CSRF", hostname) //nolint:err113
+		//nolint:err113
+		return "", nil, fmt.Errorf("%s confirm form: no input tag for CSRF", hostname)
 	}
 
 	tagEnd := strings.Index(htmlBody[tagStart:], ">")
 	if tagEnd == -1 {
-		return "", nil, fmt.Errorf("%s confirm form: unterminated input tag", hostname) //nolint:err113
+		//nolint:err113
+		return "", nil, fmt.Errorf("%s confirm form: unterminated input tag", hostname)
 	}
 
 	inputTag := htmlBody[tagStart : tagStart+tagEnd+1]
 
 	valIdx := strings.Index(inputTag, `value="`)
 	if valIdx == -1 {
-		return "", nil, fmt.Errorf("%s confirm form: no value in CSRF input", hostname) //nolint:err113
+		//nolint:err113
+		return "", nil, fmt.Errorf("%s confirm form: no value in CSRF input", hostname)
 	}
 
 	valStart := valIdx + len(`value="`)
@@ -1323,10 +1433,20 @@ func submitConfirmForm(
 	// absolute and a relative action both work.
 	confirmURL, err := prevResp.Request.URL.Parse(formAction)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s confirm form: resolving action %q: %w", hostname, formAction, err)
+		return "", nil, dockertestutil.Redactf(
+			err,
+			"%s confirm form: resolving action %q: %v",
+			hostname,
+			formAction,
+			err,
+		)
 	}
 
-	log.Printf("%s auto-submitting confirm form: %s", hostname, confirmURL)
+	log.Printf(
+		"%s auto-submitting confirm form: %s",
+		hostname,
+		dockertestutil.Redact(confirmURL.String()),
+	)
 
 	formData := url.Values{
 		registerConfirmCSRFField: {csrfToken},
@@ -1334,55 +1454,78 @@ func submitConfirmForm(
 
 	ctx := context.Background()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, confirmURL.String(), strings.NewReader(formData.Encode()))
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		confirmURL.String(),
+		strings.NewReader(formData.Encode()),
+	)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s creating confirm request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(
+			err,
+			"%s creating confirm request: %v",
+			hostname,
+			err,
+		)
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	confirmResp, err := hc.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s sending confirm request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(
+			err,
+			"%s sending confirm request: %v",
+			hostname,
+			err,
+		)
 	}
 	defer confirmResp.Body.Close()
 
 	confirmBytes, err := io.ReadAll(confirmResp.Body)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s reading confirm response: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(
+			err,
+			"%s reading confirm response: %v",
+			hostname,
+			err,
+		)
 	}
 
 	if confirmResp.StatusCode != http.StatusOK {
-		return string(confirmBytes), nil, fmt.Errorf( //nolint:err113
+		return string(confirmBytes), nil, dockertestutil.Redactf(
+			errConfirmStatus,
 			"%s confirm returned status %d: %s",
-			hostname, confirmResp.StatusCode, string(confirmBytes),
+			hostname,
+			confirmResp.StatusCode,
+			string(confirmBytes),
 		)
 	}
 
 	return string(confirmBytes), nil, nil
 }
 
-var errParseAuthPage = errors.New("parsing auth page")
+var (
+	errParseAuthPage = errors.New("parsing auth page")
+	errConfirmStatus = errors.New("confirm form refused")
+)
 
+// authIDPattern is an auth ID, as the login and SSH-check pages print it.
+var authIDPattern = regexp.MustCompile(`hskey-authreq-[0-9a-f]{24}`)
+
+// runHeadscaleRegister answers the registration that a login page names, as
+// an admin would, for userStr.
 func (s *Scenario) runHeadscaleRegister(userStr string, body string) error {
-	// see api.go HTML template
-	codeSep := strings.Split(body, "</code>")
-	if len(codeSep) != 2 {
+	key := authIDPattern.FindString(body)
+	if key == "" {
 		return errParseAuthPage
 	}
 
-	keySep := strings.Split(codeSep[0], "--auth-id ")
-	if len(keySep) != 2 {
-		return errParseAuthPage
-	}
-
-	key := keySep[1]
-	key = strings.SplitN(key, " ", 2)[0]
-	log.Printf("registering node %s", key)
+	log.Printf("registering node %s", dockertestutil.Redact(key))
 
 	if headscale, err := s.Headscale(); err == nil { //nolint:noinlineerr
 		_, err = headscale.Execute(
-			[]string{"headscale", "auth", "register", "--user", userStr, "--auth-id", key},
+			[]string{"headscale", "auth", "register", key, userStr},
 		)
 		if err != nil {
 			log.Printf("registering node: %s", err)
@@ -1394,6 +1537,24 @@ func (s *Scenario) runHeadscaleRegister(userStr string, body string) error {
 	}
 
 	return fmt.Errorf("finding headscale: %w", errNoHeadscaleAvailable)
+}
+
+// pageCommand is the command a login or SSH-check page tells the admin to
+// run, as words, with user in place of the page's placeholder for one.
+func pageCommand(body, user string) ([]string, error) {
+	_, rest, ok := strings.Cut(body, "<code>")
+	if !ok {
+		return nil, errParseAuthPage
+	}
+
+	code, _, ok := strings.Cut(rest, "</code>")
+	if !ok {
+		return nil, errParseAuthPage
+	}
+
+	code = strings.ReplaceAll(html.UnescapeString(code), "USERNAME", user)
+
+	return strings.Fields(code), nil
 }
 
 type LoggingRoundTripper struct {
@@ -1410,13 +1571,23 @@ func (t LoggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, err
 	}
 
+	// The URL and a cookie's path can hold the auth ID. The source check
+	// cannot follow what net/http hands a RoundTripper, so this masks it all.
 	//nolint:gosec // G706: integration-only log of trusted scenario state
-	log.Printf(`
+	log.Print(dockertestutil.Redact(fmt.Sprintf(
+		`
 ---
 %s - method: %s | url: %s
 %s - status: %d | cookies: %+v
 ---
-`, t.Hostname, req.Method, req.URL.String(), t.Hostname, resp.StatusCode, resp.Cookies())
+`,
+		t.Hostname,
+		req.Method,
+		req.URL.String(),
+		t.Hostname,
+		resp.StatusCode,
+		resp.Cookies(),
+	)))
 
 	return resp, nil
 }
@@ -1444,17 +1615,11 @@ func (s *Scenario) GetIPs(user string) ([]netip.Addr, error) {
 
 // GetClients returns all [TailscaleClient]s associated with a [User] in a [Scenario].
 func (s *Scenario) GetClients(user string) ([]TailscaleClient, error) {
-	var clients []TailscaleClient
-
 	if ns, ok := s.users[user]; ok {
-		for _, client := range ns.Clients {
-			clients = append(clients, client)
-		}
-
-		return clients, nil
+		return xmaps.Values(ns.Clients), nil
 	}
 
-	return clients, fmt.Errorf("getting clients: %w", errNoUserAvailable)
+	return nil, fmt.Errorf("getting clients: %w", errNoUserAvailable)
 }
 
 // ListTailscaleClients returns a list of [TailscaleClient]s given the [User]s
@@ -1561,7 +1726,10 @@ func (s *Scenario) WaitForTailscaleLogout() error {
 }
 
 // CreateDERPServer creates a new DERP server in a container.
-func (s *Scenario) CreateDERPServer(version string, opts ...dsic.Option) (*dsic.DERPServerInContainer, error) {
+func (s *Scenario) CreateDERPServer(
+	version string,
+	opts ...dsic.Option,
+) (*dsic.DERPServerInContainer, error) {
 	derp, err := dsic.New(s.pool, version, s.Networks(), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating DERP server: %w", err)
@@ -1587,7 +1755,7 @@ func (o *scenarioOIDC) Issuer() string {
 		panic("OIDC has not been created")
 	}
 
-	return o.cfg.Issuer
+	return string(o.cfg.Issuer)
 }
 
 func (o *scenarioOIDC) ClientSecret() string {
@@ -1595,7 +1763,7 @@ func (o *scenarioOIDC) ClientSecret() string {
 		panic("OIDC has not been created")
 	}
 
-	return o.cfg.ClientSecret
+	return string(o.cfg.ClientSecret)
 }
 
 func (o *scenarioOIDC) ClientID() string {
@@ -1622,7 +1790,7 @@ func (s *Scenario) runMockOIDC(accessTTL time.Duration, users []mockoidc.MockUse
 
 	portNotation := fmt.Sprintf("%d/tcp", port)
 
-	hash, _ := util.GenerateRandomStringDNSSafe(hsicOIDCMockHashLength)
+	hash := rands.HexString(hsicOIDCMockHashLength)
 
 	hostname := "hs-oidcmock-" + hash
 
@@ -1633,7 +1801,7 @@ func (s *Scenario) runMockOIDC(accessTTL time.Duration, users []mockoidc.MockUse
 
 	mockOidcOptions := &dockertest.RunOptions{
 		Name:         hostname,
-		Cmd:          []string{"headscale", "mockoidc"},
+		Cmd:          []string{"headscale", "debug", "mockoidc"},
 		ExposedPorts: []string{portNotation},
 		PortBindings: map[docker.Port][]docker.PortBinding{
 			docker.Port(portNotation): {{HostPort: strconv.Itoa(port)}},
@@ -1668,7 +1836,9 @@ func (s *Scenario) runMockOIDC(accessTTL time.Duration, users []mockoidc.MockUse
 
 	// CI already built and loaded the Headscale image, including its mockoidc command.
 	// Reuse it instead of downloading dependencies and rebuilding for every OIDC test.
-	if prebuiltImage := os.Getenv("HEADSCALE_INTEGRATION_HEADSCALE_IMAGE"); prebuiltImage != "" {
+	if prebuiltImage := os.Getenv(
+		"HEADSCALE_INTEGRATION_HEADSCALE_IMAGE",
+	); prebuiltImage != "" {
 		repo, tag, ok := strings.Cut(prebuiltImage, ":")
 		if !ok || repo == "" || tag == "" {
 			return errInvalidMockOIDCImage
@@ -1707,7 +1877,10 @@ func (s *Scenario) runMockOIDC(accessTTL time.Duration, users []mockoidc.MockUse
 	hostEndpoint := net.JoinHostPort(ipAddr, strconv.Itoa(port))
 
 	if err := s.pool.Retry(func() error { //nolint:noinlineerr
-		oidcConfigURL := fmt.Sprintf("http://%s/oidc/.well-known/openid-configuration", hostEndpoint)
+		oidcConfigURL := fmt.Sprintf(
+			"http://%s/oidc/.well-known/openid-configuration",
+			hostEndpoint,
+		)
 		httpClient := &http.Client{}
 		ctx := context.Background()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, oidcConfigURL, nil)
@@ -1730,13 +1903,13 @@ func (s *Scenario) runMockOIDC(accessTTL time.Duration, users []mockoidc.MockUse
 	}
 
 	s.mockOIDC.cfg = &types.OIDCConfig{
-		Issuer: fmt.Sprintf(
+		Issuer: types.HTTPURL(fmt.Sprintf(
 			"http://%s/oidc",
 			hostEndpoint,
-		),
-		ClientID:                   "superclient",
-		ClientSecret:               "supersecret",
-		OnlyStartIfOIDCIsAvailable: true,
+		)),
+		ClientID:                 "superclient",
+		ClientSecret:             "supersecret",
+		RequireProviderAtStartup: true,
 	}
 
 	log.Printf("headscale mock oidc is ready for tests at %s", hostEndpoint)
@@ -1752,7 +1925,7 @@ func Webservice(s *Scenario, networkName string) (*dockertest.Resource, error) {
 	// 	log.Fatalf("finding open port: %s", err)
 	// }
 	// portNotation := fmt.Sprintf("%d/tcp", port)
-	hash := util.MustGenerateRandomStringDNSSafe(hsicOIDCMockHashLength)
+	hash := rands.HexString(hsicOIDCMockHashLength)
 
 	hostname := "hs-webservice-" + hash
 
@@ -1785,7 +1958,9 @@ func Webservice(s *Scenario, networkName string) (*dockertest.Resource, error) {
 		err error
 	)
 
-	if prebuiltImage := os.Getenv("HEADSCALE_INTEGRATION_HEADSCALE_IMAGE"); prebuiltImage != "" {
+	if prebuiltImage := os.Getenv(
+		"HEADSCALE_INTEGRATION_HEADSCALE_IMAGE",
+	); prebuiltImage != "" {
 		repo, tag, ok := strings.Cut(prebuiltImage, ":")
 		if !ok {
 			return nil, errInvalidHeadscaleImageFormat

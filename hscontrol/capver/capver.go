@@ -3,12 +3,12 @@ package capver
 //go:generate go run ../../tools/capver/main.go
 
 import (
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 
-	xmaps "golang.org/x/exp/maps"
 	"tailscale.com/tailcfg"
+	"tailscale.com/util/cmpver"
 	"tailscale.com/util/set"
 )
 
@@ -20,6 +20,21 @@ const minVersionParts = 2
 // (tailscale/tailscale#15660); v1.104 is the first release at or above it.
 const fullNetmapRemovalsCapVer tailcfg.CapabilityVersion = 148
 
+// firstPeerMutationOnly bounds the clients, v1.86 to v1.94, that pass magicsock
+// only the first mutation per peer of a patch-only map response
+// (tailscale/tailscale#16271, reverted in tailscale/tailscale@dc1d811d48). The
+// bounds are the releases either side, as the dev builds between are unknown.
+const (
+	firstPeerMutationOnlyAfter  tailcfg.CapabilityVersion = 116 // v1.84
+	firstPeerMutationOnlyBefore tailcfg.CapabilityVersion = 133 // v1.96
+)
+
+// FirstPeerMutationOnly reports whether a client at v hands magicsock only the
+// first DERP or endpoints change per peer of a patch-only map response.
+func FirstPeerMutationOnly(v tailcfg.CapabilityVersion) bool {
+	return v > firstPeerMutationOnlyAfter && v < firstPeerMutationOnlyBefore
+}
+
 // CanOldCodeBeCleanedUp is called at server startup to panic when
 // [MinSupportedCapabilityVersion] has crossed a threshold at which a
 // backwards-compat emit path can be deleted. Each entry pairs a
@@ -29,22 +44,20 @@ const fullNetmapRemovalsCapVer tailcfg.CapabilityVersion = 148
 // All capability-version-gated cleanups should be registered here.
 func CanOldCodeBeCleanedUp() {
 	if MinSupportedCapabilityVersion >= fullNetmapRemovalsCapVer {
-		panic("the tailscale/tailscale#15660 compat can be cleaned up: grep for it (hscontrol/mapper/batcher.go and its tests)")
+		panic(
+			"the tailscale/tailscale#15660 compat can be cleaned up: grep for it (hscontrol/mapper/batcher.go and its tests)",
+		)
+	}
+
+	if MinSupportedCapabilityVersion >= firstPeerMutationOnlyBefore {
+		panic(
+			"the tailscale/tailscale#16271 compat can be cleaned up: grep for FirstPeerMutationOnly",
+		)
 	}
 }
 
 func tailscaleVersSorted() []string {
-	vers := xmaps.Keys(tailscaleToCapVer)
-	sort.Strings(vers)
-
-	return vers
-}
-
-func capVersSorted() []tailcfg.CapabilityVersion {
-	capVers := xmaps.Keys(capVerToTailscaleVer)
-	slices.Sort(capVers)
-
-	return capVers
+	return slices.Sorted(maps.Keys(tailscaleToCapVer))
 }
 
 // TailscaleVersion returns the Tailscale version for the given [tailcfg.CapabilityVersion].
@@ -74,21 +87,6 @@ func CapabilityVersion(ver string) tailcfg.CapabilityVersion {
 	return 0
 }
 
-// TailscaleLatest returns the n latest Tailscale versions.
-func TailscaleLatest(n int) []string {
-	if n <= 0 {
-		return nil
-	}
-
-	tsSorted := tailscaleVersSorted()
-
-	if n > len(tsSorted) {
-		return tsSorted
-	}
-
-	return tsSorted[len(tsSorted)-n:]
-}
-
 // TailscaleLatestMajorMinor returns the n latest Tailscale versions (e.g. 1.80).
 func TailscaleLatestMajorMinor(n int, stripV bool) []string {
 	if n <= 0 {
@@ -107,26 +105,13 @@ func TailscaleLatestMajorMinor(n int, stripV bool) []string {
 	}
 
 	majorSl := majors.Slice()
-	sort.Strings(majorSl)
+	// cmpver orders versions numerically, so v1.100 sorts after v1.98 rather than
+	// lexically before it.
+	slices.SortFunc(majorSl, cmpver.Compare)
 
 	if n > len(majorSl) {
 		return majorSl
 	}
 
 	return majorSl[len(majorSl)-n:]
-}
-
-// CapVerLatest returns the n latest [tailcfg.CapabilityVersion] values.
-func CapVerLatest(n int) []tailcfg.CapabilityVersion {
-	if n <= 0 {
-		return nil
-	}
-
-	s := capVersSorted()
-
-	if n > len(s) {
-		return s
-	}
-
-	return s[len(s)-n:]
 }

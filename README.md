@@ -6,13 +6,13 @@ An open source, self-hosted implementation of the Tailscale control server.
 
 Join our [Discord server](https://discord.gg/c84AZQhmpx) for a chat.
 
-**Note:** Always select the same GitHub tag as the released version you use
-to ensure you have the correct example configuration. The `main` branch might
-contain unreleased changes. The documentation is available for stable and
+**Note:** Use `headscale generate config` to print the example configuration of the
+version you have installed. The documentation is available for stable and
 development versions:
 
 - [Documentation for the stable version](https://headscale.net/stable/)
-- [Documentation for the development version](https://headscale.net/development/)
+- [Documentation for the development version](https://headscale.net/development/),
+  which follows the `main` branch and might describe unreleased changes
 
 ## What is Tailscale
 
@@ -30,7 +30,7 @@ nodes in the Tailscale network. It assigns the IP addresses of the clients,
 creates the boundaries between each user, enables sharing machines between users,
 and exposes the advertised routes of your nodes.
 
-A [Tailscale network (tailnet)](https://tailscale.com/docs/concepts/tailnet) is
+A [Tailscale network (tailnet)](https://tailscale.com/docs/concepts/tailnet) is a
 private network which Tailscale assigns to a user in terms of private users or an
 organisation.
 
@@ -90,6 +90,8 @@ The maintainers work together on setting the direction for the project. The unde
 
 Please read the [CONTRIBUTING.md](./CONTRIBUTING.md) file.
 
+Have also a look at our [AI_POLICY.md](./AI_POLICY.md).
+
 ### Requirements
 
 To contribute to headscale you would need the latest version of [Go](https://golang.org)
@@ -105,8 +107,9 @@ To ensure we have some consistency with a growing number of contributions,
 this project has adopted linting and style/formatting rules:
 
 The **Go** code is linted with [`golangci-lint`](https://golangci-lint.run) and
-formatted with [`golines`](https://github.com/segmentio/golines) (width 88) and
-[`gofumpt`](https://github.com/mvdan/gofumpt).
+formatted with the `golangci-lint` formatters
+([`gofumpt`](https://github.com/mvdan/gofumpt), `gci`, `goimports`, and
+`golines` at width 90).
 Please configure your editor to run the tools while developing and make sure to
 run `make lint` and `make fmt` before committing any code.
 

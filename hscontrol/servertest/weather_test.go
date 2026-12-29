@@ -35,7 +35,7 @@ func TestNetworkWeather(t *testing.T) {
 
 		h.Client(0).Disconnect(t)
 
-		// Reconnect quickly (well within the 10-second grace period).
+		// Reconnect quickly (well within the 15-second grace period).
 		h.Client(0).ReconnectAfter(t, 1*time.Second)
 		h.WaitForMeshComplete(t, 15*time.Second)
 
@@ -136,8 +136,12 @@ func TestNetworkWeather(t *testing.T) {
 			h.Client(0).Reconnect(t)
 
 			if i%5 == 0 {
-				t.Logf("flap cycle %d: %s has %d peers",
-					i, h.Client(0).Name, len(h.Client(0).Peers()))
+				t.Logf(
+					"flap cycle %d: %s has %d peers",
+					i,
+					h.Client(0).Name,
+					len(h.Client(0).Peers()),
+				)
 			}
 		}
 

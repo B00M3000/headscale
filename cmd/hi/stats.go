@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -61,7 +63,11 @@ func NewStatsCollector(ctx context.Context) (*StatsCollector, error) {
 }
 
 // StartCollection begins monitoring all containers and collecting stats for hs- and ts- containers with matching run ID.
-func (sc *StatsCollector) StartCollection(ctx context.Context, runID string, verbose bool) error {
+func (sc *StatsCollector) StartCollection(
+	ctx context.Context,
+	runID string,
+	verbose bool,
+) error {
 	sc.mutex.Lock()
 	defer sc.mutex.Unlock()
 
@@ -113,7 +119,11 @@ func (sc *StatsCollector) StopCollection() {
 }
 
 // monitorExistingContainers checks for existing containers that match our criteria.
-func (sc *StatsCollector) monitorExistingContainers(ctx context.Context, runID string, verbose bool) {
+func (sc *StatsCollector) monitorExistingContainers(
+	ctx context.Context,
+	runID string,
+	verbose bool,
+) {
 	defer sc.wg.Done()
 
 	containers, err := sc.client.ContainerList(ctx, container.ListOptions{})
@@ -133,7 +143,11 @@ func (sc *StatsCollector) monitorExistingContainers(ctx context.Context, runID s
 }
 
 // monitorDockerEvents listens for container start events and begins monitoring relevant containers.
-func (sc *StatsCollector) monitorDockerEvents(ctx context.Context, runID string, verbose bool) {
+func (sc *StatsCollector) monitorDockerEvents(
+	ctx context.Context,
+	runID string,
+	verbose bool,
+) {
 	defer sc.wg.Done()
 
 	filter := filters.NewArgs()
@@ -155,7 +169,8 @@ func (sc *StatsCollector) monitorDockerEvents(ctx context.Context, runID string,
 		case event := <-events:
 			if event.Type == "container" && event.Action == "start" {
 				// Get container details
-				containerInfo, err := sc.client.ContainerInspect(ctx, event.ID) //nolint:staticcheck // SA1019: use Actor.ID
+				//nolint:staticcheck // SA1019: use Actor.ID
+				containerInfo, err := sc.client.ContainerInspect(ctx, event.ID)
 				if err != nil {
 					continue
 				}
@@ -182,7 +197,12 @@ func (sc *StatsCollector) monitorDockerEvents(ctx context.Context, runID string,
 }
 
 // shouldMonitorContainer determines if a container should be monitored.
-func (sc *StatsCollector) shouldMonitorContainer(cont types.Container, runID string) bool { //nolint:staticcheck // SA1019: use container.Summary
+//
+//nolint:staticcheck // SA1019: use container.Summary
+func (sc *StatsCollector) shouldMonitorContainer(
+	cont types.Container,
+	runID string,
+) bool {
 	// Check if it has the correct run ID label
 	if cont.Labels == nil || cont.Labels["hi.run-id"] != runID {
 		return false
@@ -191,7 +211,8 @@ func (sc *StatsCollector) shouldMonitorContainer(cont types.Container, runID str
 	// Check if it's an hs- or ts- container
 	for _, name := range cont.Names {
 		containerName := strings.TrimPrefix(name, "/")
-		if strings.HasPrefix(containerName, "hs-") || strings.HasPrefix(containerName, "ts-") {
+		if strings.HasPrefix(containerName, "hs-") ||
+			strings.HasPrefix(containerName, "ts-") {
 			return true
 		}
 	}
@@ -200,7 +221,11 @@ func (sc *StatsCollector) shouldMonitorContainer(cont types.Container, runID str
 }
 
 // startStatsForContainer begins stats collection for a specific container.
-func (sc *StatsCollector) startStatsForContainer(ctx context.Context, containerID, containerName string, verbose bool) {
+func (sc *StatsCollector) startStatsForContainer(
+	ctx context.Context,
+	containerID, containerName string,
+	verbose bool,
+) {
 	containerName = strings.TrimPrefix(containerName, "/")
 
 	sc.mutex.Lock()
@@ -218,7 +243,11 @@ func (sc *StatsCollector) startStatsForContainer(ctx context.Context, containerI
 	sc.mutex.Unlock()
 
 	if verbose {
-		log.Printf("Starting stats collection for container %s (%s)", containerName, containerID[:12])
+		log.Printf(
+			"Starting stats collection for container %s (%s)",
+			containerName,
+			containerID[:12],
+		)
 	}
 
 	sc.wg.Add(1)
@@ -227,14 +256,22 @@ func (sc *StatsCollector) startStatsForContainer(ctx context.Context, containerI
 }
 
 // collectStatsForContainer collects stats for a specific container using Docker API streaming.
-func (sc *StatsCollector) collectStatsForContainer(ctx context.Context, containerID string, verbose bool) {
+func (sc *StatsCollector) collectStatsForContainer(
+	ctx context.Context,
+	containerID string,
+	verbose bool,
+) {
 	defer sc.wg.Done()
 
 	// Use Docker API streaming stats - much more efficient than CLI
 	statsResponse, err := sc.client.ContainerStats(ctx, containerID, true)
 	if err != nil {
 		if verbose {
-			log.Printf("Failed to get stats stream for container %s: %v", containerID[:12], err)
+			log.Printf(
+				"Failed to get stats stream for container %s: %v",
+				containerID[:12],
+				err,
+			)
 		}
 
 		return
@@ -257,8 +294,12 @@ func (sc *StatsCollector) collectStatsForContainer(ctx context.Context, containe
 			err := decoder.Decode(&stats)
 			if err != nil {
 				// [io.EOF] is expected when container stops or stream ends
-				if err.Error() != "EOF" && verbose {
-					log.Printf("Failed to decode stats for container %s: %v", containerID[:12], err)
+				if !errors.Is(err, io.EOF) && verbose {
+					log.Printf(
+						"Failed to decode stats for container %s: %v",
+						containerID[:12],
+						err,
+					)
 				}
 
 				return
@@ -303,10 +344,20 @@ func (sc *StatsCollector) collectStatsForContainer(ctx context.Context, containe
 }
 
 // calculateCPUPercent calculates CPU usage percentage from Docker stats.
-func calculateCPUPercent(prevStats, stats *container.Stats) float64 { //nolint:staticcheck // SA1019: use StatsResponse
+//
+//nolint:staticcheck // SA1019: use StatsResponse
+func calculateCPUPercent(prevStats, stats *container.Stats) float64 {
 	// CPU calculation based on Docker's implementation
-	cpuDelta := float64(stats.CPUStats.CPUUsage.TotalUsage) - float64(prevStats.CPUStats.CPUUsage.TotalUsage)
-	systemDelta := float64(stats.CPUStats.SystemUsage) - float64(prevStats.CPUStats.SystemUsage)
+	cpuDelta := float64(
+		stats.CPUStats.CPUUsage.TotalUsage,
+	) - float64(
+		prevStats.CPUStats.CPUUsage.TotalUsage,
+	)
+	systemDelta := float64(
+		stats.CPUStats.SystemUsage,
+	) - float64(
+		prevStats.CPUStats.SystemUsage,
+	)
 
 	if systemDelta > 0 && cpuDelta >= 0 {
 		// Calculate CPU percentage: (container CPU delta / system CPU delta) * number of CPUs * 100
@@ -374,24 +425,28 @@ func (sc *StatsCollector) GetSummary() []ContainerStatsSummary {
 			SampleCount:   len(stats),
 		}
 
-		// Calculate CPU stats
-		cpuValues := make([]float64, len(stats))
-		memoryValues := make([]float64, len(stats))
+		extract := func(get func(StatsSample) float64) []float64 {
+			values := make([]float64, len(stats))
+			for i, sample := range stats {
+				values[i] = get(sample)
+			}
 
-		for i, sample := range stats {
-			cpuValues[i] = sample.CPUUsage
-			memoryValues[i] = sample.MemoryMB
+			return values
 		}
 
-		summary.CPU = calculateStatsSummary(cpuValues)
-		summary.Memory = calculateStatsSummary(memoryValues)
+		summary.CPU = calculateStatsSummary(
+			extract(func(s StatsSample) float64 { return s.CPUUsage }),
+		)
+		summary.Memory = calculateStatsSummary(
+			extract(func(s StatsSample) float64 { return s.MemoryMB }),
+		)
 
 		summaries = append(summaries, summary)
 	}
 
 	// Sort by container name for consistent output
-	sort.Slice(summaries, func(i, j int) bool {
-		return summaries[i].ContainerName < summaries[j].ContainerName
+	slices.SortFunc(summaries, func(a, b ContainerStatsSummary) int {
+		return cmp.Compare(a.ContainerName, b.ContainerName)
 	})
 
 	return summaries
@@ -408,14 +463,8 @@ func calculateStatsSummary(values []float64) StatsSummary {
 	sum := 0.0
 
 	for _, value := range values {
-		if value < minVal {
-			minVal = value
-		}
-
-		if value > maxVal {
-			maxVal = value
-		}
-
+		minVal = min(minVal, value)
+		maxVal = max(maxVal, value)
 		sum += value
 	}
 
@@ -439,17 +488,33 @@ func (sc *StatsCollector) PrintSummary() {
 	log.Printf("================================")
 
 	for _, summary := range summaries {
-		log.Printf("Container: %s (%d samples)", summary.ContainerName, summary.SampleCount)
-		log.Printf("  CPU Usage:    Min: %6.2f%%  Max: %6.2f%%  Avg: %6.2f%%",
-			summary.CPU.Min, summary.CPU.Max, summary.CPU.Average)
-		log.Printf("  Memory Usage: Min: %6.1f MB Max: %6.1f MB Avg: %6.1f MB",
-			summary.Memory.Min, summary.Memory.Max, summary.Memory.Average)
-		log.Printf("")
+		log.Printf(
+			"Container: %s (%d samples)",
+			summary.ContainerName,
+			summary.SampleCount,
+		)
+		log.Printf(
+			"  CPU Usage:    Min: %6.2f%%  Max: %6.2f%%  Avg: %6.2f%%",
+			summary.CPU.Min,
+			summary.CPU.Max,
+			summary.CPU.Average,
+		)
+		log.Printf(
+			"  Memory Usage: Min: %6.1f MB Max: %6.1f MB Avg: %6.1f MB",
+			summary.Memory.Min,
+			summary.Memory.Max,
+			summary.Memory.Average,
+		)
+		log.Printf(
+			"",
+		)
 	}
 }
 
 // CheckMemoryLimits checks if any containers exceeded their memory limits.
-func (sc *StatsCollector) CheckMemoryLimits(hsLimitMB, tsLimitMB float64) []MemoryViolation {
+func (sc *StatsCollector) CheckMemoryLimits(
+	hsLimitMB, tsLimitMB float64,
+) []MemoryViolation {
 	if hsLimitMB <= 0 && tsLimitMB <= 0 {
 		return nil
 	}
@@ -481,7 +546,9 @@ func (sc *StatsCollector) CheckMemoryLimits(hsLimitMB, tsLimitMB float64) []Memo
 }
 
 // PrintSummaryAndCheckLimits prints the statistics summary and returns memory violations if any.
-func (sc *StatsCollector) PrintSummaryAndCheckLimits(hsLimitMB, tsLimitMB float64) []MemoryViolation {
+func (sc *StatsCollector) PrintSummaryAndCheckLimits(
+	hsLimitMB, tsLimitMB float64,
+) []MemoryViolation {
 	sc.PrintSummary()
 	return sc.CheckMemoryLimits(hsLimitMB, tsLimitMB)
 }

@@ -53,11 +53,17 @@ func (src *Node) Clone() *Node {
 	if dst.IPv6 != nil {
 		dst.IPv6 = new(*src.IPv6)
 	}
+	if dst.LastControlAddress != nil {
+		dst.LastControlAddress = new(*src.LastControlAddress)
+	}
 	if dst.UserID != nil {
 		dst.UserID = new(*src.UserID)
 	}
 	if dst.User != nil {
 		dst.User = new(*src.User)
+	}
+	if dst.CreatedByUserID != nil {
+		dst.CreatedByUserID = new(*src.CreatedByUserID)
 	}
 	dst.Tags = append(src.Tags[:0:0], src.Tags...)
 	if dst.AuthKeyID != nil {
@@ -71,6 +77,7 @@ func (src *Node) Clone() *Node {
 		dst.LastSeen = new(*src.LastSeen)
 	}
 	dst.ApprovedRoutes = append(src.ApprovedRoutes[:0:0], src.ApprovedRoutes...)
+	dst.AutoApprovedRoutes = append(src.AutoApprovedRoutes[:0:0], src.AutoApprovedRoutes...)
 	if dst.DeletedAt != nil {
 		dst.DeletedAt = new(*src.DeletedAt)
 	}
@@ -82,33 +89,40 @@ func (src *Node) Clone() *Node {
 
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _NodeCloneNeedsRegeneration = Node(struct {
-	ID             NodeID
-	MachineKey     key.MachinePublic
-	NodeKey        key.NodePublic
-	DiscoKey       key.DiscoPublic
-	Endpoints      AddrPorts
-	Hostinfo       *tailcfg.Hostinfo
-	IPv4           *netip.Addr
-	IPv6           *netip.Addr
-	Hostname       string
-	GivenName      string
-	UserID         *uint
-	User           *User
-	RegisterMethod string
-	Tags           Strings
-	AuthKeyID      *uint64
-	AuthKey        *PreAuthKey
-	Expiry         *time.Time
-	LastSeen       *time.Time
-	ApprovedRoutes Prefixes
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	DeletedAt      *time.Time
-	IsOnline       *bool
-	Unhealthy      bool
-	ActiveSessions int
-	SessionEpoch   uint64
-	CapVer         tailcfg.CapabilityVersion
+	ID                 NodeID
+	MachineKey         key.MachinePublic
+	NodeKey            key.NodePublic
+	DiscoKey           key.DiscoPublic
+	Endpoints          AddrPorts
+	Hostinfo           *tailcfg.Hostinfo
+	IPv4               *netip.Addr
+	IPv6               *netip.Addr
+	LastControlAddress *netip.Addr
+	Hostname           string
+	GivenName          string
+	UserID             *uint
+	User               *User
+	RegisterMethod     string
+	CreatedByUserID    *uint
+	Tags               Strings
+	AuthKeyID          *uint64
+	AuthKey            *Credential
+	Ephemeral          bool
+	Approved           bool
+	Expiry             *time.Time
+	KeyExpiryDisabled  bool
+	LastSeen           *time.Time
+	ApprovedRoutes     Prefixes
+	AutoApprovedRoutes Prefixes
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	DeletedAt          *time.Time
+	IsOnline           *bool
+	Unhealthy          bool
+	ActiveSessions     int
+	SessionEpoch       uint64
+	SessionStart       time.Time
+	CapVer             tailcfg.CapabilityVersion
 }{})
 
 // Clone makes a deep copy of PreAuthKey.
@@ -127,27 +141,104 @@ func (src *PreAuthKey) Clone() *PreAuthKey {
 		dst.User = new(*src.User)
 	}
 	dst.Tags = append(src.Tags[:0:0], src.Tags...)
+	if dst.CreatedByUserID != nil {
+		dst.CreatedByUserID = new(*src.CreatedByUserID)
+	}
+	if dst.FirstUsed != nil {
+		dst.FirstUsed = new(*src.FirstUsed)
+	}
 	if dst.CreatedAt != nil {
 		dst.CreatedAt = new(*src.CreatedAt)
 	}
 	if dst.Expiration != nil {
 		dst.Expiration = new(*src.Expiration)
 	}
+	if dst.Revoked != nil {
+		dst.Revoked = new(*src.Revoked)
+	}
 	return dst
 }
 
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _PreAuthKeyCloneNeedsRegeneration = PreAuthKey(struct {
-	ID         uint64
-	Key        string
-	Prefix     string
-	Hash       []byte
-	UserID     *uint
-	User       *User
-	Reusable   bool
-	Ephemeral  bool
-	Used       bool
-	Tags       []string
-	CreatedAt  *time.Time
-	Expiration *time.Time
+	ID              uint64
+	Prefix          string
+	Hash            []byte
+	UserID          *uint
+	User            *User
+	Description     string
+	Reusable        bool
+	Ephemeral       bool
+	Preapproved     bool
+	Used            bool
+	Tags            []string
+	CreatedByToken  bool
+	CreatedByUserID *uint
+	FirstUsed       *time.Time
+	CreatedAt       *time.Time
+	Expiration      *time.Time
+	Revoked         *time.Time
+}{})
+
+// Clone makes a deep copy of Credential.
+// The result aliases no memory with the original.
+func (src *Credential) Clone() *Credential {
+	if src == nil {
+		return nil
+	}
+	dst := new(Credential)
+	*dst = *src
+	dst.Hash = append(src.Hash[:0:0], src.Hash...)
+	if dst.UserID != nil {
+		dst.UserID = new(*src.UserID)
+	}
+	if dst.User != nil {
+		dst.User = new(*src.User)
+	}
+	dst.Scopes = append(src.Scopes[:0:0], src.Scopes...)
+	dst.Tags = append(src.Tags[:0:0], src.Tags...)
+	if dst.LastSeen != nil {
+		dst.LastSeen = new(*src.LastSeen)
+	}
+	if dst.CreatedByUserID != nil {
+		dst.CreatedByUserID = new(*src.CreatedByUserID)
+	}
+	if dst.FirstUsed != nil {
+		dst.FirstUsed = new(*src.FirstUsed)
+	}
+	if dst.CreatedAt != nil {
+		dst.CreatedAt = new(*src.CreatedAt)
+	}
+	if dst.Expiration != nil {
+		dst.Expiration = new(*src.Expiration)
+	}
+	if dst.Revoked != nil {
+		dst.Revoked = new(*src.Revoked)
+	}
+	return dst
+}
+
+// A compilation failure here means this code must be regenerated, with the command at the top of this file.
+var _CredentialCloneNeedsRegeneration = Credential(struct {
+	ID              uint64
+	Kind            CredentialKind
+	Identifier      string
+	Hash            []byte
+	UserID          *uint
+	User            *User
+	Description     string
+	Scopes          []string
+	Tags            []string
+	Reusable        bool
+	Ephemeral       bool
+	Preapproved     bool
+	Used            bool
+	LastSeen        *time.Time
+	ClientID        string
+	CreatedByToken  bool
+	CreatedByUserID *uint
+	FirstUsed       *time.Time
+	CreatedAt       *time.Time
+	Expiration      *time.Time
+	Revoked         *time.Time
 }{})

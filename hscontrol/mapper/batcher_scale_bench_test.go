@@ -84,10 +84,12 @@ func BenchmarkScale_AddToBatch_Targeted(b *testing.B) {
 				batcher.addToBatch(ch)
 				// Drain every 100 ops to avoid unbounded growth
 				if i%100 == 99 {
-					batcher.nodes.Range(func(_ types.NodeID, nc *multiChannelNodeConn) bool {
-						nc.drainPending()
-						return true
-					})
+					batcher.nodes.Range(
+						func(_ types.NodeID, nc *multiChannelNodeConn) bool {
+							nc.drainPending()
+							return true
+						},
+					)
 				}
 			}
 		})
@@ -121,6 +123,7 @@ func BenchmarkScale_ConnectionChurn(b *testing.B) {
 
 				newCh := make(chan *tailcfg.MapResponse, 10)
 				entry := &connectionEntry{
+					done:    make(chan struct{}),
 					id:      fmt.Sprintf("sc-%d", i),
 					c:       newCh,
 					version: tailcfg.CapabilityVersion(100),
@@ -408,6 +411,7 @@ func BenchmarkScale_MultiChannelBroadcast(b *testing.B) {
 						for j := range 2 {
 							ch := make(chan *tailcfg.MapResponse, b.N+1)
 							entry := &connectionEntry{
+								done:    make(chan struct{}),
 								id:      fmt.Sprintf("extra-%d-%d", i, j),
 								c:       ch,
 								version: tailcfg.CapabilityVersion(100),
@@ -454,10 +458,12 @@ func BenchmarkScale_ConcurrentAddToBatch(b *testing.B) {
 					case <-batcher.done:
 						return
 					default:
-						batcher.nodes.Range(func(_ types.NodeID, nc *multiChannelNodeConn) bool {
-							nc.drainPending()
-							return true
-						})
+						batcher.nodes.Range(
+							func(_ types.NodeID, nc *multiChannelNodeConn) bool {
+								nc.drainPending()
+								return true
+							},
+						)
 						time.Sleep(time.Millisecond) //nolint:forbidigo
 					}
 				}
@@ -513,6 +519,7 @@ func BenchmarkScale_ConcurrentSendAndChurn(b *testing.B) {
 
 								newCh := make(chan *tailcfg.MapResponse, b.N+1)
 								entry := &connectionEntry{
+									done:    make(chan struct{}),
 									id:      fmt.Sprintf("sc-churn-%d", i),
 									c:       newCh,
 									version: tailcfg.CapabilityVersion(100),
@@ -585,6 +592,7 @@ func BenchmarkScale_MixedWorkload(b *testing.B) {
 
 								newCh := make(chan *tailcfg.MapResponse, 10)
 								entry := &connectionEntry{
+									done:    make(chan struct{}),
 									id:      fmt.Sprintf("mix-churn-%d", i),
 									c:       newCh,
 									version: tailcfg.CapabilityVersion(100),
@@ -675,7 +683,13 @@ func BenchmarkScale_AddAllNodes(b *testing.B) {
 
 	for _, nodeCount := range []int{10, 50, 100, 200, 500} {
 		b.Run(strconv.Itoa(nodeCount), func(b *testing.B) {
-			testData, cleanup := setupBatcherWithTestData(b, NewBatcherAndMapper, 1, nodeCount, largeBufferSize)
+			testData, cleanup := setupBatcherWithTestData(
+				b,
+				NewBatcherAndMapper,
+				1,
+				nodeCount,
+				largeBufferSize,
+			)
 			defer cleanup()
 
 			batcher := testData.Batcher
@@ -696,7 +710,12 @@ func BenchmarkScale_AddAllNodes(b *testing.B) {
 			for range b.N {
 				for i := range allNodes {
 					node := &allNodes[i]
-					_ = batcher.AddNode(node.n.ID, node.ch, tailcfg.CapabilityVersion(100), nil)
+					_ = batcher.AddNode(
+						node.n.ID,
+						node.ch,
+						tailcfg.CapabilityVersion(100),
+						nil,
+					)
 				}
 
 				b.StopTimer()
@@ -735,7 +754,13 @@ func BenchmarkScale_SingleAddNode(b *testing.B) {
 
 	for _, nodeCount := range []int{10, 50, 100, 200, 500, 1000} {
 		b.Run(strconv.Itoa(nodeCount), func(b *testing.B) {
-			testData, cleanup := setupBatcherWithTestData(b, NewBatcherAndMapper, 1, nodeCount, largeBufferSize)
+			testData, cleanup := setupBatcherWithTestData(
+				b,
+				NewBatcherAndMapper,
+				1,
+				nodeCount,
+				largeBufferSize,
+			)
 			defer cleanup()
 
 			batcher := testData.Batcher
@@ -755,7 +780,12 @@ func BenchmarkScale_SingleAddNode(b *testing.B) {
 			for i := range len(allNodes) - 1 {
 				node := &allNodes[i]
 
-				err := batcher.AddNode(node.n.ID, node.ch, tailcfg.CapabilityVersion(100), nil)
+				err := batcher.AddNode(
+					node.n.ID,
+					node.ch,
+					tailcfg.CapabilityVersion(100),
+					nil,
+				)
 				if err != nil {
 					b.Fatalf("failed to add node %d: %v", i, err)
 				}
@@ -769,7 +799,12 @@ func BenchmarkScale_SingleAddNode(b *testing.B) {
 			b.ResetTimer()
 
 			for range b.N {
-				_ = batcher.AddNode(lastNode.n.ID, lastNode.ch, tailcfg.CapabilityVersion(100), nil)
+				_ = batcher.AddNode(
+					lastNode.n.ID,
+					lastNode.ch,
+					tailcfg.CapabilityVersion(100),
+					nil,
+				)
 
 				b.StopTimer()
 				batcher.RemoveNode(lastNode.n.ID, lastNode.ch)
@@ -798,7 +833,13 @@ func BenchmarkScale_MapResponse_DERPMap(b *testing.B) {
 
 	for _, nodeCount := range []int{10, 50, 100, 200, 500} {
 		b.Run(strconv.Itoa(nodeCount), func(b *testing.B) {
-			testData, cleanup := setupBatcherWithTestData(b, NewBatcherAndMapper, 1, nodeCount, largeBufferSize)
+			testData, cleanup := setupBatcherWithTestData(
+				b,
+				NewBatcherAndMapper,
+				1,
+				nodeCount,
+				largeBufferSize,
+			)
 			defer cleanup()
 
 			batcher := testData.Batcher
@@ -817,7 +858,12 @@ func BenchmarkScale_MapResponse_DERPMap(b *testing.B) {
 			for i := range allNodes {
 				node := &allNodes[i]
 
-				err := batcher.AddNode(node.n.ID, node.ch, tailcfg.CapabilityVersion(100), nil)
+				err := batcher.AddNode(
+					node.n.ID,
+					node.ch,
+					tailcfg.CapabilityVersion(100),
+					nil,
+				)
 				if err != nil {
 					b.Fatalf("failed to add node %d: %v", i, err)
 				}
@@ -847,7 +893,13 @@ func BenchmarkScale_MapResponse_FullUpdate(b *testing.B) {
 
 	for _, nodeCount := range []int{10, 50, 100, 200, 500} {
 		b.Run(strconv.Itoa(nodeCount), func(b *testing.B) {
-			testData, cleanup := setupBatcherWithTestData(b, NewBatcherAndMapper, 1, nodeCount, largeBufferSize)
+			testData, cleanup := setupBatcherWithTestData(
+				b,
+				NewBatcherAndMapper,
+				1,
+				nodeCount,
+				largeBufferSize,
+			)
 			defer cleanup()
 
 			batcher := testData.Batcher
@@ -866,7 +918,12 @@ func BenchmarkScale_MapResponse_FullUpdate(b *testing.B) {
 			for i := range allNodes {
 				node := &allNodes[i]
 
-				err := batcher.AddNode(node.n.ID, node.ch, tailcfg.CapabilityVersion(100), nil)
+				err := batcher.AddNode(
+					node.n.ID,
+					node.ch,
+					tailcfg.CapabilityVersion(100),
+					nil,
+				)
 				if err != nil {
 					b.Fatalf("failed to add node %d: %v", i, err)
 				}

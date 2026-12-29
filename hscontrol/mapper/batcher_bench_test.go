@@ -51,7 +51,9 @@ func BenchmarkMultiChannelSend(b *testing.B) {
 			channels := make([]chan *tailcfg.MapResponse, connCount)
 			for i := range channels {
 				channels[i] = make(chan *tailcfg.MapResponse, b.N+1)
-				mc.addConnection(makeConnectionEntry(fmt.Sprintf("conn-%d", i), channels[i]))
+				mc.addConnection(
+					makeConnectionEntry(fmt.Sprintf("conn-%d", i), channels[i]),
+				)
 			}
 
 			data := testMapResponse()
@@ -60,6 +62,26 @@ func BenchmarkMultiChannelSend(b *testing.B) {
 
 			for range b.N {
 				_ = mc.send(data)
+			}
+		})
+	}
+}
+
+// BenchmarkEmptyMapResponse pins that the per-response emptiness check
+// does not allocate, on a frame it drops and on one it keeps.
+func BenchmarkEmptyMapResponse(b *testing.B) {
+	for _, tt := range []struct {
+		name string
+		resp *tailcfg.MapResponse
+	}{
+		{"empty", testMapResponse()},
+		{"peers", testMapResponseWithPeers(1, 2, 3)},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			b.ReportAllocs()
+
+			for range b.N {
+				_ = emptyMapResponse(tt.resp)
 			}
 		})
 	}
@@ -132,7 +154,9 @@ func BenchmarkUpdateSentPeers(b *testing.B) {
 
 			resp.PeersChanged = make([]*tailcfg.Node, addCount)
 			for i := range addCount {
-				resp.PeersChanged[i] = &tailcfg.Node{ID: tailcfg.NodeID(peerCount + i + 1)}
+				resp.PeersChanged[i] = &tailcfg.Node{
+					ID: tailcfg.NodeID(peerCount + i + 1),
+				}
 			}
 
 			b.ResetTimer()
@@ -150,7 +174,9 @@ func BenchmarkUpdateSentPeers(b *testing.B) {
 
 // benchBatcher creates a lightweight batcher for benchmarks. Unlike the test
 // helper, it doesn't register cleanup and suppresses logging.
-func benchBatcher(nodeCount, bufferSize int) (*Batcher, map[types.NodeID]chan *tailcfg.MapResponse) {
+func benchBatcher(
+	nodeCount, bufferSize int,
+) (*Batcher, map[types.NodeID]chan *tailcfg.MapResponse) {
 	b := &Batcher{
 		tick:    time.NewTicker(1 * time.Hour), // never fires during bench
 		workers: 4,
@@ -165,6 +191,7 @@ func benchBatcher(nodeCount, bufferSize int) (*Batcher, map[types.NodeID]chan *t
 		mc := newMultiChannelNodeConn(id, nil)
 		ch := make(chan *tailcfg.MapResponse, bufferSize)
 		entry := &connectionEntry{
+			done:    make(chan struct{}),
 			id:      fmt.Sprintf("conn-%d", i),
 			c:       ch,
 			version: tailcfg.CapabilityVersion(100),
@@ -235,10 +262,12 @@ func BenchmarkAddToBatch_Targeted(b *testing.B) {
 				batcher.addToBatch(ch)
 				// Clear pending periodically to avoid growth
 				if i%100 == 99 {
-					batcher.nodes.Range(func(_ types.NodeID, nc *multiChannelNodeConn) bool {
-						nc.drainPending()
-						return true
-					})
+					batcher.nodes.Range(
+						func(_ types.NodeID, nc *multiChannelNodeConn) bool {
+							nc.drainPending()
+							return true
+						},
+					)
 				}
 			}
 		})
@@ -285,7 +314,8 @@ func BenchmarkProcessBatchedChanges(b *testing.B) {
 				b.StopTimer()
 				// Seed pending changes
 				for i := 1; i <= nodeCount; i++ {
-					if nc, ok := batcher.nodes.Load(types.NodeID(i)); ok { //nolint:gosec // benchmark
+					//nolint:gosec // benchmark
+					if nc, ok := batcher.nodes.Load(types.NodeID(i)); ok {
 						nc.appendPending(change.DERPMap())
 					}
 				}
@@ -338,10 +368,12 @@ func BenchmarkMultiChannelBroadcast(b *testing.B) {
 			// Add extra connections to every 3rd node
 			for i := 1; i <= nodeCount; i++ {
 				if i%3 == 0 {
-					if mc, ok := batcher.nodes.Load(types.NodeID(i)); ok { //nolint:gosec // benchmark
+					//nolint:gosec // benchmark
+					if mc, ok := batcher.nodes.Load(types.NodeID(i)); ok {
 						for j := range 2 {
 							ch := make(chan *tailcfg.MapResponse, b.N+1)
 							entry := &connectionEntry{
+								done:    make(chan struct{}),
 								id:      fmt.Sprintf("extra-%d-%d", i, j),
 								c:       ch,
 								version: tailcfg.CapabilityVersion(100),
@@ -391,11 +423,14 @@ func BenchmarkConcurrentAddToBatch(b *testing.B) {
 					case <-batcher.done:
 						return
 					default:
-						batcher.nodes.Range(func(_ types.NodeID, nc *multiChannelNodeConn) bool {
-							nc.drainPending()
-							return true
-						})
-						time.Sleep(time.Millisecond) //nolint:forbidigo // benchmark drain loop
+						batcher.nodes.Range(
+							func(_ types.NodeID, nc *multiChannelNodeConn) bool {
+								nc.drainPending()
+								return true
+							},
+						)
+						//nolint:forbidigo // benchmark drain loop
+						time.Sleep(time.Millisecond)
 					}
 				}
 			}()
@@ -500,6 +535,7 @@ func BenchmarkConnectionChurn(b *testing.B) {
 				// Add new connection
 				newCh := make(chan *tailcfg.MapResponse, 10)
 				entry := &connectionEntry{
+					done:    make(chan struct{}),
 					id:      fmt.Sprintf("churn-%d", i),
 					c:       newCh,
 					version: tailcfg.CapabilityVersion(100),
@@ -535,8 +571,9 @@ func BenchmarkConcurrentSendAndChurn(b *testing.B) {
 					case <-stopChurn:
 						return
 					default:
-						id := types.NodeID(1 + (i % nodeCount)) //nolint:gosec // benchmark
-						if i%10 == 0 {                          // only churn 10%
+						//nolint:gosec // benchmark
+						id := types.NodeID(1 + (i % nodeCount))
+						if i%10 == 0 { // only churn 10%
 							mc, ok := batcher.nodes.Load(id)
 							if ok {
 								mu.Lock()
@@ -546,6 +583,7 @@ func BenchmarkConcurrentSendAndChurn(b *testing.B) {
 
 								newCh := make(chan *tailcfg.MapResponse, 100)
 								entry := &connectionEntry{
+									done:    make(chan struct{}),
 									id:      fmt.Sprintf("churn-%d", i),
 									c:       newCh,
 									version: tailcfg.CapabilityVersion(100),
@@ -591,7 +629,13 @@ func BenchmarkAddNode(b *testing.B) {
 
 	for _, nodeCount := range []int{10, 100} {
 		b.Run(fmt.Sprintf("%dnodes", nodeCount), func(b *testing.B) {
-			testData, cleanup := setupBatcherWithTestData(b, NewBatcherAndMapper, 1, nodeCount, largeBufferSize)
+			testData, cleanup := setupBatcherWithTestData(
+				b,
+				NewBatcherAndMapper,
+				1,
+				nodeCount,
+				largeBufferSize,
+			)
 			defer cleanup()
 
 			batcher := testData.Batcher
@@ -614,7 +658,12 @@ func BenchmarkAddNode(b *testing.B) {
 				// Connect all nodes (measuring AddNode cost)
 				for i := range allNodes {
 					node := &allNodes[i]
-					_ = batcher.AddNode(node.n.ID, node.ch, tailcfg.CapabilityVersion(100), nil)
+					_ = batcher.AddNode(
+						node.n.ID,
+						node.ch,
+						tailcfg.CapabilityVersion(100),
+						nil,
+					)
 				}
 
 				b.StopTimer()
@@ -651,7 +700,13 @@ func BenchmarkFullPipeline(b *testing.B) {
 
 	for _, nodeCount := range []int{10, 100} {
 		b.Run(fmt.Sprintf("%dnodes", nodeCount), func(b *testing.B) {
-			testData, cleanup := setupBatcherWithTestData(b, NewBatcherAndMapper, 1, nodeCount, largeBufferSize)
+			testData, cleanup := setupBatcherWithTestData(
+				b,
+				NewBatcherAndMapper,
+				1,
+				nodeCount,
+				largeBufferSize,
+			)
 			defer cleanup()
 
 			batcher := testData.Batcher
@@ -672,14 +727,20 @@ func BenchmarkFullPipeline(b *testing.B) {
 			for i := range allNodes {
 				node := &allNodes[i]
 
-				err := batcher.AddNode(node.n.ID, node.ch, tailcfg.CapabilityVersion(100), nil)
+				err := batcher.AddNode(
+					node.n.ID,
+					node.ch,
+					tailcfg.CapabilityVersion(100),
+					nil,
+				)
 				if err != nil {
 					b.Fatalf("failed to add node %d: %v", i, err)
 				}
 			}
 
 			// Wait for initial maps to settle
-			time.Sleep(200 * time.Millisecond) //nolint:forbidigo // benchmark coordination
+			//nolint:forbidigo // benchmark coordination
+			time.Sleep(200 * time.Millisecond)
 
 			b.ResetTimer()
 
@@ -688,7 +749,8 @@ func BenchmarkFullPipeline(b *testing.B) {
 				// Allow workers to process (the batcher tick is what normally
 				// triggers processBatchedChanges, but for benchmarks we need
 				// to give the system time to process)
-				time.Sleep(20 * time.Millisecond) //nolint:forbidigo // benchmark coordination
+				//nolint:forbidigo // benchmark coordination
+				time.Sleep(20 * time.Millisecond)
 			}
 		})
 	}
@@ -703,7 +765,13 @@ func BenchmarkMapResponseFromChange(b *testing.B) {
 
 	for _, nodeCount := range []int{10, 100} {
 		b.Run(fmt.Sprintf("%dnodes", nodeCount), func(b *testing.B) {
-			testData, cleanup := setupBatcherWithTestData(b, NewBatcherAndMapper, 1, nodeCount, largeBufferSize)
+			testData, cleanup := setupBatcherWithTestData(
+				b,
+				NewBatcherAndMapper,
+				1,
+				nodeCount,
+				largeBufferSize,
+			)
 			defer cleanup()
 
 			batcher := testData.Batcher
@@ -724,13 +792,19 @@ func BenchmarkMapResponseFromChange(b *testing.B) {
 			for i := range allNodes {
 				node := &allNodes[i]
 
-				err := batcher.AddNode(node.n.ID, node.ch, tailcfg.CapabilityVersion(100), nil)
+				err := batcher.AddNode(
+					node.n.ID,
+					node.ch,
+					tailcfg.CapabilityVersion(100),
+					nil,
+				)
 				if err != nil {
 					b.Fatalf("failed to add node %d: %v", i, err)
 				}
 			}
 
-			time.Sleep(200 * time.Millisecond) //nolint:forbidigo // benchmark coordination
+			//nolint:forbidigo // benchmark coordination
+			time.Sleep(200 * time.Millisecond)
 
 			ch := change.DERPMap()
 
@@ -865,25 +939,28 @@ func BenchmarkBatchIngressPaired(b *testing.B) {
 
 						conns := make([]*multiChannelNodeConn, nodes)
 						for i := range conns {
+							//nolint:gosec // bounded benchmark
 							conns[i], _ = batcher.nodes.Load(
 								types.NodeID(i + 1),
-							) //nolint:gosec // bounded benchmark
+							)
 						}
 
 						changes := make([]change.Change, 0, batch+2)
 						for i := range batch {
+							//nolint:gosec // bounded benchmark
 							changes = append(
 								changes,
 								change.NodeOnline(types.NodeID(i+1)),
-							) //nolint:gosec // bounded benchmark
+							)
 						}
 
 						if mode.mixed {
+							//nolint:gosec // bounded benchmark
 							changes = append(
 								changes,
 								change.SelfUpdate(1),
 								change.SelfUpdate(10001),
-							) //nolint:gosec // bounded benchmark
+							)
 						}
 
 						b.ReportAllocs()

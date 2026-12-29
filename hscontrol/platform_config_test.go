@@ -59,16 +59,27 @@ func TestApplePlatformConfig_ServesProfilesViaChiRouter(t *testing.T) {
 			bodyBytes, _ := io.ReadAll(resp.Body)
 			body := string(bodyBytes)
 
-			assert.Equal(t, http.StatusOK, resp.StatusCode,
+			assert.Equal(
+				t,
+				http.StatusOK,
+				resp.StatusCode,
 				"expected 200 for /apple/%s, got %d: %s",
-				platform, resp.StatusCode, body)
-			assert.Equal(t,
+				platform,
+				resp.StatusCode,
+				body,
+			)
+			assert.Equal(
+				t,
 				"application/x-apple-aspen-config; charset=utf-8",
 				resp.Header.Get("Content-Type"),
-				"profile must be served as an Apple aspen config")
-			assert.Contains(t, body,
+				"profile must be served as an Apple aspen config",
+			)
+			assert.Contains(
+				t,
+				body,
 				"https://headscale.example.com",
-				"rendered profile must embed the configured ServerURL")
+				"rendered profile must embed the configured ServerURL",
+			)
 		})
 	}
 }
@@ -102,9 +113,41 @@ func TestApplePlatformConfig_RejectsUnknownPlatform(t *testing.T) {
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	body := string(bodyBytes)
 
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode,
-		"unknown platform must be rejected with 400")
-	assert.Contains(t, body,
+	assert.Equal(
+		t,
+		http.StatusBadRequest,
+		resp.StatusCode,
+		"unknown platform must be rejected with 400",
+	)
+	assert.Contains(
+		t,
+		body,
 		"platform must be ios, macos-app-store or macos-standalone",
-		"error body must list the supported platforms")
+		"error body must list the supported platforms",
+	)
+}
+
+// TestDeviceApprovalMessage holds the page behind the link the Tailscale
+// client prints for a device that waits for approval.
+func TestDeviceApprovalMessage(t *testing.T) {
+	t.Parallel()
+
+	h := &Headscale{cfg: &types.Config{}}
+
+	r := chi.NewRouter()
+	r.Get("/admin", h.DeviceApprovalMessage)
+
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	//nolint:noctx // test fixture
+	resp, err := http.Get(srv.URL + "/admin")
+	require.NoError(t, err)
+	t.Cleanup(func() { resp.Body.Close() })
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, string(body), "headscale nodes approve")
 }

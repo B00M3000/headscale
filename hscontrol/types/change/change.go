@@ -6,6 +6,7 @@ package change
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -79,7 +80,8 @@ func (r Change) Merge(other Change) Change {
 	merged.IncludeDomain = r.IncludeDomain || other.IncludeDomain
 	merged.IncludePolicy = r.IncludePolicy || other.IncludePolicy
 	merged.SendAllPeers = r.SendAllPeers || other.SendAllPeers
-	merged.RequiresRuntimePeerComputation = r.RequiresRuntimePeerComputation || other.RequiresRuntimePeerComputation
+	merged.RequiresRuntimePeerComputation = r.RequiresRuntimePeerComputation ||
+		other.RequiresRuntimePeerComputation
 
 	merged.PeersChanged = uniqueNodeIDs(slices.Concat(r.PeersChanged, other.PeersChanged))
 	merged.PeersRemoved = uniqueNodeIDs(slices.Concat(r.PeersRemoved, other.PeersRemoved))
@@ -97,10 +99,12 @@ func (r Change) Merge(other Change) Change {
 	// Merging two changes targeted at different nodes is not supported
 	// because the merged result can only have one [Change.TargetNode], which
 	// would cause the other target's content to be misrouted.
-	if merged.TargetNode != 0 && other.TargetNode != 0 && merged.TargetNode != other.TargetNode {
+	if merged.TargetNode != 0 && other.TargetNode != 0 &&
+		merged.TargetNode != other.TargetNode {
 		panic(fmt.Sprintf(
 			"cannot merge changes with different TargetNode: %d != %d",
-			merged.TargetNode, other.TargetNode,
+			merged.TargetNode,
+			other.TargetNode,
 		))
 	}
 
@@ -130,8 +134,7 @@ func (r Change) Merge(other Change) Change {
 }
 
 func (r Change) IsEmpty() bool {
-	if r.IncludeSelf || r.IncludeDERPMap || r.IncludeDNS ||
-		r.IncludeDomain || r.IncludePolicy || r.SendAllPeers {
+	if r.IncludeSelf || r.hasConfigUpdate() || r.SendAllPeers {
 		return false
 	}
 
@@ -143,10 +146,7 @@ func (r Change) IsEmpty() bool {
 		return false
 	}
 
-	return len(r.PeersChanged) == 0 &&
-		len(r.PeersRemoved) == 0 &&
-		len(r.DeletedNodes) == 0 &&
-		len(r.PeerPatches) == 0
+	return !r.hasPeerChanges() && len(r.PeerPatches) == 0
 }
 
 func (r Change) IsSelfOnly() bool {
@@ -154,8 +154,7 @@ func (r Change) IsSelfOnly() bool {
 		return false
 	}
 
-	if r.SendAllPeers || len(r.PeersChanged) > 0 || len(r.PeersRemoved) > 0 ||
-		len(r.DeletedNodes) > 0 || len(r.PeerPatches) > 0 {
+	if r.SendAllPeers || r.hasPeerChanges() || len(r.PeerPatches) > 0 {
 		return false
 	}
 
@@ -194,16 +193,15 @@ func (r Change) Type() string {
 		return "policy"
 	}
 
-	if len(r.PeerPatches) > 0 && len(r.PeersChanged) == 0 && len(r.PeersRemoved) == 0 && !r.SendAllPeers {
+	if len(r.PeerPatches) > 0 && !r.hasPeerRefresh() {
 		return "patch"
 	}
 
-	if len(r.PeersChanged) > 0 || len(r.PeersRemoved) > 0 ||
-		len(r.DeletedNodes) > 0 || r.SendAllPeers {
+	if r.hasPeerChanges() || r.SendAllPeers {
 		return "peers"
 	}
 
-	if r.IncludeDERPMap || r.IncludeDNS || r.IncludeDomain || r.IncludePolicy {
+	if r.hasConfigUpdate() {
 		return "config"
 	}
 
@@ -212,6 +210,18 @@ func (r Change) Type() string {
 	}
 
 	return "unknown"
+}
+
+func (r Change) hasConfigUpdate() bool {
+	return r.IncludeDERPMap || r.IncludeDNS || r.IncludeDomain || r.IncludePolicy
+}
+
+func (r Change) hasPeerChanges() bool {
+	return len(r.PeersChanged) > 0 || len(r.PeersRemoved) > 0 || len(r.DeletedNodes) > 0
+}
+
+func (r Change) hasPeerRefresh() bool {
+	return len(r.PeersChanged) > 0 || len(r.PeersRemoved) > 0 || r.SendAllPeers
 }
 
 // ShouldSendToNode determines if this response should be sent to nodeID.
@@ -227,13 +237,7 @@ func (r Change) ShouldSendToNode(nodeID types.NodeID) bool {
 
 // HasFull returns true if any response in the slice is a full update ([Change.IsFull]).
 func HasFull(rs []Change) bool {
-	for _, r := range rs {
-		if r.IsFull() {
-			return true
-		}
-	}
-
-	return false
+	return slices.ContainsFunc(rs, Change.IsFull)
 }
 
 // CollapseToFull returns what nodeID receives when a full update supersedes
@@ -282,13 +286,13 @@ func FilterForNode(nodeID types.NodeID, rs []Change) []Change {
 	return result
 }
 
-// IsBroadcastPolicyChange reports whether r is a tailnet-wide policy recompute
-// with no per-node payload. A recompute reads the current snapshot, so every
-// such change is interchangeable and same-tick duplicates are redundant. A
-// targeted or self-update ([Change.OriginNode]) recompute is per-node, so it is
-// not one of these.
+// IsBroadcastPolicyChange reports whether r is a tailnet-wide policy recompute.
+// A recompute reads the current snapshot and always carries the node's own
+// entry, so every such change is interchangeable and same-tick duplicates are
+// redundant. [Change.OriginNode] does not make one per-node: the render never
+// reads it. A targeted recompute is per-node, so it is not one of these.
 func (r Change) IsBroadcastPolicyChange() bool {
-	return r.RequiresRuntimePeerComputation && !r.IsTargetedToNode() && r.OriginNode == 0
+	return r.RequiresRuntimePeerComputation && !r.IsTargetedToNode()
 }
 
 // DedupePolicyChanges keeps the first broadcast policy change in a tick and
@@ -312,6 +316,100 @@ func DedupePolicyChanges(changes []Change) []Change {
 		}
 
 		out = append(out, r)
+	}
+
+	return out
+}
+
+// isPeerDelta reports whether r only adds, refreshes or patches peers other
+// than nodeID: [CoalescePeerDeltas] can fold such changes together.
+func (r Change) isPeerDelta(nodeID types.NodeID) bool {
+	if r.IncludeSelf || r.hasConfigUpdate() || r.SendAllPeers ||
+		r.RequiresRuntimePeerComputation {
+		return false
+	}
+
+	if r.OriginNode == nodeID || r.PingRequest != nil ||
+		len(r.PeersRemoved) > 0 || len(r.DeletedNodes) > 0 {
+		return false
+	}
+
+	return len(r.PeersChanged) > 0 || len(r.PeerPatches) > 0
+}
+
+// isDeletion reports whether r only announces deleted nodes, as
+// [NodeRemoved] does: [CoalescePeerDeltas] can hoist and fold such changes.
+func (r Change) isDeletion() bool {
+	rest := r
+	rest.Reason, rest.TargetNode, rest.PeersRemoved, rest.DeletedNodes = "", 0, nil, nil
+
+	return len(r.DeletedNodes) > 0 && rest.IsEmpty() && rest.OriginNode == 0
+}
+
+// CoalescePeerDeltas cuts the responses nodeID's changes for one tick render
+// to, so a burst of joins or deletes renders as a few [tailcfg.MapResponse]
+// values instead of one per change. Every change renders from live state after
+// the drain:
+//   - A deleted node can no longer render anywhere and its ID is never reused,
+//     so all deletions fold into one removal ahead of the tick.
+//   - A peer in a run's PeersChanged is sent whole and newer than any patch
+//     queued for it, so each run of adjacent peer deltas folds into one change
+//     and those patches are dropped. Runs never move across other changes,
+//     which keeps other removals and policy recomputes in order.
+func CoalescePeerDeltas(nodeID types.NodeID, changes []Change) []Change {
+	out := make([]Change, 0, len(changes))
+
+	var deleted Change
+
+	for _, c := range changes {
+		if c.isDeletion() {
+			deleted.PeersRemoved = append(deleted.PeersRemoved, c.PeersRemoved...)
+			deleted.DeletedNodes = append(deleted.DeletedNodes, c.DeletedNodes...)
+		}
+	}
+
+	if deleted.DeletedNodes != nil {
+		deleted.Reason = "node removed"
+		deleted.PeersRemoved = uniqueNodeIDs(deleted.PeersRemoved)
+		deleted.DeletedNodes = uniqueNodeIDs(deleted.DeletedNodes)
+		out = append(out, deleted)
+		changes = slices.DeleteFunc(slices.Clone(changes), Change.isDeletion)
+	}
+
+	for i := 0; i < len(changes); {
+		j := i
+		for j < len(changes) && changes[j].isPeerDelta(nodeID) {
+			j++
+		}
+
+		if j-i < 2 {
+			out = append(out, changes[i])
+			i++
+
+			continue
+		}
+
+		merged := Change{Reason: "coalesced peer changes"}
+		for _, c := range changes[i:j] {
+			merged.PeersChanged = append(merged.PeersChanged, c.PeersChanged...)
+		}
+
+		merged.PeersChanged = uniqueNodeIDs(merged.PeersChanged)
+
+		for _, c := range changes[i:j] {
+			for _, p := range c.PeerPatches {
+				//nolint:gosec // NodeID types are equivalent
+				if _, whole := slices.BinarySearch(
+					merged.PeersChanged,
+					types.NodeID(p.NodeID),
+				); !whole {
+					merged.PeerPatches = append(merged.PeerPatches, p)
+				}
+			}
+		}
+
+		out = append(out, merged)
+		i = j
 	}
 
 	return out
@@ -440,14 +538,17 @@ func NodeOnline(nodeID types.NodeID) Change {
 	}
 }
 
-// NodeOffline creates a patch response for a node going offline.
-func NodeOffline(nodeID types.NodeID) Change {
+// NodeOffline creates a patch response for a node going offline. As on
+// Tailscale SaaS it says when, so peers need no full map to show it. SaaS
+// sends a coarser time; the exact one here is deliberate.
+func NodeOffline(nodeID types.NodeID, lastSeen time.Time) Change {
 	return Change{
 		Reason: "node offline",
 		PeerPatches: []*tailcfg.PeerChange{
 			{
-				NodeID: nodeID.NodeID(),
-				Online: new(false),
+				NodeID:   nodeID.NodeID(),
+				Online:   new(false),
+				LastSeen: &lastSeen,
 			},
 		},
 	}
@@ -477,29 +578,28 @@ func NodeAdded(id types.NodeID) Change {
 	return c
 }
 
-// NodeRemoved returns a [Change] for when a node is removed.
-func NodeRemoved(id types.NodeID) Change {
-	return Change{
+// NodeRemoved returns the changes for a deleted node: the teardown of its own
+// sessions, which reaches no other node, and its removal from each of peers.
+// Each names the node in DeletedNodes, so a peer's tick folds it with the
+// tick's other deletions, see [CoalescePeerDeltas].
+func NodeRemoved(id types.NodeID, peers ...types.NodeID) []Change {
+	out := make([]Change, 0, 1+len(peers))
+	out = append(out, Change{
 		Reason:       "node removed",
-		PeersRemoved: []types.NodeID{id},
+		TargetNode:   id,
 		DeletedNodes: []types.NodeID{id},
+	})
+
+	for _, peer := range peers {
+		out = append(out, Change{
+			Reason:       "node removed",
+			TargetNode:   peer,
+			PeersRemoved: []types.NodeID{id},
+			DeletedNodes: []types.NodeID{id},
+		})
 	}
-}
 
-// NodeOnlineFor returns the [Change] for a node coming online: a lightweight
-// [NodeOnline] peer patch. Subnet routers, relay targets, and via targets get
-// their full peer recompute from the gated [PolicyChange] that State.Connect
-// emits, so no full update is needed here.
-func NodeOnlineFor(node types.NodeView) Change {
-	return NodeOnline(node.ID())
-}
-
-// NodeOfflineFor returns the [Change] for a node going offline: a lightweight
-// [NodeOffline] peer patch. As with [NodeOnlineFor], subnet routers and other
-// recompute-forcing nodes rely on the gated [PolicyChange] from State.Disconnect
-// for the peer recompute, so no full update is needed here.
-func NodeOfflineFor(node types.NodeView) Change {
-	return NodeOffline(node.ID())
+	return out
 }
 
 // KeyExpiryFor returns a [Change] for when a node's key expiry changes.
@@ -511,13 +611,12 @@ func KeyExpiryFor(id types.NodeID, expiry time.Time) Change {
 	return c
 }
 
-// EndpointOrDERPUpdate returns a [Change] for when a node's endpoints or DERP region changes.
-// The [Change.OriginNode] field enables self-update detection by the mapper.
-func EndpointOrDERPUpdate(id types.NodeID, patch *tailcfg.PeerChange) Change {
-	c := PeerPatched("endpoint/DERP update", patch)
-	c.OriginNode = id
-
-	return c
+// EndpointOrDERPUpdate returns a [Change] for when a node reports new
+// endpoints or a new DERP region. It has no [Change.OriginNode]: the node
+// already knows what it reported, so, as on Tailscale SaaS, only its peers
+// are sent the patch.
+func EndpointOrDERPUpdate(patch *tailcfg.PeerChange) Change {
+	return PeerPatched("endpoint/DERP update", patch)
 }
 
 // NodeKeyRotated returns a [Change] for a node re-logging in: its NodeKey (and
@@ -534,14 +633,18 @@ func NodeKeyRotated(node types.NodeView) Change {
 	nk := node.NodeKey()
 	dk := node.DiscoKey()
 
-	// KeyExpiry is always set: the zero value clears any prior expiry
-	// timestamp on the peer, and a non-zero value carries the new expiry. It
-	// does not clear [tailcfg.Node.Expired]. It is sent in UTC, as
+	// KeyExpiry carries the new expiry. The zero value does not reach the wire
+	// ([tailcfg.PeerChange] omits it), so a removed expiry needs the whole node.
+	// It does not clear [tailcfg.Node.Expired]. It is sent in UTC, as
 	// [types.NodeView.TailNode] sends it: the stored zone depends on the
 	// database.
-	var expiry time.Time
-	if e, ok := node.Expiry().GetOk(); ok {
-		expiry = e.UTC()
+	expiry, _ := node.KeyExpiry()
+	expiry = expiry.UTC()
+
+	// Peers get an expired node without its endpoints.
+	var endpoints []netip.AddrPort
+	if !node.IsExpired() {
+		endpoints = node.Endpoints().AsSlice()
 	}
 
 	c := PeerPatched("node key rotated (relogin)", &tailcfg.PeerChange{
@@ -549,7 +652,7 @@ func NodeKeyRotated(node types.NodeView) Change {
 		Key:       &nk,
 		DiscoKey:  &dk,
 		KeyExpiry: &expiry,
-		Endpoints: node.Endpoints().AsSlice(),
+		Endpoints: endpoints,
 	})
 	c.OriginNode = node.ID()
 

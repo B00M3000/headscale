@@ -37,10 +37,10 @@ func TestConnectDisconnectRace(t *testing.T) {
 	// real noise/poll path. After this, [state.NodeStore] + primaryRoutes already
 	// have the node, and [state.State.Connect] has been called once.
 	//
-	// Only c2 advertises the route. [tailcfg.NodeView.PrimaryRoutes] preserves a current
-	// primary across changes (anti-flap, see primary.go), so if both
-	// nodes were advertising, c1 (lower NodeID) would stay primary and
-	// the test could never observe the route slipping out of c2's
+	// Only c2 advertises the route. The election keeps a route on the
+	// router with the oldest control session, so if both nodes were
+	// advertising, c1 (connected first) would stay primary and the test
+	// could never observe the route slipping out of c2's
 	// [tailcfg.NodeView.PrimaryRoutes] — it would never have been there in the first place.
 	c1 := servertest.NewClient(t, srv, "race-r1", servertest.WithUser(user))
 	c2 := servertest.NewClient(t, srv, "race-r2", servertest.WithUser(user))
@@ -96,22 +96,16 @@ func TestConnectDisconnectRace(t *testing.T) {
 
 		start := make(chan struct{})
 
-		wg.Add(2)
-
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			<-start
 
 			_, _ = srv.State().Disconnect(r2ID, gen)
-		}()
-		go func() {
-			defer wg.Done()
-
+		})
+		wg.Go(func() {
 			<-start
 
 			_, _ = srv.State().Connect(r2ID)
-		}()
+		})
 
 		close(start)
 		wg.Wait()
@@ -130,19 +124,30 @@ func TestConnectDisconnectRace(t *testing.T) {
 			continue
 		}
 
-		assert.True(t, online,
+		assert.True(
+			t,
+			online,
 			"iteration %d: node should be ONLINE after concurrent Connect+Disconnect (gen=%d)",
-			i, gen)
+			i,
+			gen,
+		)
 
 		// The approved route must still be reflected as a primary for r2.
 		primary := srv.State().GetNodePrimaryRoutes(r2ID)
-		assert.True(t, slices.Contains(primary, route),
+		assert.True(
+			t,
+			slices.Contains(primary, route),
 			"iteration %d: r2 should hold primary for %s after concurrent Connect+Disconnect, got %v",
-			i, route, primary)
+			i,
+			route,
+			primary,
+		)
 
 		if t.Failed() {
-			t.Logf("primaryRoutes state at failure:\n%s",
-				srv.State().PrimaryRoutesString())
+			t.Logf(
+				"primaryRoutes state at failure:\n%s",
+				srv.State().PrimaryRoutesString(),
+			)
 
 			return
 		}

@@ -7,23 +7,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/metrics"
 	"github.com/juanfont/headscale/hscontrol/capver"
+	"github.com/juanfont/headscale/hscontrol/dns"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"golang.org/x/net/http2"
 	"tailscale.com/control/controlbase"
 	"tailscale.com/control/controlhttp/controlhttpserver"
+	"tailscale.com/net/netutil"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
@@ -33,9 +37,6 @@ var ErrUnsupportedClientVersion = errors.New("unsupported client version")
 
 // ErrMissingURLParameter is returned when a required URL parameter is not provided.
 var ErrMissingURLParameter = errors.New("missing URL parameter")
-
-// ErrUnsupportedURLParameterType is returned when a URL parameter has an unsupported type.
-var ErrUnsupportedURLParameterType = errors.New("unsupported URL parameter type")
 
 // ErrSSHDstNodeNotFound is returned when the dst node id on a Noise SSH
 // action request does not match any registered node.
@@ -80,10 +81,8 @@ const (
 type noiseServer struct {
 	headscale *Headscale
 
-	httpBaseConfig *http.Server
-	http2Server    *http2.Server
-	conn           *controlbase.Conn
-	machineKey     key.MachinePublic
+	conn       *controlbase.Conn
+	machineKey key.MachinePublic
 
 	// [tailcfg.EarlyNoise]-related stuff
 	challenge       key.ChallengePrivate
@@ -128,6 +127,13 @@ func (h *Headscale) NoiseUpgradeHandler(
 		return
 	}
 
+	tracked, ok := h.noiseTunnels.add(noiseConn)
+	if !ok {
+		_ = noiseConn.Close()
+
+		return
+	}
+
 	ns.conn = noiseConn
 	ns.machineKey = ns.conn.Peer()
 	ns.protocolVersion = ns.conn.ProtocolVersion()
@@ -138,6 +144,9 @@ func (h *Headscale) NoiseUpgradeHandler(
 	// a single hijacked connection from /ts2021, using [netutil.NewOneConnListener]
 
 	r := chi.NewRouter()
+
+	// Outermost, so shutdown waits for the whole request, logging included.
+	r.Use(h.noiseTunnels.handler)
 
 	// Limit request body size to prevent unauthenticated OOM attacks.
 	// The Noise handshake accepts any machine key without checking
@@ -156,7 +165,7 @@ func (h *Headscale) NoiseUpgradeHandler(
 			return r.Method == http.MethodOptions
 		},
 	}))
-	r.Use(middleware.RequestID)
+	r.Use(requestID)
 
 	// The outer router resolved trusted_proxies on req before the
 	// upgrade; pin that value across the hijack so /machine/* logs the
@@ -180,10 +189,6 @@ func (h *Headscale) NoiseUpgradeHandler(
 		// https://github.com/tailscale/tailscale/blob/dfba01ca9bd8c4df02c3c32f400d9aeb897c5fc7/cmd/tailscale/cli/debug.go#L1138
 		r.Get("/whoami", ns.NotImplementedHandler)
 
-		// client sends a [tailcfg.SetDNSRequest] to this endpoint and expects
-		// the server to create or update this DNS record "somewhere".
-		// It is typically a TXT record for an ACME challenge, used by
-		// `tailscale cert` / `tailscale serve --https`.
 		r.Post("/set-dns", ns.SetDNSHandler)
 
 		// A patch of [tailcfg.SetDeviceAttributesRequest] to update device attributes.
@@ -207,37 +212,43 @@ func (h *Headscale) NoiseUpgradeHandler(
 		r.Route("/webclient", func(r chi.Router) {})
 
 		r.Post("/c2n", ns.NotImplementedHandler)
+
+		// c2n response endpoint: receives the HTTP response a node produced for a
+		// c2n [tailcfg.PingRequest]. Only the target node's Noise session may answer.
+		r.Post("/c2n-response", ns.C2NResponseHandler)
 	})
 
-	ns.httpBaseConfig, ns.http2Server = newNoiseHTTPServers(r, types.HTTPTimeout)
-
-	ns.http2Server.ServeConn(
-		noiseConn,
-		&http2.ServeConnOpts{
-			BaseConfig: ns.httpBaseConfig,
-		},
-	)
+	// Serve returns once the listener is drained; the connection outlives it.
+	_ = newNoiseHTTPServer(r, types.HTTPTimeout).
+		Serve(netutil.NewOneConnListener(tracked, nil))
 }
 
-// newNoiseHTTPServers builds the servers for one Noise tunnel. The hijack
-// drops the outer server's deadlines and any machine key gets a tunnel, so
-// this is where a stalled request body (ReadTimeout) and a tunnel with no open
-// stream (IdleTimeout) are bounded. WriteTimeout stays unset: it would cut
-// long polls and a follow-up waiting for its registration. ServeConn takes the
-// idle timeout from the [http2.Server], not from BaseConfig.
-func newNoiseHTTPServers(
-	handler http.Handler,
-	timeout time.Duration,
-) (*http.Server, *http2.Server) { //nolint:staticcheck // 0.29 serves tunnels via http2.ServeConn
-	return &http.Server{
+// newNoiseHTTPServer builds the server for one Noise tunnel. The hijack drops
+// the outer server's deadlines and any machine key gets a tunnel, so this is
+// where a stalled request body (ReadTimeout) and a tunnel with no open stream
+// (IdleTimeout) are bounded. WriteTimeout stays unset: it would cut long polls
+// and a set-dns waiting for its record to propagate.
+func newNoiseHTTPServer(handler http.Handler, timeout time.Duration) *http.Server {
+	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: timeout,
 		ReadTimeout:       timeout,
-	}, &http2.Server{IdleTimeout: timeout} //nolint:staticcheck // see above
+		IdleTimeout:       timeout,
+		Protocols:         new(http.Protocols),
+	}
+	// Noise already encrypts, so HTTP/2 runs without TLS.
+	srv.Protocols.SetUnencryptedHTTP2(true)
+
+	return srv
 }
 
 func unsupportedClientError(version tailcfg.CapabilityVersion) error {
-	return fmt.Errorf("%w: %s (%d)", ErrUnsupportedClientVersion, capver.TailscaleVersion(version), version)
+	return fmt.Errorf(
+		"%w: %s (%d)",
+		ErrUnsupportedClientVersion,
+		capver.TailscaleVersion(version),
+		version,
+	)
 }
 
 func (ns *noiseServer) earlyNoise(protocolVersion int, writer io.Writer) error {
@@ -259,7 +270,8 @@ func (ns *noiseServer) earlyNoise(protocolVersion int, writer io.Writer) error {
 	copy(notH2Frame[:], earlyPayloadMagic)
 
 	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(earlyJSON))) //nolint:gosec // JSON length is bounded
+	//nolint:gosec // JSON length is bounded
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(earlyJSON)))
 	// These writes are all buffered by caller, so fine to do them
 	// separately:
 	if _, err := writer.Write(notH2Frame[:]); err != nil { //nolint:noinlineerr
@@ -320,9 +332,69 @@ func overrideRemoteAddr(addr string) func(http.Handler) http.Handler {
 	}
 }
 
-func (ns *noiseServer) NotImplementedHandler(writer http.ResponseWriter, req *http.Request) {
+func (ns *noiseServer) NotImplementedHandler(
+	writer http.ResponseWriter,
+	req *http.Request,
+) {
 	log.Trace().Caller().Str("path", req.URL.String()).Msg("not implemented handler hit")
 	http.Error(writer, "Not implemented yet", http.StatusNotImplemented)
+}
+
+// maxC2NResponseBytes bounds the c2n response body a node may send. The
+// responses headscale asks for are small JSON documents.
+const maxC2NResponseBytes = 64 << 10
+
+// C2NResponseHandler handles the POST a node makes with the HTTP response
+// to a c2n [tailcfg.PingRequest]. The c2n ID is unguessable, and the
+// response is only accepted over the Noise session of the node the
+// request was sent to.
+func (ns *noiseServer) C2NResponseHandler(
+	writer http.ResponseWriter,
+	req *http.Request,
+) {
+	c2nID := req.URL.Query().Get("id")
+	if c2nID == "" {
+		http.Error(writer, "missing c2n ID", http.StatusBadRequest)
+		return
+	}
+
+	nodeID, ok := ns.headscale.state.C2NTarget(c2nID)
+	if !ok {
+		http.Error(writer, "unknown or expired c2n request", http.StatusNotFound)
+		return
+	}
+
+	nv, ok := ns.headscale.state.GetNodeByID(nodeID)
+	if !ok {
+		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", nil))
+		return
+	}
+
+	err := machineKeyMismatch(nv, ns.machineKey)
+	if err != nil {
+		httpError(writer, err)
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(writer, req.Body, maxC2NResponseBytes))
+	if err != nil {
+		status := http.StatusBadRequest
+
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			status = http.StatusRequestEntityTooLarge
+		}
+
+		httpError(writer, NewHTTPError(status, "reading c2n response", err))
+
+		return
+	}
+
+	if !ns.headscale.state.CompleteC2N(c2nID, body) {
+		http.Error(writer, "unknown or expired c2n request", http.StatusNotFound)
+		return
+	}
+
+	writer.WriteHeader(http.StatusNoContent)
 }
 
 // PingResponseHandler handles HEAD requests from clients responding to a
@@ -350,40 +422,27 @@ func (h *Headscale) PingResponseHandler(
 	}
 }
 
-func urlParam[T any](req *http.Request, key string) (T, error) {
-	var zero T
-
+func stringParam(req *http.Request, key string) (string, error) {
 	param := chi.URLParam(req, key)
 	if param == "" {
-		return zero, fmt.Errorf("%w: %s", ErrMissingURLParameter, key)
+		return "", fmt.Errorf("%w: %s", ErrMissingURLParameter, key)
 	}
 
-	var value T
-	switch any(value).(type) {
-	case string:
-		v, ok := any(param).(T)
-		if !ok {
-			return zero, fmt.Errorf("%w: %T", ErrUnsupportedURLParameterType, value)
-		}
+	return param, nil
+}
 
-		value = v
-	case types.NodeID:
-		id, err := types.ParseNodeID(param)
-		if err != nil {
-			return zero, fmt.Errorf("parsing %s: %w", key, err)
-		}
-
-		v, ok := any(id).(T)
-		if !ok {
-			return zero, fmt.Errorf("%w: %T", ErrUnsupportedURLParameterType, value)
-		}
-
-		value = v
-	default:
-		return zero, fmt.Errorf("%w: %T", ErrUnsupportedURLParameterType, value)
+func nodeIDParam(req *http.Request, key string) (types.NodeID, error) {
+	param := chi.URLParam(req, key)
+	if param == "" {
+		return 0, fmt.Errorf("%w: %s", ErrMissingURLParameter, key)
 	}
 
-	return value, nil
+	id, err := types.ParseNodeID(param)
+	if err != nil {
+		return 0, fmt.Errorf("parsing %s: %w", key, err)
+	}
+
+	return id, nil
 }
 
 // SSHActionHandler handles the /ssh-action endpoint, returning a
@@ -393,7 +452,7 @@ func (ns *noiseServer) SSHActionHandler(
 	writer http.ResponseWriter,
 	req *http.Request,
 ) {
-	srcNodeID, err := urlParam[types.NodeID](req, "src_node_id")
+	srcNodeID, err := nodeIDParam(req, "src_node_id")
 	if err != nil {
 		httpError(writer, NewHTTPError(
 			http.StatusBadRequest,
@@ -404,7 +463,7 @@ func (ns *noiseServer) SSHActionHandler(
 		return
 	}
 
-	dstNodeID, err := urlParam[types.NodeID](req, "dst_node_id")
+	dstNodeID, err := nodeIDParam(req, "dst_node_id")
 	if err != nil {
 		httpError(writer, NewHTTPError(
 			http.StatusBadRequest,
@@ -439,7 +498,9 @@ func (ns *noiseServer) SSHActionHandler(
 			"machine key does not match dst node",
 			fmt.Errorf(
 				"%w: machine key %s, dst node %d",
-				ErrSSHMachineKeyMismatch, ns.machineKey.ShortString(), dstNodeID,
+				ErrSSHMachineKeyMismatch,
+				ns.machineKey.ShortString(),
+				dstNodeID,
 			),
 		))
 
@@ -449,7 +510,7 @@ func (ns *noiseServer) SSHActionHandler(
 	reqLog := log.With().
 		Uint64("src_node_id", srcNodeID.Uint64()).
 		Uint64("dst_node_id", dstNodeID.Uint64()).
-		Str("local_user", req.URL.Query().Get("local_user")).
+		Str(zf.LocalUser, clipForLog(req.URL.Query().Get("local_user"))).
 		Logger()
 
 	reqLog.Trace().Caller().Msg("SSH action request")
@@ -457,7 +518,8 @@ func (ns *noiseServer) SSHActionHandler(
 	action, err := ns.sshAction(
 		req.Context(),
 		reqLog,
-		srcNodeID, dstNodeID,
+		srcNodeID,
+		dstNodeID,
 		req.URL.Query().Get("local_user"),
 		req.URL.Query().Get("auth_id"),
 	)
@@ -512,7 +574,9 @@ func (ns *noiseServer) sshAction(
 	// local_user only narrows which rule applies, and it comes from dst,
 	// the node enforcing the login.
 	checkPeriod, checkFound := ns.headscale.state.SSHCheckParams(
-		srcNodeID, dstNodeID, localUser,
+		srcNodeID,
+		dstNodeID,
+		localUser,
 	)
 
 	// Clients only call back for check rules they were sent. Without one in
@@ -524,15 +588,21 @@ func (ns *noiseServer) sshAction(
 	// Follow-up request with auth_id — wait for the auth verdict.
 	if authIDStr != "" {
 		return ns.sshActionFollowUp(
-			ctx, reqLog, &action, authIDStr,
-			srcNodeID, dstNodeID, localUser,
+			ctx,
+			reqLog,
+			&action,
+			authIDStr,
+			srcNodeID,
+			dstNodeID,
+			localUser,
 		)
 	}
 
 	// Initial request — check if auto-approval applies.
 	if checkPeriod > 0 {
 		if lastAuth, ok := ns.headscale.state.GetLastSSHAuth(
-			srcNodeID, dstNodeID,
+			srcNodeID,
+			dstNodeID,
 		); ok && time.Since(lastAuth) < checkPeriod {
 			reqLog.Trace().Caller().
 				Dur("check_period", checkPeriod).
@@ -604,7 +674,7 @@ func (ns *noiseServer) sshActionHoldAndDelegate(
 	// and tailssh only expands it literally.
 	q := holdURL.Query()
 	q.Set("local_user", localUser)
-	q.Set("auth_id", authID.String())
+	q.Set("auth_id", authID.Raw())
 	holdURL.RawQuery = q.Encode()
 
 	action.HoldAndDelegate = holdURL.String()
@@ -619,7 +689,7 @@ func (ns *noiseServer) sshActionHoldAndDelegate(
 	)
 
 	reqLog.Info().Caller().
-		Str("auth_id", authID.String()).
+		Str("auth_id", authID.Hidden()).
 		Msg("SSH check pending, waiting for auth")
 
 	return action, nil
@@ -646,7 +716,7 @@ func (ns *noiseServer) sshActionFollowUp(
 		)
 	}
 
-	reqLog = reqLog.With().Str("auth_id", authID.String()).Logger()
+	reqLog = reqLog.With().Str("auth_id", authID.Hidden()).Logger()
 
 	// A missing session or consumed verdict must never approve access.
 	// The caller checked that the policy still requires authentication;
@@ -655,11 +725,15 @@ func (ns *noiseServer) sshActionFollowUp(
 		reqLog.Info().Caller().Msg(logMsg)
 
 		return ns.sshActionHoldAndDelegate(
-			reqLog, action, srcNodeID, dstNodeID, localUser,
+			reqLog,
+			action,
+			srcNodeID,
+			dstNodeID,
+			localUser,
 		)
 	}
 
-	auth, ok := ns.headscale.state.GetAuthCacheEntry(authID)
+	auth, ok := ns.headscale.state.GetAuthCacheEntryForFollowup(authID)
 	if !ok {
 		return sessionGone("SSH check auth session missing; re-delegating")
 	}
@@ -672,7 +746,7 @@ func (ns *noiseServer) sshActionFollowUp(
 		return nil, NewHTTPError(
 			http.StatusBadRequest,
 			"auth session is not for SSH check",
-			fmt.Errorf("%w: %s", ErrSSHAuthSessionNotBound, authID),
+			fmt.Errorf("%w: %s", ErrSSHAuthSessionNotBound, authID.Hidden()),
 		)
 	}
 
@@ -684,8 +758,10 @@ func (ns *noiseServer) sshActionFollowUp(
 			fmt.Errorf(
 				"%w: cached %d->%d, request %d->%d",
 				ErrSSHBindingMismatch,
-				binding.SrcNodeID, binding.DstNodeID,
-				srcNodeID, dstNodeID,
+				binding.SrcNodeID,
+				binding.DstNodeID,
+				srcNodeID,
+				dstNodeID,
 			),
 		)
 	}
@@ -693,11 +769,6 @@ func (ns *noiseServer) sshActionFollowUp(
 	reqLog.Trace().Caller().Msg("SSH action follow-up")
 
 	superseded := auth.Park()
-
-	var (
-		verdict   types.AuthVerdict
-		verdictOK bool
-	)
 
 	select {
 	case <-ctx.Done():
@@ -715,15 +786,15 @@ func (ns *noiseServer) sshActionFollowUp(
 		// The newer request collects the verdict; this one re-delegates, as
 		// it would on a consumed verdict, without waiting for it.
 		return sessionGone("SSH check follow-up superseded; re-delegating")
-	case verdict, verdictOK = <-auth.WaitForAuth():
+	case <-auth.WaitForAuth():
 	}
 
-	ns.headscale.state.DeleteAuthCacheEntry(authID)
-
-	// FinishAuth buffers one verdict, then closes the channel. A closed
-	// receive yields the zero verdict, which Accept() reports as success,
-	// so a replayed follow-up would be approved even after a Reject.
-	if !verdictOK {
+	// A check vouches for one connection: only the follow-up that retires the
+	// session acts on its verdict, so a replay re-decides. Expiry retires the
+	// session itself and is refused to whoever waited.
+	verdict := auth.Verdict()
+	if !ns.headscale.state.DeleteAuthCacheEntry(authID, auth) &&
+		!errors.Is(verdict.Err, state.ErrRegistrationExpired) {
 		return sessionGone("SSH check verdict already consumed; re-delegating")
 	}
 
@@ -779,37 +850,14 @@ func (ns *noiseServer) PollNetMapHandler(
 		return
 	}
 
-	nv, err := ns.getAndValidateNode(mapRequest.NodeKey)
+	nv, err := ns.getAndValidateNode(mapRequest)
 	if err != nil {
-		// The node is gone, but the client does not know that. Tailscale
-		// clients treat every non-200 on the map path the same way and retry
-		// forever with loggedIn still set; only a self node whose KeyExpiry is
-		// in the past drives them to NeedsLogin. There is no MapResponse field
-		// that says "deleted", so reuse the expiry signal headscale already
-		// sends for expired nodes.
-		// See: https://github.com/juanfont/headscale/issues/3410
-		if errors.Is(err, errNodeNotInStore) && mapRequest.Stream {
-			expired := &tailcfg.MapResponse{
-				Node: &tailcfg.Node{
-					Key: mapRequest.NodeKey,
-					// Zero means that the key does not expire. Use a fixed,
-					// ancient non-zero value so this remains expired even when
-					// the client's clock is substantially behind the server.
-					KeyExpiry: time.Unix(1, 0).UTC(),
-					Expired:   true,
-				},
-				// This frame opens the stream in place of the initial map.
-				Debug: ns.headscale.cfg.TailcfgDebug(),
-			}
-
-			err = writeMapResponse(writer, mapRequest.Compress, true, expired)
-			if err != nil {
-				log.Error().Caller().Err(err).Msg("noise map handler: failed to write expired response for deleted node")
-			}
-
-			return
-		}
-
+		// A deleted node gets a bare 404, as Tailscale's control server sends;
+		// clients since 1.106 read it as removal and go to NeedsLogin. Do not
+		// answer with a netmap: clients reset their map backoff on every netmap,
+		// so one followed by the end of the stream is retried within
+		// milliseconds, forever.
+		// See: https://github.com/juanfont/headscale/issues/3688
 		httpError(writer, err)
 
 		return
@@ -819,17 +867,29 @@ func (ns *noiseServer) PollNetMapHandler(
 	count := min(len(mapRequest.Endpoints), types.MaxEndpoints)
 	mapRequest.Endpoints = slices.Clone(mapRequest.Endpoints[:count])
 
-	mapRequest.EndpointTypes = slices.Clone(mapRequest.EndpointTypes[:min(len(mapRequest.EndpointTypes), types.MaxEndpoints)])
+	mapRequest.EndpointTypes = slices.Clone(
+		mapRequest.EndpointTypes[:min(len(mapRequest.EndpointTypes), types.MaxEndpoints)],
+	)
 	for _, endpoint := range mapRequest.Endpoints {
 		if endpoint.Addr().Zone() != "" {
-			httpError(writer, NewHTTPError(http.StatusBadRequest, "endpoint must not include an IPv6 zone", nil))
+			httpError(
+				writer,
+				NewHTTPError(
+					http.StatusBadRequest,
+					"endpoint must not include an IPv6 zone",
+					nil,
+				),
+			)
+
 			return
 		}
 	}
 
 	if hi := mapRequest.Hostinfo; hi != nil {
 		if len(hi.RoutableIPs) > types.MaxRoutableIPs {
-			log.Warn().Uint64(zf.NodeID, uint64(nv.ID())).Int(zf.RoutableIPCount, len(hi.RoutableIPs)).
+			log.Warn().
+				Uint64(zf.NodeID, uint64(nv.ID())).
+				Int(zf.RoutableIPCount, len(hi.RoutableIPs)).
 				Msgf("client announced too many routes, keeping the first %d", types.MaxRoutableIPs)
 			hi.RoutableIPs = hi.RoutableIPs[:types.MaxRoutableIPs]
 		}
@@ -843,7 +903,11 @@ func (ns *noiseServer) PollNetMapHandler(
 	// Reject before the session, the node or its peers keep the report.
 	err = types.ValidateHostinfo(mapRequest.Hostinfo)
 	if err != nil {
-		httpError(writer, NewHTTPError(http.StatusRequestEntityTooLarge, err.Error(), err))
+		httpError(
+			writer,
+			NewHTTPError(http.StatusRequestEntityTooLarge, err.Error(), err),
+		)
+
 		return
 	}
 
@@ -851,7 +915,9 @@ func (ns *noiseServer) PollNetMapHandler(
 	mapRequest.Hostinfo = mapRequest.Hostinfo.Clone()
 	mapRequest.DebugFlags = nil
 
-	sess := ns.headscale.newMapSession(req.Context(), mapRequest, writer, nv.AsStruct())
+	ns.recordLastControlAddress(nv, req.RemoteAddr)
+
+	sess := ns.headscale.newMapSession(req.Context(), mapRequest, writer, nv)
 	sess.log.Trace().Caller().Msg("a node sending a MapRequest with Noise protocol")
 
 	if !sess.isStreaming() {
@@ -859,6 +925,161 @@ func (ns *noiseServer) PollNetMapHandler(
 	} else {
 		sess.serveLongPoll()
 	}
+}
+
+// challengeValueRE matches an ACME DNS-01 TXT value: the unpadded
+// base64url SHA-256 of the key authorization (RFC 8555 section 8.4).
+var challengeValueRE = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+// SetDNSHandler publishes the TXT record of an ACME DNS-01 challenge for
+// `tailscale cert`. The client runs ACME itself and asks the CA to
+// validate as soon as this returns, so it only answers 200 once the
+// record is visible. The client never asks for removal; [dns.Challenges]
+// removes the record later.
+func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Request) {
+	challenges := ns.headscale.challenges
+	if challenges == nil {
+		http.Error(
+			writer,
+			"HTTPS certificates are not enabled on this headscale server",
+			http.StatusNotImplemented,
+		)
+
+		return
+	}
+
+	var setDNS tailcfg.SetDNSRequest
+
+	err := json.NewDecoder(req.Body).Decode(&setDNS)
+	if err != nil {
+		httpError(
+			writer,
+			NewHTTPError(http.StatusBadRequest, "invalid set-dns request", err),
+		)
+
+		return
+	}
+
+	if rejectUnsupported(writer, setDNS.Version, ns.machineKey, setDNS.NodeKey) {
+		return
+	}
+
+	nv, ok := ns.headscale.state.GetNodeByNodeKey(setDNS.NodeKey)
+	if !ok {
+		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", nil))
+
+		return
+	}
+
+	err = machineKeyMismatch(nv, ns.machineKey)
+	if err != nil {
+		httpError(writer, err)
+
+		return
+	}
+
+	name, err := validateSetDNS(setDNS, nv, ns.headscale.cfg)
+	if err != nil {
+		httpError(writer, err)
+
+		return
+	}
+
+	err = challenges.Present(req.Context(), nv.ID().Uint64(), name, setDNS.Value)
+	if err != nil {
+		switch {
+		case errors.Is(err, dns.ErrTooManyChallenges):
+			err = NewHTTPError(
+				http.StatusTooManyRequests,
+				"too many pending certificate challenges, try again later",
+				err,
+			)
+		case errors.Is(err, dns.ErrChallengesClosed):
+			err = NewHTTPError(
+				http.StatusServiceUnavailable,
+				"headscale is shutting down, try again later",
+				err,
+			)
+		case errors.Is(err, dns.ErrChallengeProvider):
+			err = NewHTTPError(
+				http.StatusBadGateway,
+				"DNS provider could not create the record, see the headscale log",
+				err,
+			)
+		default:
+			err = NewHTTPError(
+				http.StatusGatewayTimeout,
+				"DNS record not visible on all nameservers yet, try again",
+				err,
+			)
+		}
+
+		httpError(writer, err)
+
+		return
+	}
+
+	log.Debug().
+		EmbedObject(nv).
+		Str("name", name).
+		Msg("ACME challenge ready for validation")
+
+	writer.Header().Set("Content-Type", "application/json")
+
+	// The client fails on an empty body, so the empty response is encoded.
+	err = json.NewEncoder(writer).Encode(tailcfg.SetDNSResponse{})
+	if err != nil {
+		log.Error().Caller().Err(err).Msg("writing set-dns response")
+	}
+}
+
+// validateSetDNS lets a node publish only the challenge of its own
+// certificate name, and returns that name. The Noise endpoint accepts any
+// machine key and the client's LocalAPI forwards any name and value, so
+// this is what stops a node from writing arbitrary records into the
+// operator's zone.
+func validateSetDNS(
+	req tailcfg.SetDNSRequest,
+	nv types.NodeView,
+	cfg *types.Config,
+) (string, error) {
+	if nv.IsExpired() {
+		return "", NewHTTPError(http.StatusForbidden, "node is expired", nil)
+	}
+
+	domain, ok := nv.CertDomain(cfg)
+	if !ok {
+		return "", NewHTTPError(http.StatusForbidden, "node has no certificate name", nil)
+	}
+
+	if req.Type != "TXT" {
+		return "", NewHTTPError(
+			http.StatusBadRequest,
+			"only TXT records are supported",
+			nil,
+		)
+	}
+
+	// The client sends the name built from CertDomains, so it matches
+	// exactly; folding case would let lookalike Unicode letters match.
+	name := types.ACMEChallengePrefix + domain
+	if req.Name != name {
+		return "", NewHTTPError(
+			http.StatusForbidden,
+			"name is not the ACME challenge of this node's certificate",
+			nil,
+		)
+	}
+
+	if !challengeValueRE.MatchString(req.Value) {
+		return "", NewHTTPError(
+			http.StatusBadRequest,
+			"value is not an ACME DNS-01 challenge",
+			nil,
+		)
+	}
+
+	return name, nil
 }
 
 func regErr(err error) *tailcfg.RegisterResponse {
@@ -876,32 +1097,31 @@ func (ns *noiseServer) RegistrationHandler(
 		return
 	}
 
-	statusCode := http.StatusOK
-	registerRequest, registerResponse := func() (*tailcfg.RegisterRequest, *tailcfg.RegisterResponse) { //nolint:contextcheck
-		var resp *tailcfg.RegisterResponse
+	var registerRequest tailcfg.RegisterRequest
 
-		var regReq tailcfg.RegisterRequest
-
-		err := json.NewDecoder(req.Body).Decode(&regReq)
-		if err != nil {
-			return &regReq, regErr(err)
-		}
-
-		if regReq.Followup != "" {
+	decodeErr := json.NewDecoder(req.Body).Decode(&registerRequest)
+	if decodeErr == nil {
+		if registerRequest.Followup != "" {
 			// Keep only fields used by logout checks or a refreshed registration.
 			var auth *tailcfg.RegisterResponseAuth
-			if regReq.Auth != nil {
+			if registerRequest.Auth != nil {
 				auth = &tailcfg.RegisterResponseAuth{}
 			}
 
-			regReq = tailcfg.RegisterRequest{
-				Version: regReq.Version, NodeKey: regReq.NodeKey,
-				Followup: regReq.Followup, Expiry: regReq.Expiry,
-				Auth: auth, Hostinfo: registrationDataFromRequest(regReq, ns.machineKey).Hostinfo,
+			registerRequest = tailcfg.RegisterRequest{
+				Version:  registerRequest.Version,
+				NodeKey:  registerRequest.NodeKey,
+				Followup: registerRequest.Followup,
+				Expiry:   registerRequest.Expiry,
+				Auth:     auth,
+				Hostinfo: registrationDataFromRequest(
+					registerRequest,
+					ns.machineKey,
+				).Hostinfo,
 			}
 		}
 
-		if hi := regReq.Hostinfo; hi != nil {
+		if hi := registerRequest.Hostinfo; hi != nil {
 			if len(hi.RoutableIPs) > types.MaxRoutableIPs {
 				log.Warn().Str(zf.MachineKey, ns.machineKey.ShortString()).
 					Int(zf.RoutableIPCount, len(hi.RoutableIPs)).
@@ -913,18 +1133,50 @@ func (ns *noiseServer) RegistrationHandler(
 				hi.NetInfo.DERPLatency = nil
 			}
 		}
+	}
 
-		// Reject before a pending registration, a waiting follow-up or the node keeps it.
-		err = types.ValidateHostinfo(regReq.Hostinfo)
-		if err != nil {
-			return &regReq, regErr(err)
+	// Reject before a pending registration, a waiting follow-up or the node keeps it.
+	if decodeErr == nil {
+		decodeErr = types.ValidateHostinfo(registerRequest.Hostinfo)
+	}
+
+	// The floor must be enforced before handleRegister: a logout, pre-auth
+	// key use or auth-cache write it performs is not undone by a later 400.
+	// A failed decode still gets checked against whatever Version it read.
+	if rejectUnsupported(
+		writer,
+		registerRequest.Version,
+		ns.machineKey,
+		registerRequest.NodeKey,
+	) {
+		return
+	}
+
+	statusCode := http.StatusOK
+	registerResponse := func() *tailcfg.RegisterResponse { //nolint:contextcheck
+		if decodeErr != nil {
+			return regErr(decodeErr)
 		}
 
 		// A waiting follow-up must not retain the decoder's excess slice capacity.
-		regReq.Hostinfo = regReq.Hostinfo.Clone()
+		registerRequest.Hostinfo = registerRequest.Hostinfo.Clone()
 
-		resp, err = ns.headscale.handleRegister(req.Context(), regReq, ns.machineKey)
+		resp, err := ns.headscale.handleRegister(
+			req.Context(),
+			registerRequest,
+			ns.machineKey,
+		)
 		if err != nil {
+			// The client only retries, so this is the operator's one sign of a refused node.
+			e := log.Warn().Err(err).
+				Str(zf.MachineKey, ns.machineKey.ShortString()).
+				Str(zf.NodeKey, registerRequest.NodeKey.ShortString())
+			if registerRequest.Hostinfo != nil {
+				e = e.Str(zf.Hostname, registerRequest.Hostinfo.Hostname)
+			}
+
+			e.Msg("registration refused")
+
 			if httpErr, ok := errors.AsType[HTTPError](err); ok {
 				// Keep permanent errors in HTTP 200 so controlclient surfaces RegisterResponse.Error.
 				if httpErr.Code == http.StatusServiceUnavailable {
@@ -933,30 +1185,27 @@ func (ns *noiseServer) RegistrationHandler(
 					writer.Header().Set("Retry-After", "10")
 				}
 
-				resp = &tailcfg.RegisterResponse{
+				return &tailcfg.RegisterResponse{
 					Error: httpErr.Msg,
 				}
-
-				return &regReq, resp
 			}
 
-			return &regReq, regErr(err)
+			return regErr(err)
 		}
 
-		return &regReq, resp
+		return resp
 	}()
-
-	// Reject unsupported versions
-	if rejectUnsupported(writer, registerRequest.Version, ns.machineKey, registerRequest.NodeKey) {
-		return
-	}
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.WriteHeader(statusCode)
 
 	err := json.NewEncoder(writer).Encode(registerResponse)
 	if err != nil {
-		log.Error().Caller().Err(err).Msg("noise registration handler: failed to encode RegisterResponse")
+		log.Error().
+			Caller().
+			Err(err).
+			Msg("noise registration handler: failed to encode RegisterResponse")
+
 		return
 	}
 
@@ -966,110 +1215,140 @@ func (ns *noiseServer) RegistrationHandler(
 	}
 }
 
-// errNodeNotInStore distinguishes an unknown NodeKey from a NodeKey presented
-// by the wrong machine key. Both are answered with 404, but only the former
-// means the node is gone and its client should re-authenticate.
-var errNodeNotInStore = errors.New("node not found")
-
 // getAndValidateNode retrieves the node from the in-memory NodeStore using the
 // NodeKey and validates that it matches the MachineKey from the Noise session.
-func (ns *noiseServer) getAndValidateNode(nodeKey key.NodePublic) (types.NodeView, error) {
-	nv, ok := ns.headscale.state.GetNodeByNodeKey(nodeKey)
+// Its 404s end a client's session: clients read a map 404 as removal from the
+// tailnet, so a node that still exists must never be answered with one.
+func (ns *noiseServer) getAndValidateNode(
+	mapRequest tailcfg.MapRequest,
+) (types.NodeView, error) {
+	nv, ok := ns.headscale.state.GetNodeByNodeKey(mapRequest.NodeKey)
 	if !ok {
-		return types.NodeView{}, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore)
+		return types.NodeView{}, NewHTTPError(http.StatusNotFound, "node not found", nil)
 	}
 
 	// Validate that the MachineKey in the Noise session matches the one associated with the NodeKey.
 	if ns.machineKey != nv.MachineKey() {
-		return types.NodeView{}, NewHTTPError(http.StatusNotFound, "node key in request does not match the one associated with this machine key", nil)
+		return types.NodeView{}, NewHTTPError(
+			http.StatusNotFound,
+			"node key in request does not match the one associated with this machine key",
+			nil,
+		)
 	}
 
 	return nv, nil
 }
 
-// SetDNSHandler handles a [tailcfg.SetDNSRequest] from a node. Tailscale
-// clients call this to publish the TXT record that answers an ACME DNS-01
-// challenge when requesting an HTTPS certificate for their MagicDNS name
-// (`tailscale cert` / `tailscale serve --https`).
-//
-// A node may only set the challenge record for its own FQDN; the published
-// record is served by headscale's authoritative DNS server until it
-// expires.
-func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		httpError(writer, errMethodNotAllowed)
+// recordLastControlAddress stores the outer request's resolved client address
+// once the node's keys are validated. Failing to store it must not fail the
+// poll.
+func (ns *noiseServer) recordLastControlAddress(node types.NodeView, remoteAddr string) {
+	addr, ok := parsePeerAddr(remoteAddr)
+	if !ok {
 		return
 	}
 
-	if ns.headscale.acmeDNS == nil {
-		httpError(writer, NewHTTPError(http.StatusNotImplemented, "per-node HTTPS certificates are not enabled", nil))
-		return
-	}
-
-	var dnsReq tailcfg.SetDNSRequest
-
-	err := json.NewDecoder(req.Body).Decode(&dnsReq)
+	err := ns.headscale.state.SetLastControlAddress(node.ID(), addr)
 	if err != nil {
-		httpError(writer, NewHTTPError(http.StatusBadRequest, "invalid SetDNSRequest body", err))
-		return
+		log.Error().
+			Err(err).
+			EmbedObject(node).
+			Msg("could not persist node control connection address")
+	}
+}
+
+// tunnels holds the open Noise tunnels. They are hijacked and each runs its
+// own HTTP/2 server, which the outer server's Shutdown does not reach, so
+// shutdown closes them itself, after the map sessions on them ended.
+type tunnels struct {
+	mu     sync.Mutex
+	closed bool
+	open   map[*trackedConn]struct{}
+
+	// running holds the requests in flight on the tunnels; they may write
+	// state, so closeAll waits for them.
+	running sync.WaitGroup
+}
+
+// add tracks c until it closes; false once shutdown closed the tunnels.
+func (t *tunnels) add(c net.Conn) (net.Conn, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.closed {
+		return nil, false
 	}
 
-	if rejectUnsupported(writer, dnsReq.Version, ns.machineKey, dnsReq.NodeKey) {
-		return
+	if t.open == nil {
+		t.open = make(map[*trackedConn]struct{})
 	}
 
-	nv, err := ns.getAndValidateNode(dnsReq.NodeKey)
-	if err != nil {
-		httpError(writer, err)
-		return
+	tc := &trackedConn{Conn: c, tunnels: t}
+	t.open[tc] = struct{}{}
+
+	return tc, true
+}
+
+// handler counts the requests of next as running on the tunnels, and
+// refuses new ones once they are closed.
+func (t *tunnels) handler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.mu.Lock()
+
+		if t.closed {
+			t.mu.Unlock()
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+
+			return
+		}
+
+		t.running.Add(1)
+		t.mu.Unlock()
+
+		defer t.running.Done()
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// closeAll closes every open tunnel, refuses new ones and new requests, and
+// waits until ctx ends for the requests still running.
+func (t *tunnels) closeAll(ctx context.Context) {
+	t.mu.Lock()
+	t.closed = true
+	open := t.open
+	t.open = nil
+	t.mu.Unlock()
+
+	for c := range open {
+		_ = c.Conn.Close()
 	}
 
-	// An expired node must re-authenticate before it may prove control of
-	// its name to a certificate authority.
-	if nv.IsExpired() {
-		httpError(writer, NewHTTPError(http.StatusForbidden, "node is expired", nil))
-		return
+	done := make(chan struct{})
+
+	go func() {
+		t.running.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		log.Warn().
+			Msg("Noise requests still running at the shutdown deadline; closing state anyway")
 	}
+}
 
-	// A node may only set the ACME challenge record for its own FQDN.
-	fqdn, err := nv.GetFQDN(ns.headscale.cfg.BaseDomain)
-	if err != nil {
-		httpError(writer, NewHTTPError(http.StatusInternalServerError, "could not determine node FQDN", err))
-		return
-	}
+type trackedConn struct {
+	net.Conn
 
-	wantName := "_acme-challenge." + strings.TrimSuffix(fqdn, ".")
-	if !strings.EqualFold(strings.TrimSuffix(dnsReq.Name, "."), wantName) {
-		httpError(writer, NewHTTPError(http.StatusForbidden, "node is not allowed to set this DNS record", nil))
-		return
-	}
+	tunnels *tunnels
+}
 
-	if !strings.EqualFold(dnsReq.Type, "TXT") {
-		httpError(writer, NewHTTPError(http.StatusBadRequest, "only TXT records are supported", nil))
-		return
-	}
+func (c *trackedConn) Close() error {
+	c.tunnels.mu.Lock()
+	delete(c.tunnels.open, c)
+	c.tunnels.mu.Unlock()
 
-	if dnsReq.Value == "" || len(dnsReq.Value) > 255 {
-		httpError(writer, NewHTTPError(
-			http.StatusBadRequest,
-			"invalid TXT record value",
-			fmt.Errorf("TXT value length must be 1..255, got %d", len(dnsReq.Value)),
-		))
-		return
-	}
-
-	ns.headscale.acmeDNS.SetTXT(dnsReq.Name, dnsReq.Value)
-	log.Debug().
-		Caller().
-		Uint64("node.id", nv.ID().Uint64()).
-		Str("name", dnsReq.Name).
-		Msg("stored ACME DNS-01 challenge record")
-
-	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-	writer.WriteHeader(http.StatusOK)
-
-	err = json.NewEncoder(writer).Encode(tailcfg.SetDNSResponse{})
-	if err != nil {
-		log.Error().Caller().Err(err).Msg("noise set-dns handler: failed to encode SetDNSResponse")
-	}
+	return c.Conn.Close()
 }

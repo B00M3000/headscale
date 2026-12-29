@@ -3,17 +3,21 @@ package dns
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
 
 	"github.com/cenkalti/backoff/v5"
 	"github.com/fsnotify/fsnotify"
+	"github.com/juanfont/headscale/hscontrol/util"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"tailscale.com/tailcfg"
+	"tailscale.com/util/dnsname"
 	"tailscale.com/util/set"
 )
 
@@ -28,7 +32,8 @@ type ExtraRecordsMan struct {
 
 	updateCh chan []tailcfg.DNSRecord
 	closeCh  chan struct{}
-	hashes   map[string][32]byte
+	hash     [32]byte
+	log      zerolog.Logger
 }
 
 // NewExtraRecordsManager creates a new [ExtraRecordsMan] and starts watching the file at the given path.
@@ -53,21 +58,23 @@ func NewExtraRecordsManager(path string) (*ExtraRecordsMan, error) {
 		return nil, fmt.Errorf("%w: %s", ErrPathIsDirectory, path)
 	}
 
-	records, hash, err := readExtraRecordsFromPath(path)
+	records, hash, err := ReadExtraRecordsFromPath(path)
 	if err != nil {
 		closeWatcher()
 		return nil, fmt.Errorf("reading extra records from path: %w", err)
 	}
 
 	er := &ExtraRecordsMan{
-		watcher: watcher,
-		path:    path,
-		records: set.SetOf(records),
-		hashes: map[string][32]byte{
-			path: hash,
-		},
+		watcher:  watcher,
+		path:     path,
+		records:  set.SetOf(records),
+		hash:     hash,
 		closeCh:  make(chan struct{}),
 		updateCh: make(chan []tailcfg.DNSRecord),
+		log: log.With().
+			Caller().
+			Str(zf.Component, "extrarecords").
+			Logger(),
 	}
 
 	err = watcher.Add(path)
@@ -77,7 +84,7 @@ func NewExtraRecordsManager(path string) (*ExtraRecordsMan, error) {
 		return nil, fmt.Errorf("adding path to watcher: %w", err)
 	}
 
-	log.Trace().Caller().Strs("watching", watcher.WatchList()).Msg("started filewatcher")
+	er.log.Trace().Strs(zf.Watching, watcher.WatchList()).Msg("started filewatcher")
 
 	return er, nil
 }
@@ -96,13 +103,16 @@ func (e *ExtraRecordsMan) Run() {
 			return
 		case event, ok := <-e.watcher.Events:
 			if !ok {
-				log.Error().Caller().Msgf("file watcher event channel closing")
+				e.log.Error().Msg("file watcher event channel closing")
 				return
 			}
 
 			switch event.Op {
 			case fsnotify.Create, fsnotify.Write, fsnotify.Chmod:
-				log.Trace().Caller().Str("path", event.Name).Str("op", event.Op.String()).Msg("extra records received filewatch event")
+				e.log.Trace().
+					Str(zf.Path, event.Name).
+					Str(zf.Op, event.Op.String()).
+					Msg("received filewatch event")
 
 				if event.Name != e.path {
 					continue
@@ -121,11 +131,13 @@ func (e *ExtraRecordsMan) Run() {
 					default:
 					}
 
-					log.Error().Caller().Err(err).Msgf("extra records filewatcher retrying to find file after delete")
+					e.log.Error().Err(err).Msg("retrying to find file after delete")
 
 					addErr := e.watcher.Add(filepath.Dir(e.path))
 					if addErr != nil {
-						log.Error().Caller().Err(addErr).Msgf("extra records filewatcher watching parent after delete failed")
+						e.log.Error().
+							Err(addErr).
+							Msg("watching parent after delete failed")
 					}
 
 					continue
@@ -133,21 +145,24 @@ func (e *ExtraRecordsMan) Run() {
 
 				err = e.watcher.Add(e.path)
 				if err != nil {
-					log.Error().Caller().Err(err).Msgf("extra records filewatcher re-adding file after delete failed, giving up.")
+					e.log.Error().
+						Err(err).
+						Msg("re-adding file after delete failed, giving up")
+
 					return
 				} else {
-					log.Trace().Caller().Str("path", e.path).Msg("extra records file re-added after delete")
+					e.log.Trace().Str(zf.Path, e.path).Msg("file re-added after delete")
 					e.updateRecords()
 				}
 			}
 
 		case err, ok := <-e.watcher.Errors:
 			if !ok {
-				log.Error().Caller().Msgf("file watcher error channel closing")
+				e.log.Error().Msg("file watcher error channel closing")
 				return
 			}
 
-			log.Error().Caller().Err(err).Msgf("extra records filewatcher returned error: %q", err)
+			e.log.Error().Err(err).Msg("filewatcher returned error")
 		}
 	}
 }
@@ -185,9 +200,9 @@ func (e *ExtraRecordsMan) UpdateCh() <-chan []tailcfg.DNSRecord {
 }
 
 func (e *ExtraRecordsMan) updateRecords() {
-	records, newHash, err := readExtraRecordsFromPath(e.path)
+	records, newHash, err := ReadExtraRecordsFromPath(e.path)
 	if err != nil {
-		log.Error().Caller().Err(err).Msgf("reading extra records from path: %s", e.path)
+		e.log.Error().Err(err).Str(zf.Path, e.path).Msg("reading extra records")
 		return
 	}
 
@@ -199,21 +214,21 @@ func (e *ExtraRecordsMan) updateRecords() {
 	e.mu.Lock()
 
 	// If there has not been any change, ignore the update.
-	if oldHash, ok := e.hashes[e.path]; ok {
-		if newHash == oldHash {
-			e.mu.Unlock()
+	if newHash == e.hash {
+		e.mu.Unlock()
 
-			return
-		}
+		return
 	}
 
 	oldCount := e.records.Len()
 
 	e.records = set.SetOf(records)
-	e.hashes[e.path] = newHash
+	e.hash = newHash
 	toSend := e.records.Slice()
 
-	log.Trace().Caller().Interface("records", e.records).Msgf("extra records updated from path, count old: %d, new: %d", oldCount, e.records.Len())
+	e.log.Trace().
+		Interface(zf.Records, e.records).
+		Msgf("extra records updated, count old: %d, new: %d", oldCount, e.records.Len())
 
 	// Release the lock before the (potentially blocking) send so a slow or
 	// absent consumer cannot stall Records() readers, and abort the send on
@@ -226,28 +241,129 @@ func (e *ExtraRecordsMan) updateRecords() {
 	}
 }
 
-// readExtraRecordsFromPath reads a JSON file of [tailcfg.DNSRecord]
-// and returns the records and the hash of the file.
-func readExtraRecordsFromPath(path string) ([]tailcfg.DNSRecord, [32]byte, error) {
+// ReadExtraRecordsFromPath reads a file of [tailcfg.DNSRecord] in the format its
+// extension names (see [util.UnmarshalByExt]) and returns the records and the
+// hash of the file.
+func ReadExtraRecordsFromPath(path string) ([]tailcfg.DNSRecord, [32]byte, error) {
+	var zero [32]byte
+
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, [32]byte{}, fmt.Errorf("reading path: %s, err: %w", path, err)
+		return nil, zero, fmt.Errorf("reading path: %s, err: %w", path, err)
 	}
 
 	// If the read was triggered too fast, and the file is not complete, ignore the update
 	// if the file is empty. A consecutive update will be triggered when the file is complete.
 	if len(b) == 0 {
-		return nil, [32]byte{}, nil
+		return nil, zero, nil
 	}
 
-	var records []tailcfg.DNSRecord
-
-	err = json.Unmarshal(b, &records)
-	if err != nil {
-		return nil, [32]byte{}, fmt.Errorf("unmarshalling records, content: %q: %w", string(b), err)
-	}
-
+	// Hash first: decoding HuJSON may rewrite comments in b.
 	hash := sha256.Sum256(b)
 
+	records, err := ParseExtraRecords(path, filepath.Ext(path), b)
+	if err != nil {
+		return nil, zero, err
+	}
+
+	for _, warning := range ExtraRecordWarnings(path, records) {
+		log.Warn().Msg(warning)
+	}
+
 	return records, hash, nil
+}
+
+// ParseExtraRecords decodes extra records in the format ext names; name
+// names them in errors.
+func ParseExtraRecords(name, ext string, b []byte) ([]tailcfg.DNSRecord, error) {
+	// YAML skips null elements when decoding into a slice of structs.
+	items, err := util.UnmarshalAs[[]*tailcfg.DNSRecord](name, ext, b, true)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshalling records: %w", err)
+	}
+
+	if items == nil {
+		return nil, fmt.Errorf("%s: %w", name, errRecordList)
+	}
+
+	records := make([]tailcfg.DNSRecord, len(items))
+	for i, item := range items {
+		if item == nil {
+			return nil, fmt.Errorf("%s[%d] %w", name, i, errRecordObject)
+		}
+
+		records[i] = *item
+	}
+
+	err = ValidateExtraRecords(name, records)
+	if err != nil {
+		return nil, err
+	}
+
+	return records, nil
+}
+
+var (
+	errRecordList   = errors.New("expected a list of DNS records")
+	errRecordObject = errors.New("must be a DNS record")
+	errRecordName   = errors.New("must be a nonempty DNS name")
+	errRecordType   = errors.New("must be A, AAAA or empty")
+	errRecordValue  = errors.New("must be an IP address")
+)
+
+// ValidateExtraRecords checks inline and file records before clients silently drop them.
+func ValidateExtraRecords(source string, records []tailcfg.DNSRecord) error {
+	for i, record := range records {
+		// ToFQDN treats a missing name as the DNS root.
+		_, err := dnsname.ToFQDN(record.Name)
+		if err != nil || record.Name == "" {
+			return fmt.Errorf("%s[%d].name %w", source, i, errRecordName)
+		}
+
+		switch record.Type {
+		case "", "A", "AAAA":
+		default:
+			return fmt.Errorf("%s[%d].type %w", source, i, errRecordType)
+		}
+
+		_, err = netip.ParseAddr(record.Value)
+		if err != nil {
+			return fmt.Errorf("%s[%d].value %w", source, i, errRecordValue)
+		}
+	}
+
+	return nil
+}
+
+// ExtraRecordWarnings reports type mismatches that clients resolve from the IP.
+func ExtraRecordWarnings(source string, records []tailcfg.DNSRecord) []string {
+	var warnings []string
+
+	for i, record := range records {
+		if record.Type != "A" && record.Type != "AAAA" {
+			continue
+		}
+
+		ip, err := netip.ParseAddr(record.Value)
+		if err != nil {
+			continue
+		}
+
+		inferred := "A"
+		if ip.Is6() {
+			inferred = "AAAA"
+		}
+
+		if record.Type != inferred {
+			warnings = append(warnings, fmt.Sprintf(
+				"%s[%d].type is %s but clients infer %s from the address",
+				source,
+				i,
+				record.Type,
+				inferred,
+			))
+		}
+	}
+
+	return warnings
 }

@@ -3,12 +3,11 @@ package hscontrol
 import (
 	"bytes"
 	_ "embed"
-	"html/template"
 	"net/http"
 	textTemplate "text/template"
+	"uuid"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/gofrs/uuid/v5"
 	"github.com/juanfont/headscale/hscontrol/templates"
 )
 
@@ -20,6 +19,17 @@ func (h *Headscale) WindowsConfigMessage(
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
 	writer.WriteHeader(http.StatusOK)
 	_, _ = writer.Write([]byte(templates.Windows(h.cfg.ServerURL).Render()))
+}
+
+// DeviceApprovalMessage tells an administrator how to approve a device. The
+// Tailscale client sends the user of a waiting device to this address.
+func (h *Headscale) DeviceApprovalMessage(
+	writer http.ResponseWriter,
+	req *http.Request,
+) {
+	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	writer.WriteHeader(http.StatusOK)
+	_, _ = writer.Write([]byte(templates.DeviceApproval().Render()))
 }
 
 // AppleConfigMessage shows a simple message in the browser to point the user to the iOS/MacOS profile and instructions for how to install it.
@@ -38,50 +48,42 @@ func (h *Headscale) ApplePlatformConfig(
 ) {
 	platform := chi.URLParam(req, "platform")
 	if platform == "" {
-		httpError(writer, NewHTTPError(http.StatusBadRequest, "no platform specified", nil))
+		httpError(
+			writer,
+			NewHTTPError(http.StatusBadRequest, "no platform specified", nil),
+		)
+
 		return
 	}
 
-	id, err := uuid.NewV4()
-	if err != nil {
-		httpError(writer, err)
-		return
-	}
-
-	contentID, err := uuid.NewV4()
-	if err != nil {
-		httpError(writer, err)
-		return
-	}
+	id := uuid.NewV4()
+	contentID := uuid.NewV4()
 
 	platformConfig := AppleMobilePlatformConfig{
 		UUID: contentID,
 		URL:  h.cfg.ServerURL,
 	}
 
-	var payload bytes.Buffer
+	payloadType, ok := applePayloadType[platform]
+	if !ok {
+		httpError(
+			writer,
+			NewHTTPError(
+				http.StatusBadRequest,
+				"platform must be ios, macos-app-store or macos-standalone",
+				nil,
+			),
+		)
 
-	switch platform {
-	case "macos-standalone":
-		err := macosStandaloneTemplate.Execute(&payload, platformConfig)
-		if err != nil {
-			httpError(writer, err)
-			return
-		}
-	case "macos-app-store":
-		err := macosAppStoreTemplate.Execute(&payload, platformConfig)
-		if err != nil {
-			httpError(writer, err)
-			return
-		}
-	case "ios":
-		err := iosTemplate.Execute(&payload, platformConfig)
-		if err != nil {
-			httpError(writer, err)
-			return
-		}
-	default:
-		httpError(writer, NewHTTPError(http.StatusBadRequest, "platform must be ios, macos-app-store or macos-standalone", nil))
+		return
+	}
+
+	platformConfig.PayloadType = payloadType
+
+	var payload bytes.Buffer
+	//nolint:noinlineerr
+	if err := payloadTemplate.Execute(&payload, platformConfig); err != nil {
+		httpError(writer, err)
 		return
 	}
 
@@ -110,8 +112,17 @@ type AppleMobileConfig struct {
 }
 
 type AppleMobilePlatformConfig struct {
-	UUID uuid.UUID
-	URL  string
+	UUID        uuid.UUID
+	URL         string
+	PayloadType string
+}
+
+// applePayloadType maps a platform request path to the Tailscale IPN
+// PayloadType emitted in the rendered Apple profile.
+var applePayloadType = map[string]string{
+	"ios":              "io.tailscale.ipn.ios",
+	"macos-app-store":  "io.tailscale.ipn.macos",
+	"macos-standalone": "io.tailscale.ipn.macsys",
 }
 
 var commonTemplate = textTemplate.Must(
@@ -141,10 +152,10 @@ var commonTemplate = textTemplate.Must(
 </plist>`),
 )
 
-var iosTemplate = textTemplate.Must(textTemplate.New("iosTemplate").Parse(`
+var payloadTemplate = textTemplate.Must(textTemplate.New("payloadTemplate").Parse(`
     <dict>
         <key>PayloadType</key>
-        <string>io.tailscale.ipn.ios</string>
+        <string>{{.PayloadType}}</string>
         <key>PayloadUUID</key>
         <string>{{.UUID}}</string>
         <key>PayloadIdentifier</key>
@@ -154,40 +165,6 @@ var iosTemplate = textTemplate.Must(textTemplate.New("iosTemplate").Parse(`
         <key>PayloadEnabled</key>
         <true/>
 
-        <key>ControlURL</key>
-        <string>{{.URL}}</string>
-    </dict>
-`))
-
-var macosAppStoreTemplate = template.Must(template.New("macosTemplate").Parse(`
-    <dict>
-        <key>PayloadType</key>
-        <string>io.tailscale.ipn.macos</string>
-        <key>PayloadUUID</key>
-        <string>{{.UUID}}</string>
-        <key>PayloadIdentifier</key>
-        <string>com.github.juanfont.headscale</string>
-        <key>PayloadVersion</key>
-        <integer>1</integer>
-        <key>PayloadEnabled</key>
-        <true/>
-        <key>ControlURL</key>
-        <string>{{.URL}}</string>
-    </dict>
-`))
-
-var macosStandaloneTemplate = template.Must(template.New("macosStandaloneTemplate").Parse(`
-    <dict>
-        <key>PayloadType</key>
-        <string>io.tailscale.ipn.macsys</string>
-        <key>PayloadUUID</key>
-        <string>{{.UUID}}</string>
-        <key>PayloadIdentifier</key>
-        <string>com.github.juanfont.headscale</string>
-        <key>PayloadVersion</key>
-        <integer>1</integer>
-        <key>PayloadEnabled</key>
-        <true/>
         <key>ControlURL</key>
         <string>{{.URL}}</string>
     </dict>

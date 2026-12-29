@@ -2,7 +2,7 @@
 // the 200 path compares headscale's compileSSHPolicy output node-by-node
 // against the captured SSHRules; the non-200 path requires headscale to
 // reject the same input with the captured error body as a substring.
-// Divergences are listed in sshSkipReasons (200) and sshRejectSkipReasons
+// Skips are listed in sshSkipReasons (200) and sshRejectSkipReasons
 // (non-200) with the engine gap each represents.
 
 package v2
@@ -10,6 +10,7 @@ package v2
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,7 +22,6 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
 )
 
@@ -32,31 +32,21 @@ import (
 func setupSSHDataCompatUsers() types.Users {
 	return types.Users{
 		{
-			Model: gorm.Model{ID: 1},
+			ID:    1,
 			Name:  "odin",
 			Email: "odin@example.com",
 		},
 		{
-			Model: gorm.Model{ID: 2},
+			ID:    2,
 			Name:  "thor",
 			Email: "thor@example.org",
 		},
 		{
-			Model: gorm.Model{ID: 3},
+			ID:    3,
 			Name:  "freya",
 			Email: "freya@example.com",
 		},
 	}
-}
-
-// loadSSHTestFile loads and parses a single SSH capture HuJSON file.
-func loadSSHTestFile(t *testing.T, path string) *testcapture.Capture {
-	t.Helper()
-
-	c, err := testcapture.Read(path)
-	require.NoError(t, err, "failed to read test file %s", path)
-
-	return c
 }
 
 // TestSSHForwardingDataCompat pins upstream forwarding actions and rejects
@@ -65,14 +55,16 @@ func loadSSHTestFile(t *testing.T, path string) *testcapture.Capture {
 func TestSSHForwardingDataCompat(t *testing.T) {
 	t.Parallel()
 
-	files, err := filepath.Glob(filepath.Join("testdata", "ssh_results", "forwarding", "ssh-*.hujson"))
+	files, err := filepath.Glob(
+		filepath.Join("testdata", "ssh_results", "forwarding", "ssh-*.hujson"),
+	)
 	require.NoError(t, err)
 	require.NotEmpty(t, files)
 
 	users := setupSSHDataCompatUsers()
 
 	for _, file := range files {
-		tf := loadSSHTestFile(t, file)
+		tf := readCapture(t, file)
 
 		t.Run(tf.TestID, func(t *testing.T) {
 			t.Parallel()
@@ -84,10 +76,17 @@ func TestSSHForwardingDataCompat(t *testing.T) {
 			if tf.Input.APIResponseCode != 200 {
 				require.Equal(t, 400, tf.Input.APIResponseCode)
 				require.NotNil(t, tf.Input.APIResponseBody)
-				field, ok := strings.CutPrefix(tf.Input.APIResponseBody.Message, "json: unknown field ")
+				field, ok := strings.CutPrefix(
+					tf.Input.APIResponseBody.Message,
+					"json: unknown field ",
+				)
 				require.True(t, ok, "expected an upstream unknown-field rejection")
 				require.ErrorIs(t, err, ErrUnknownField)
-				require.ErrorContains(t, err, fmt.Sprintf("%s: %s", ErrUnknownField, field))
+				require.ErrorContains(
+					t,
+					err,
+					fmt.Sprintf("%s: %s", ErrUnknownField, field),
+				)
 
 				return
 			}
@@ -101,7 +100,12 @@ func TestSSHForwardingDataCompat(t *testing.T) {
 					node := findNodeByGivenName(nodes, nodeName)
 					require.NotNil(t, node)
 
-					got, err := pol.compileSSHPolicy("https://unused", users, node.View(), nodes.ViewSlice())
+					got, err := pol.compileSSHPolicy(
+						"https://unused",
+						users,
+						node.View(),
+						nodes.ViewSlice(),
+					)
 					require.NoError(t, err)
 
 					var rules []*tailcfg.SSHRule
@@ -122,21 +126,36 @@ func TestSSHForwardingDataCompat(t *testing.T) {
 }
 
 // sshSkipReasons documents captures the upstream control plane accepts
-// but headscale cannot yet represent. Each entry names the feature gap.
-var sshSkipReasons = map[string]string{
-	"ssh-b5":  "headscale has no passkey authentication; user:*@passkey wildcard unsupported",
-	"ssh-d10": "headscale has no passkey authentication; user:*@passkey wildcard unsupported",
-}
+// but headscale cannot yet represent, keyed <test_id> for the whole capture
+// or <test_id>/<node>/<check>. Each entry names the feature gap.
+var sshSkipReasons = map[string]string{}
 
 // sshRejectSkipReasons documents captures the upstream control plane
-// rejects for reasons headscale cannot apply. Each entry names the
-// feature gap.
+// rejects for reasons headscale cannot apply, keyed <test_id> for the whole
+// capture or <test_id>/<check>. Each entry names the feature gap.
+// sshRefusedUnlikeSaaS lists policies SaaS accepts but headscale refuses,
+// with the error headscale gives. They put autogroup:tagged in src next to
+// a user or autogroup:self in dst, which Tailscale's docs forbid. SaaS's
+// validator lets them through and then sends no SSH rules to any node, so
+// headscale refuses them instead (see validateSSHSrcDstCombination).
+// testSSHRefusedUnlikeSaaS fails once a re-capture shows SaaS refusing
+// them or granting access, so the exception gets revisited.
+var sshRefusedUnlikeSaaS = map[string]string{
+	"ssh-accept-tagged-src-autogroup-self":            `"autogroup:tagged" is not allowed in src for autogroup:self`,
+	"ssh-accept-tagged-and-user-src-self":             `"autogroup:tagged" is not allowed in src for autogroup:self`,
+	"ssh-accept-member-and-tagged-src-self":           `"autogroup:tagged" is not allowed in src for autogroup:self`,
+	"ssh-accept-tagged-and-user-src-user-dst":         `users in dst are only allowed from the same user`,
+	"ssh-accept-tagged-and-user-src-user-and-tag-dst": `users in dst are only allowed from the same user`,
+}
+
 var sshRejectSkipReasons = map[string]string{
 	"ssh-b4": "headscale has no associated-tailnet-domains config; user:*@domain / localpart:*@domain are not domain-validated",
 	"ssh-d1": "headscale has no associated-tailnet-domains config; user:*@domain / localpart:*@domain are not domain-validated",
 	"ssh-e1": "headscale has no associated-tailnet-domains config; user:*@domain / localpart:*@domain are not domain-validated",
 	"ssh-e2": "headscale has no associated-tailnet-domains config; user:*@domain / localpart:*@domain are not domain-validated",
 	"ssh-malformed-user-localpart-multi-glob": "headscale has no associated-tailnet-domains config; user:*@domain / localpart:*@domain are not domain-validated",
+
+	"ssh-malformed-checkperiod-too-long/message": "SSH_CHECKPERIOD_TEXT: SaaS quotes a refused checkPeriod as written; headscale prints the parsed duration",
 }
 
 // TestSSHDataCompat loads every ssh-*.hujson capture, parses the policy
@@ -161,10 +180,14 @@ func TestSSHDataCompat(t *testing.T) {
 		filepath.Join("testdata", "ssh_results", "*.hujson"),
 	)
 	require.NoError(t, err, "failed to glob all hujson files")
-	require.Lenf(t, files, len(allHujson),
+	require.Lenf(
+		t,
+		files,
+		len(allHujson),
 		"ssh_results/ contains hujson files not picked up by the ssh-*.hujson loader; "+
 			"loader sees %d, directory has %d. Stale fixtures should be deleted.",
-		len(files), len(allHujson),
+		len(files),
+		len(allHujson),
 	)
 
 	t.Logf("Loaded %d SSH test files", len(files))
@@ -172,7 +195,7 @@ func TestSSHDataCompat(t *testing.T) {
 	users := setupSSHDataCompatUsers()
 
 	for _, file := range files {
-		tf := loadSSHTestFile(t, file)
+		tf := readCapture(t, file)
 
 		t.Run(tf.TestID, func(t *testing.T) {
 			t.Parallel()
@@ -189,33 +212,13 @@ func TestSSHDataCompat(t *testing.T) {
 					return
 				}
 
-				pm, parseErr := NewPolicyManager(policyJSON, users, nodes.ViewSlice())
+				testSSHRefusal(t, tf, users, nodes)
 
-				var got error
+				return
+			}
 
-				switch {
-				case parseErr != nil:
-					got = parseErr
-				default:
-					_, setErr := pm.SetPolicy(policyJSON)
-					got = setErr
-				}
-
-				require.Error(t, got, "tailscale rejected; headscale must reject too")
-
-				if tf.Input.APIResponseBody == nil ||
-					tf.Input.APIResponseBody.Message == "" {
-					return
-				}
-
-				want := tf.Input.APIResponseBody.Message
-				if !strings.Contains(got.Error(), want) {
-					t.Errorf(
-						"error body mismatch\n  tailscale wants: %q\n  headscale got:   %q",
-						want,
-						got.Error(),
-					)
-				}
+			if want, ok := sshRefusedUnlikeSaaS[tf.TestID]; ok {
+				testSSHRefusedUnlikeSaaS(t, tf, users, nodes, want)
 
 				return
 			}
@@ -234,95 +237,290 @@ func TestSSHDataCompat(t *testing.T) {
 				tf.Input.FullPolicy,
 			)
 
+			// Nodes get their SSH policy through the manager's cache.
+			pm, err := NewPolicyManager(policyJSON, users, nodes.ViewSlice())
+			require.NoError(
+				t,
+				err,
+				"%s: policy manager should load the policy",
+				tf.TestID,
+			)
+
 			for nodeName, capture := range tf.Captures {
 				t.Run(nodeName, func(t *testing.T) {
 					node := findNodeByGivenName(nodes, nodeName)
-					require.NotNilf(t, node,
-						"golden node %s not found in test setup", nodeName)
-
-					// Compile headscale SSH policy for this node
-					gotSSH, err := pol.compileSSHPolicy(
-						"https://unused",
-						users,
-						node.View(),
-						nodes.ViewSlice(),
-					)
-					require.NoError(
+					require.NotNilf(
 						t,
-						err,
-						"%s/%s: failed to compile SSH policy",
-						tf.TestID,
+						node,
+						"golden node %s not found in test setup",
 						nodeName,
 					)
 
-					// Nil and empty SSHPolicy differ on the wire: nil
-					// keeps the client's previous rules, empty clears
-					// them. Take presence from the captured netmap.
-					wantSSH := &tailcfg.SSHPolicy{Rules: capture.SSHRules}
-					if capture.Netmap != nil && capture.Netmap.SSHPolicy == nil {
-						wantSSH = nil
-					}
+					key := tf.TestID + "/" + nodeName + "/"
 
-					// Compare headscale output against Tailscale expected.
-					// EquateEmpty treats nil and empty slices as equal.
-					// Sort principals within rules (order doesn't matter).
-					// Do NOT sort rules — order matters (first-match-wins).
-					//
-					opts := cmp.Options{
-						cmpopts.SortSlices(func(a, b *tailcfg.SSHPrincipal) bool {
-							return a.NodeIP < b.NodeIP
-						}),
-						cmpopts.EquateEmpty(),
-					}
-					if diff := cmp.Diff(wantSSH, gotSSH, opts...); diff != "" {
-						t.Errorf(
-							"%s/%s: SSH policy mismatch (-tailscale +headscale):\n%s",
-							tf.TestID,
-							nodeName,
-							diff,
+					compatCheck(t, sshSkipReasons, key+"ssh-rules", func() string {
+						return sshRulesMismatch(
+							pol,
+							pm,
+							users,
+							nodes,
+							node,
+							capture,
+							withoutUIDZero,
 						)
-					}
+					})
 
-					// EquateEmpty hides "rules":null vs "rules":[];
-					// pin the captured shape separately.
-					if gotSSH != nil && capture.Netmap != nil &&
-						capture.Netmap.SSHPolicy != nil {
-						assert.Equalf(t,
-							capture.Netmap.SSHPolicy.Rules == nil,
-							gotSSH.Rules == nil,
-							"%s/%s: rules null-vs-[] mismatch", tf.TestID, nodeName,
-						)
-					}
-
-					// Separate presence check: the fields ignored by
-					// the diff above must still be populated on matching
-					// rules. This catches regressions where headscale
-					// would silently drop the HoldAndDelegate URL or
-					// flip Accept to false while we are not looking.
-					if wantSSH != nil && gotSSH != nil {
-						for i, wantRule := range wantSSH.Rules {
-							if i >= len(gotSSH.Rules) {
-								break
-							}
-
-							gotRule := gotSSH.Rules[i]
-							if wantRule.Action == nil || gotRule.Action == nil {
-								continue
-							}
-
-							wantIsCheck := wantRule.Action.HoldAndDelegate != ""
-							gotIsCheck := gotRule.Action.HoldAndDelegate != ""
-
-							assert.Equalf(t, wantIsCheck, gotIsCheck,
-								"%s/%s rule %d: HoldAndDelegate presence mismatch",
-								tf.TestID, nodeName, i,
-							)
-						}
-					}
+					compatCheck(t, sshSkipReasons, key+"uid-zero", func() string {
+						return uidZeroMismatch(pm, node, capture)
+					})
 				})
 			}
 		})
 	}
+}
+
+// testSSHRefusedUnlikeSaaS checks an [sshRefusedUnlikeSaaS] entry: SaaS
+// still accepts the policy and sends no SSH rules, and headscale refuses it.
+func testSSHRefusedUnlikeSaaS(
+	t *testing.T,
+	tf *testcapture.Capture,
+	users types.Users,
+	nodes types.Nodes,
+	want string,
+) {
+	t.Helper()
+
+	require.Equal(
+		t,
+		200,
+		tf.Input.APIResponseCode,
+		"SaaS now refuses this policy; drop it from sshRefusedUnlikeSaaS",
+	)
+
+	for name, capture := range tf.Captures {
+		assert.Emptyf(
+			t,
+			capture.SSHRules,
+			"SaaS now sends SSH rules to %s; revisit validateSSHSrcDstCombination",
+			name,
+		)
+	}
+
+	_, err := NewPolicyManager([]byte(tf.Input.FullPolicy), users, nodes.ViewSlice())
+	require.ErrorContains(t, err, want)
+}
+
+// testSSHRefusal replays a policy SaaS refused: headscale must refuse it
+// too, with the captured message in its error.
+func testSSHRefusal(
+	t *testing.T,
+	tf *testcapture.Capture,
+	users types.Users,
+	nodes types.Nodes,
+) {
+	t.Helper()
+
+	policyJSON := []byte(tf.Input.FullPolicy)
+
+	pm, err := NewPolicyManager(policyJSON, users, nodes.ViewSlice())
+	if err == nil {
+		_, err = pm.SetPolicy(policyJSON)
+	}
+
+	key := tf.TestID + "/"
+
+	compatCheck(t, sshRejectSkipReasons, key+"refused", func() string {
+		if err == nil {
+			return "tailscale rejected; headscale accepted"
+		}
+
+		return ""
+	})
+
+	if err == nil {
+		compatChecksNotRun(t, sshRejectSkipReasons, key+"message")
+
+		return
+	}
+
+	var want string
+	if tf.Input.APIResponseBody != nil {
+		want = tf.Input.APIResponseBody.Message
+	}
+
+	compatCheck(t, sshRejectSkipReasons, key+"message", func() string {
+		if strings.Contains(err.Error(), want) {
+			return ""
+		}
+
+		return fmt.Sprintf("tailscale wants: %q\nheadscale got:   %q", want, err.Error())
+	})
+}
+
+// sshRulesMismatch compares the SSH policy headscale compiles for node,
+// directly and through the manager, with the captured one; "" is a match.
+// Each normalize runs on the captured rules and on headscale's alike.
+func sshRulesMismatch(
+	pol *Policy,
+	pm *PolicyManager,
+	users types.Users,
+	nodes types.Nodes,
+	node *types.Node,
+	capture testcapture.Node,
+	normalize ...func(testcapture.Node) testcapture.Node,
+) string {
+	gotSSH, err := pol.compileSSHPolicy(
+		"https://unused",
+		users,
+		node.View(),
+		nodes.ViewSlice(),
+	)
+	if err != nil {
+		return fmt.Sprintf("failed to compile SSH policy: %v", err)
+	}
+
+	pmSSH, err := pm.SSHPolicy("https://unused", node.View())
+	if err != nil {
+		return fmt.Sprintf("policy manager SSH policy: %v", err)
+	}
+
+	// Nil and empty SSHPolicy differ on the wire: nil keeps the client's
+	// previous rules, empty clears them. Take presence from the captured
+	// netmap.
+	rules := func(r []*tailcfg.SSHRule) []*tailcfg.SSHRule {
+		n := testcapture.Node{SSHRules: r}
+		for _, f := range normalize {
+			n = f(n)
+		}
+
+		return n.SSHRules
+	}
+
+	wantSSH := &tailcfg.SSHPolicy{Rules: rules(capture.SSHRules)}
+	if capture.Netmap != nil && capture.Netmap.SSHPolicy == nil {
+		wantSSH = nil
+	}
+
+	// EquateEmpty treats nil and empty slices as equal. Sort principals
+	// within rules (order doesn't matter). Do NOT sort rules — order
+	// matters (first-match-wins).
+	opts := cmp.Options{
+		cmpopts.SortSlices(func(a, b *tailcfg.SSHPrincipal) bool {
+			return a.NodeIP < b.NodeIP
+		}),
+		cmpopts.EquateEmpty(),
+	}
+
+	var diffs []string
+
+	for name, got := range map[string]*tailcfg.SSHPolicy{"compiled": gotSSH, "policy manager": pmSSH} {
+		compared := got
+		if got != nil {
+			compared = &tailcfg.SSHPolicy{Rules: rules(got.Rules)}
+		}
+
+		if diff := cmp.Diff(wantSSH, compared, opts...); diff != "" {
+			diffs = append(
+				diffs,
+				fmt.Sprintf(
+					"%s SSH policy mismatch (-tailscale +headscale):\n%s",
+					name,
+					diff,
+				),
+			)
+		}
+
+		// EquateEmpty hides "rules":null vs "rules":[]; pin the captured
+		// shape separately.
+		if capture.Netmap != nil && capture.Netmap.SSHPolicy != nil && got != nil &&
+			(capture.Netmap.SSHPolicy.Rules == nil) != (got.Rules == nil) {
+			diffs = append(diffs, name+": rules null-vs-[] mismatch")
+		}
+	}
+
+	// The fields ignored by the diff above must still be populated on
+	// matching rules, so a dropped HoldAndDelegate URL is caught.
+	if wantSSH != nil && gotSSH != nil {
+		for i, wantRule := range wantSSH.Rules {
+			if i >= len(gotSSH.Rules) {
+				break
+			}
+
+			gotRule := gotSSH.Rules[i]
+			if wantRule.Action == nil || gotRule.Action == nil {
+				continue
+			}
+
+			if (wantRule.Action.HoldAndDelegate != "") != (gotRule.Action.HoldAndDelegate != "") {
+				diffs = append(
+					diffs,
+					fmt.Sprintf("rule %d: HoldAndDelegate presence mismatch", i),
+				)
+			}
+		}
+	}
+
+	slices.Sort(diffs)
+
+	return strings.Join(diffs, "\n")
+}
+
+// withoutUIDZero drops the per-rule "0": "" login mapping, which
+// [uidZeroMismatch] checks on its own, so that one difference leaves the
+// rest of each rule compared.
+func withoutUIDZero(capture testcapture.Node) testcapture.Node {
+	rules := make([]*tailcfg.SSHRule, 0, len(capture.SSHRules))
+
+	for _, r := range capture.SSHRules {
+		if mapsUIDZero(r) {
+			c := *r
+			c.SSHUsers = maps.Clone(r.SSHUsers)
+			delete(c.SSHUsers, "0")
+			r = &c
+		}
+
+		rules = append(rules, r)
+	}
+
+	capture.SSHRules = rules
+
+	return capture
+}
+
+// mapsUIDZero reports whether r maps login "0" to no local user.
+func mapsUIDZero(r *tailcfg.SSHRule) bool {
+	local, ok := r.SSHUsers["0"]
+
+	return ok && local == ""
+}
+
+// uidZeroMismatch compares, rule by rule, which rules map login "0" to no
+// local user; "" is a match.
+func uidZeroMismatch(
+	pm *PolicyManager,
+	node *types.Node,
+	capture testcapture.Node,
+) string {
+	got, err := pm.SSHPolicy("https://unused", node.View())
+	if err != nil {
+		return fmt.Sprintf("policy manager SSH policy: %v", err)
+	}
+
+	uidZero := func(rules []*tailcfg.SSHRule) []bool {
+		out := make([]bool, 0, len(rules))
+		for _, r := range rules {
+			out = append(out, mapsUIDZero(r))
+		}
+
+		return out
+	}
+
+	var gotRules []*tailcfg.SSHRule
+	if got != nil {
+		gotRules = got.Rules
+	}
+
+	return cmp.Diff(uidZero(capture.SSHRules), uidZero(gotRules))
 }
 
 // sshLocalUser maps sshUser to a local user the way tailssh does for one
@@ -399,8 +597,15 @@ func assertSSHCheckParamsMatchRules(
 		for _, src := range nodes {
 			for _, user := range candidates {
 				_, got := pm.SSHCheckParams(src.ID, dst.ID, user)
-				assert.Equalf(t, want[src.ID][user], got,
-					"SSHCheckParams(%s -> %s as %s)", src.Hostname, dst.Hostname, user)
+				assert.Equalf(
+					t,
+					want[src.ID][user],
+					got,
+					"SSHCheckParams(%s -> %s as %s)",
+					src.Hostname,
+					dst.Hostname,
+					user,
+				)
 			}
 		}
 	}
@@ -418,12 +623,18 @@ func TestSSHCheckParamsMatchesCaptures(t *testing.T) {
 	users := setupSSHDataCompatUsers()
 
 	for _, file := range files {
-		tf := loadSSHTestFile(t, file)
-		if tf.Input.APIResponseCode != 200 {
+		tf := readCapture(t, file)
+
+		// Validation-only captures hold no node rules to compare.
+		if tf.Input.APIResponseCode != 200 || len(tf.Captures) == 0 {
 			continue
 		}
 
 		if _, skip := sshSkipReasons[tf.TestID]; skip {
+			continue
+		}
+
+		if _, refused := sshRefusedUnlikeSaaS[tf.TestID]; refused {
 			continue
 		}
 
@@ -433,7 +644,9 @@ func TestSSHCheckParamsMatchesCaptures(t *testing.T) {
 			nodes := buildGrantsNodesFromCapture(users, tf)
 
 			pm, err := NewPolicyManager(
-				[]byte(tf.Input.FullPolicy), users, nodes.ViewSlice(),
+				[]byte(tf.Input.FullPolicy),
+				users,
+				nodes.ViewSlice(),
 			)
 			require.NoError(t, err)
 
@@ -447,22 +660,25 @@ func TestSSHCheckParamsMatchesCaptures(t *testing.T) {
 
 // TestSSHCheckParamsMatchesCompiledRules pins SSHCheckParams to headscale's
 // own compiled rules for shapes the captures lack, such as a user whose
-// email localpart is root.
+// email localpart is root or "0".
 func TestSSHCheckParamsMatchesCompiledRules(t *testing.T) {
 	t.Parallel()
 
 	users := types.Users{
 		{Name: "root", Email: "root@example.com"},
 		{Name: "alice", Email: "alice@example.com"},
+		{Name: "zero", Email: "0@example.com"},
 	}
 	users[0].ID = 1
 	users[1].ID = 2
+	users[2].ID = 3
 
 	nodes := types.Nodes{
 		node("root-1", "100.64.0.1", "fd7a:115c:a1e0::1", users[0]),
 		node("root-2", "100.64.0.2", "fd7a:115c:a1e0::2", users[0]),
 		node("alice-1", "100.64.0.3", "fd7a:115c:a1e0::3", users[1]),
 		node("server", "100.64.0.4", "fd7a:115c:a1e0::4", users[1]),
+		node("zero-1", "100.64.0.5", "fd7a:115c:a1e0::5", users[2]),
 	}
 	for i, n := range nodes {
 		n.ID = types.NodeID(i + 1) //nolint:gosec
@@ -474,8 +690,11 @@ func TestSSHCheckParamsMatchesCompiledRules(t *testing.T) {
 		usersJSON, err := json.Marshal(users)
 		require.NoError(t, err)
 
-		return fmt.Sprintf(`{"action": "check", "src": ["autogroup:member"], "dst": [%q], "users": %s}`,
-			dst, usersJSON)
+		return fmt.Sprintf(
+			`{"action": "check", "src": ["autogroup:member"], "dst": [%q], "users": %s}`,
+			dst,
+			usersJSON,
+		)
 	}
 
 	for name, rules := range map[string][]string{
@@ -483,12 +702,15 @@ func TestSSHCheckParamsMatchesCompiledRules(t *testing.T) {
 		"localpart on self":           {check("autogroup:self", "localpart:*@example.com")},
 		"localpart then root":         {check("tag:server", "localpart:*@example.com"), check("autogroup:self", "root")},
 		"nonroot and literal on self": {check("autogroup:self", "autogroup:nonroot", "deploy")},
+		"literal 0 on self":           {check("autogroup:self", "0", "autogroup:nonroot")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			pol := fmt.Sprintf(`{"tagOwners": {"tag:server": ["alice@"]}, "ssh": [%s]}`,
-				strings.Join(rules, ","))
+			pol := fmt.Sprintf(
+				`{"tagOwners": {"tag:server": ["alice@"]}, "ssh": [%s]}`,
+				strings.Join(rules, ","),
+			)
 
 			pm, err := NewPolicyManager([]byte(pol), users, nodes.ViewSlice())
 			require.NoError(t, err)

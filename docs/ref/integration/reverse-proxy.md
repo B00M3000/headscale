@@ -38,8 +38,9 @@ values to your Headscale [configuration file](../configuration.md):
 
 ```yaml title="config.yaml" hl_lines="1"
 server_url: https://<SERVER_NAME>
-tls_cert_path: ""
-tls_key_path: ""
+tls:
+  cert_path: ""
+  key_path: ""
 ```
 
 Headscale logs `WRN listening without TLS but ServerURL does not start with http://` during startup. This is expected
@@ -47,9 +48,10 @@ and indicates that the reverse proxy is in charge of terminating TLS.
 
 ### Trusted proxies
 
-Headscale ignores `True-Client-IP`, `X-Real-IP` and `X-Forwarded-For` headers unless the request's TCP peer matches the
-`trusted_proxies` configuration option. Set this to the CIDR(s) your reverse proxy connects from so the real client IP
-appears in access logs.
+Headscale ignores the `X-Forwarded-For` header unless the request's TCP peer matches the `trusted_proxies`
+configuration option. Set this to the CIDR(s) your reverse proxy connects from so the real client IP
+appears in access logs and in the v2 API's `ip:publicAddress` device attribute. Without it, every node reports the
+proxy's address.
 
 ```yaml title="config.yaml"
 trusted_proxies:
@@ -57,19 +59,15 @@ trusted_proxies:
   - ::1/128
 ```
 
-The reverse proxy is responsible to replace any client-supplied `True-Client-IP`, `X-Real-IP`, `X-Forwarded-For` headers
-on inbound requests with sanitized values. Headscale picks the first valid IP address supplied by headers in this order:
-
-- `True-Client-IP`
-- `X-Real-IP`
-- `X-Forwarded-For`
+The reverse proxy must add the client's address to `X-Forwarded-For`. Headscale reads it from the right and takes the
+first address outside `trusted_proxies`, so an address a client puts in the header itself cannot win. `True-Client-IP`
+and `X-Real-IP` are not read: many proxies pass them on from the client unchanged.
 
 ## Limitations
 
 - A reverse proxy adds another layer of complexity that needs to be able to handle the [Tailscale Control
   Protocol](#websocket) properly. Be sure to test your setup without a reverse proxy before raising an issue.
 - STUN (used along with the [embedded DERP server](../derp.md)) requires udp/3478 to be served publicly.
-- [gRPC](../api.md#grpc) (used to remote control Headscale) may not be proxied.
 
 ## Reverse proxy specific configuration
 
@@ -84,19 +82,18 @@ is [assumed](../../setup/requirements.md):
 - Service for Tailscale clients is served via HTTPS on port 443.
 - The reverse proxy redirects HTTP to HTTPS and is terminating TLS.
 - Both Headscale and the reverse proxy are running on the same host.
-- [Metrics](../debug.md#metrics-and-debug-endpoint) and [gRPC](../api.md#grpc) are not proxied, those are available via
-  localhost.
+- [Metrics](../debug.md#metrics-and-debug-endpoint) are not proxied, those are available via localhost.
 
 ```yaml title="config.yaml" hl_lines="1"
 server_url: https://<SERVER_NAME>
 listen_addr: 127.0.0.1:8080
 metrics_listen_addr: 127.0.0.1:9090
-grpc_listen_addr: 127.0.0.1:50443
 trusted_proxies:
   - 127.0.0.1/32
   - ::1/128
-tls_cert_path: ""
-tls_key_path: ""
+tls:
+  cert_path: ""
+  key_path: ""
 ```
 
 ### Apache
@@ -124,9 +121,6 @@ above](#reverse-proxy-specific-configuration). Substitute placeholders and adjus
   SSLEngine On
   SSLCertificateFile <PATH_TO_TLS_CERT>
   SSLCertificateKeyFile <PATH_TO_TLS_KEY>
-
-  RequestHeader set True-Client-IP "%{REMOTE_ADDR}s"
-  RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
 
   ProxyPreserveHost On
   ProxyPass / http://127.0.0.1:8080/ upgrade=any
@@ -157,10 +151,7 @@ http://<SERVER_NAME> {
 }
 
 <SERVER_NAME> {
-	reverse_proxy 127.0.0.1:8080 {
-		header_up True-Client-IP {remote_host}
-		header_up X-Real-IP {remote_host}
-	}
+	reverse_proxy 127.0.0.1:8080
 }
 ```
 
@@ -261,8 +252,6 @@ server {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;
     proxy_set_header Host $host;
-    proxy_set_header True-Client-IP $remote_addr;
-    proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_buffering off;

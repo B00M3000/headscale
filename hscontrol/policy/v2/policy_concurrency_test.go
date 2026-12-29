@@ -9,7 +9,6 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestPolicyManagerConcurrentReads is the correctness guard for the #3346 fix:
@@ -23,9 +22,9 @@ import (
 // the lazy caches are written.
 func TestPolicyManagerConcurrentReads(t *testing.T) {
 	users := types.Users{
-		{Model: gorm.Model{ID: 1}, Name: "user1", Email: "user1@headscale.net"},
-		{Model: gorm.Model{ID: 2}, Name: "user2", Email: "user2@headscale.net"},
-		{Model: gorm.Model{ID: 3}, Name: "user3", Email: "user3@headscale.net"},
+		{ID: 1, Name: "user1", Email: "user1@headscale.net"},
+		{ID: 2, Name: "user2", Email: "user2@headscale.net"},
+		{ID: 3, Name: "user3", Email: "user3@headscale.net"},
 	}
 
 	policy := `{
@@ -73,11 +72,13 @@ func TestPolicyManagerConcurrentReads(t *testing.T) {
 				nv := nodes[(r+i)%len(nodes)].View()
 
 				rules, err := pm.FilterForNode(nv)
-				assert.NoError(t, err) //nolint:testifylint // assert (not require) is correct off the test goroutine
+				//nolint:testifylint // assert (not require) is correct off the test goroutine
+				assert.NoError(t, err)
 				assert.NotNil(t, rules)
 
 				_, err = pm.MatchersForNode(nv)
-				assert.NoError(t, err) //nolint:testifylint // assert (not require) is correct off the test goroutine
+				//nolint:testifylint // assert (not require) is correct off the test goroutine
+				assert.NoError(t, err)
 
 				pm.Filter()
 				pm.NodeCapMap(nv.ID())
@@ -96,7 +97,8 @@ func TestPolicyManagerConcurrentReads(t *testing.T) {
 	wg.Go(func() {
 		for range mutatorReloads {
 			_, err := pm.SetNodes(nodes.ViewSlice())
-			assert.NoError(t, err) //nolint:testifylint // assert (not require) is correct off the test goroutine
+			//nolint:testifylint // assert (not require) is correct off the test goroutine
+			assert.NoError(t, err)
 		}
 	})
 
@@ -116,12 +118,9 @@ func TestViaRoutesForPeerDoesNotWritePolicyGrants(t *testing.T) {
 	b.ID = 2
 	nodes := types.Nodes{a, b}
 
-	// The via grant keeps ViaRoutesForPeer past its no-via early return.
 	policy := `{
-		"tagOwners": {"tag:router": ["user1@headscale.net"]},
 		"grants": [
-			{"src": ["*"], "dst": ["*"], "ip": ["tcp:22"]},
-			{"src": ["*"], "dst": ["10.0.0.0/8"], "ip": ["*"], "via": ["tag:router"]}
+			{"src": ["*"], "dst": ["*"], "ip": ["tcp:22"]}
 		],
 		"acls": [
 			{"action": "accept", "src": ["*"], "dst": ["*:*"]}

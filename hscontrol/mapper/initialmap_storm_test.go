@@ -29,7 +29,11 @@ import (
 // NodeStore batching so the reconnect-storm contention is realistic. It mirrors
 // setupBatcherWithTestData but lets the test control BatcherWorkers and the
 // policy.
-func setupStormBatcher(tb testing.TB, nodeCount, workers int, policy string) (*TestData, func()) {
+func setupStormBatcher(
+	tb testing.TB,
+	nodeCount, workers int,
+	policy string,
+) (*TestData, func()) {
 	tb.Helper()
 
 	tmpDir := tb.TempDir()
@@ -38,18 +42,25 @@ func setupStormBatcher(tb testing.TB, nodeCount, workers int, policy string) (*T
 
 	cfg := &types.Config{
 		Database: types.DatabaseConfig{
-			Type:   types.DatabaseSqlite,
-			Sqlite: types.SqliteConfig{Path: tmpDir + "/headscale_test.db"},
+			Type: types.DatabaseSqlite,
+			Sqlite: types.SqliteConfig{
+				Path:          tmpDir + "/headscale_test.db",
+				WriteAheadLog: true,
+			},
 		},
-		PrefixV4:     &prefixV4,
-		PrefixV6:     &prefixV6,
-		IPAllocation: types.IPAllocationStrategySequential,
-		BaseDomain:   "headscale.test",
-		Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
+		Prefixes: types.PrefixesConfig{
+			V4:         &prefixV4,
+			V6:         &prefixV6,
+			Allocation: types.IPAllocationStrategySequential,
+		},
+		DNSConfig: types.DNSConfig{BaseDomain: "headscale.test"},
+		Policy:    types.PolicyConfig{Mode: types.PolicyModeDB},
 		DERP: types.DERPConfig{
-			ServerEnabled: false,
+			Server: types.DERPServerConfig{Enabled: false},
 			DERPMap: &tailcfg.DERPMap{
-				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+					999: {RegionID: 999},
+				},
 			},
 		},
 		Tuning: types.Tuning{
@@ -62,7 +73,7 @@ func setupStormBatcher(tb testing.TB, nodeCount, workers int, policy string) (*T
 		},
 	}
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabaseShared(tb.Context(), cfg)
 	require.NoError(tb, err)
 
 	users := database.CreateUsersForTest(1, "testuser")
@@ -76,10 +87,10 @@ func setupStormBatcher(tb testing.TB, nodeCount, workers int, policy string) (*T
 		})
 	}
 
-	st, err := state.NewState(cfg)
+	st, err := state.NewState(tb.Context(), cfg)
 	require.NoError(tb, err)
 
-	derpMap, err := derp.GetDERPMap(cfg.DERP)
+	derpMap, err := derp.GetDERPMap(tb.Context(), cfg.DERP, cfg.DNSConfig.BaseDomain)
 	require.NoError(tb, err)
 	st.SetDERPMap(derpMap)
 
@@ -171,7 +182,8 @@ func TestInitialMapNotStarvedByReconnectStorm(t *testing.T) {
 			err := td.Batcher.AddNode(n.n.ID, n.ch, tailcfg.CapabilityVersion(100), nil)
 			latencies[i] = time.Since(start)
 
-			assert.NoError(t, err) //nolint:testifylint // assert (not require) is correct off the test goroutine
+			//nolint:testifylint // assert (not require) is correct off the test goroutine
+			assert.NoError(t, err)
 		})
 	}
 
@@ -181,9 +193,20 @@ func TestInitialMapNotStarvedByReconnectStorm(t *testing.T) {
 	p50 := latencies[len(latencies)/2]
 	p95 := latencies[len(latencies)*95/100]
 	maxLatency := latencies[len(latencies)-1]
-	t.Logf("initial-map latency over %d nodes (workers=%d): p50=%s p95=%s max=%s",
-		nodeCount, workers, p50, p95, maxLatency)
+	t.Logf(
+		"initial-map latency over %d nodes (workers=%d): p50=%s p95=%s max=%s",
+		nodeCount,
+		workers,
+		p50,
+		p95,
+		maxLatency,
+	)
 
-	require.Less(t, maxLatency, maxAcceptableLatency,
-		"slowest initial map took %s: policy reads are serialising instead of running concurrently (issue #3346)", maxLatency)
+	require.Less(
+		t,
+		maxLatency,
+		maxAcceptableLatency,
+		"slowest initial map took %s: policy reads are serialising instead of running concurrently (issue #3346)",
+		maxLatency,
+	)
 }

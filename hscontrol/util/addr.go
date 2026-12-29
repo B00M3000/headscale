@@ -1,6 +1,7 @@
 package util
 
 import (
+	"errors"
 	"fmt"
 	"iter"
 	"net/netip"
@@ -12,10 +13,6 @@ import (
 // This is borrowed from, and updated to use [netipx.IPSet]
 // https://github.com/tailscale/tailscale/blob/71029cea2ddf82007b80f465b256d027eab0f02d/wgengine/filter/tailcfg.go#L97-L162
 // TODO(kradalby): contribute upstream and make public.
-var (
-	zeroIP4 = netip.AddrFrom4([4]byte{})
-	zeroIP6 = netip.AddrFrom16([16]byte{})
-)
 
 // parseIPSet parses arg as one:
 //
@@ -30,8 +27,8 @@ var (
 func ParseIPSet(arg string, bits *int) (*netipx.IPSet, error) {
 	var ipSet netipx.IPSetBuilder
 	if arg == "*" {
-		ipSet.AddPrefix(netip.PrefixFrom(zeroIP4, 0))
-		ipSet.AddPrefix(netip.PrefixFrom(zeroIP6, 0))
+		ipSet.AddPrefix(netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+		ipSet.AddPrefix(netip.PrefixFrom(netip.IPv6Unspecified(), 0))
 
 		return ipSet.IPSet()
 	}
@@ -89,14 +86,49 @@ func ParseIPSet(arg string, bits *int) (*netipx.IPSet, error) {
 	return ipSet.IPSet()
 }
 
+// ParseIPRange errors.
+var (
+	ErrPrefixHostBits   = errors.New("prefix contains non-network bits set")
+	ErrInvalidIPAddress = errors.New("invalid IP address")
+)
+
+// ParseIPRange parses what [ParseIPSet] accepts, apart from "*", as the single
+// range it denotes, without building a set.
+func ParseIPRange(arg string) (netipx.IPRange, error) {
+	if strings.Contains(arg, "/") {
+		pfx, err := netip.ParsePrefix(arg)
+		if err != nil {
+			return netipx.IPRange{}, err
+		}
+
+		if pfx != pfx.Masked() {
+			return netipx.IPRange{}, fmt.Errorf("%w: %v", ErrPrefixHostBits, pfx)
+		}
+
+		return netipx.RangeOfPrefix(pfx), nil
+	}
+
+	if strings.Count(arg, "-") == 1 {
+		return netipx.ParseIPRange(arg)
+	}
+
+	ip, err := netip.ParseAddr(arg)
+	if err != nil {
+		return netipx.IPRange{}, fmt.Errorf("%w: %q", ErrInvalidIPAddress, arg)
+	}
+
+	r := netipx.IPRangeFrom(ip, ip)
+	if !r.IsValid() {
+		return netipx.IPRange{}, fmt.Errorf("%w: %q", ErrInvalidIPAddress, arg)
+	}
+
+	return r, nil
+}
+
 func GetIPPrefixEndpoints(na netip.Prefix) (netip.Addr, netip.Addr) {
-	var network, broadcast netip.Addr
-
 	ipRange := netipx.RangeOfPrefix(na)
-	network = ipRange.From()
-	broadcast = ipRange.To()
 
-	return network, broadcast
+	return ipRange.From(), ipRange.To()
 }
 
 func StringToIPPrefix(prefixes []string) ([]netip.Prefix, error) {
@@ -112,6 +144,19 @@ func StringToIPPrefix(prefixes []string) ([]netip.Prefix, error) {
 	}
 
 	return result, nil
+}
+
+var ErrRouteHostBits = errors.New("has non-address bits set")
+
+// CheckRouteMasked refuses a route with bits set past its length: routes are
+// matched as written, so it would never equal the masked prefix a client
+// announces.
+func CheckRouteMasked(p netip.Prefix) error {
+	if masked := p.Masked(); p != masked {
+		return fmt.Errorf("%w; expected %s", ErrRouteHostBits, masked)
+	}
+
+	return nil
 }
 
 // IPSetAddrIter returns a function that iterates over all the IPs in the [netipx.IPSet].
