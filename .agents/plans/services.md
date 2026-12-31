@@ -1,0 +1,316 @@
+# Tailscale Services in this fork
+
+Read [README.md](README.md) first for the order, the status and the working rules.
+
+Code references are to this repository at `ecb3f7a0b`. Tailscale client references (`ts:`)
+are to `tailscale/tailscale` at `b3c6c8175` (1.107.0). Search for the symbol if a file has
+moved. Everything here was read, not run.
+
+## What a Service is
+
+`svc:web` gets its own IPv4 and IPv6 address (a VIP) and a name, `web.<base_domain>`. One
+or more **tagged** machines host it. Clients need no special code: they see a DNS record,
+and a peer whose `AllowedIPs` include the VIP. The control server does nearly all of the
+work.
+
+1. An admin defines `web`. Headscale reserves a VIP pair and the name.
+2. On a tagged machine: `tailscale serve --service=svc:web 8080`. The client's
+   `Hostinfo.ServicesHash` changes.
+3. Headscale asks that machine for its list over c2n (`GET /vip-services`), then checks
+   that the machine is tagged and approved for the Service.
+4. For HTTPS, the machine requests a certificate for `web.<base_domain>`. The embedded DNS
+   server answers the challenge.
+5. Headscale sends the name, the VIP and the access rules to everyone the policy allows.
+   Their traffic goes straight to the machine.
+
+## Design choices
+
+### Data goes in a separate `services.sqlite`
+
+On SQLite, `hscontrol/db/db.go` validates the main database against `schema.sql` at every
+start (`squibble.Validate`). Extra tables there would stop upstream Headscale from opening
+the file. A second file should leave the main one untouched, so the owner could return to
+upstream by removing the fork's lines from `config.yaml`. **S0 must prove this.**
+
+- On PostgreSQL, put the tables in their own schema.
+- Foreign keys cannot cross the two files. Delete a host's rows when its node is deleted,
+  and drop rows for unknown nodes at startup.
+- Store the machine key beside the node ID in every approval. Restoring an old backup of
+  one file must not hand an approval to another machine.
+- Keep the advertised ports and the `Active` flag in memory only. They are fetched again
+  on every connect.
+
+### VIPs never go through the subnet route path
+
+- `Config.ServesRoute` (`hscontrol/types/config.go`) returns false for a single address
+  inside the node prefixes. It is applied at the end of `RoutesForPeer`
+  (`hscontrol/state/state.go`) and to the machine's own `PrimaryRoutes` in `WithSelfNode`
+  (`hscontrol/mapper/builder.go`). A VIP sent that way **disappears without an error**.
+- Do not loosen that check. It is what stops a subnet router approved for `100.64.0.0/10`
+  from taking over a VIP.
+- Subnet routes also count as a source in `CanAccess` (`hscontrol/types/node.go`), so a VIP
+  stored there would widen what its host may reach.
+- Give VIPs their own field and their own election, add them after the `ServesRoute`
+  filter, and treat them **only as destinations**.
+
+### Match Tailscale's formats
+
+Use Tailscale's policy syntax and API shape. Upstream usually copies both, and that is what
+makes a later switch to upstream's version realistic.
+
+## Wire format
+
+Recorded from Tailscale in `hscontrol/servertest/testdata/steps/names-svc.hujson`. The
+recording covers one HTTP Service, one host and an allow-all policy. It shows nothing about
+HTTPS, several hosts, draining, or viewers without access.
+
+- **Host's own capability map:** `"service-host": [{"svc:grafana": ["<v4>", "<v6>"]}]`. The
+  list must hold **exactly one** map with every Service in it. With two maps the client
+  drops all of them (`ts:types/netmap/netmap.go`, `GetVIPServiceIPMap`).
+- **Host and viewers:** `"services/grafana": [{"Name": "svc:grafana", "Addrs": [...], "Ports": ["tcp:80"]}]`.
+  The key has no `svc:`.
+- **Host's own node and its peer entry:** both VIPs in `AllowedIPs` and `PrimaryRoutes`, as
+  /32 and /128.
+- **Host's packet filter:** a rule from the viewers to `VIP:port`. Without a rule that covers
+  the VIP the first packet is dropped. A `*` destination covers it too.
+- **DNS:** one `ExtraRecords` entry for each address, with a trailing dot and **no `Type`**.
+- **c2n answer** (from the client's source, not the recording):
+  `{"VIPServices": [{"Name", "Ports", "Active"}], "ServicesHash"}`. `VIPServices` is left out
+  when empty, and `Ports` can be `null`. One CLI command can produce two hash changes, first
+  active without ports, then with ports. See `ts:tailcfg/c2ntypes.go` and
+  `ts:ipn/ipnlocal/serve.go`.
+- **Names:** creating a Service over a machine's name gives 409 "name is in use but is not
+  a service". Renaming a machine onto a Service's name gives 400 "already taken". A machine
+  joining with the name gets `grafana-1`.
+- **Policy:** `"autoApprovers": {"services": {"svc:grafana": ["tag:svc"]}}`, and `svc:grafana`
+  as a grant destination. A grant naming an unknown Service is accepted.
+- **API:** `PUT /tailnet/-/vip-services/svc:grafana` with `{"name", "ports"}` returns
+  `addrs`, `name` and `ports`. Tailscale's published API uses `/services` for the same calls,
+  and adds `/services/{name}/devices` and `/services/{name}/device/{id}/approved`. Tailscale's
+  Go client (`tailscale.com/client/tailscale/v2`, already in `go.mod`) uses `/vip-services` to
+  list, read, write and delete, and `/services/...` to approve. Serve both.
+
+## Steps
+
+Services stay behind a setting that is off by default until S6 is done. While it is off,
+send no c2n requests and answer the API as an empty tailnet. Expect 4,000 to 6,000 lines
+including tests.
+
+### S0. Throwaway prototype
+
+On a scratch branch, never merged. Record the result of each check in a small pull request
+that updates [README.md](README.md).
+
+**In memory:** two `tsnet` machines against `servertest`, and one hard-coded Service.
+
+- [ ] A second machine reaches the Service **by name, over HTTPS, with `--accept-routes`
+      off**.
+- [ ] The certificate request for the Service's name reaches `/machine/set-dns`.
+- [ ] It works with a policy whose only grant has the VIP's addresses as its destination, and
+      that grant opens nothing else on the host. `svc:` does not parse until S3. Expect to
+      patch the destination checks listed in S4 for this.
+
+**On disk, separately:**
+
+- [ ] A database used by the prototype, with a second file beside it, still opens in a build
+      of upstream `v0.30.0-beta.1` once the fork's lines are gone from `config.yaml`. Use that
+      version: Headscale refuses to go back a minor version, and `hscontrol/db` is the same
+      in both.
+
+Where to start:
+
+- `TestTailSQLAccess` (`hscontrol/tailsql_access_test.go`) runs `tsnet` machines against an
+  in-memory Headscale, but never HTTPS. `TestSetDNS`
+  (`hscontrol/servertest/setdns_test.go`) is the nearest test for certificates.
+- Host the Service with `tsnet.Server.ListenService`, on a tagged machine.
+  `setUpServiceState` in `ts:tsnet/tsnet_test.go` shows what the control server must send.
+- For the certificate, run the fake authority in `ts:tstest/acmetest` and point
+  `TS_DEBUG_ACME_DIRECTORY_URL` at it. Use `servertest.WithMagicDNS` and
+  `servertest.WithCertificates`.
+- Hard-code `service-host`, `AllowedIPs`, `PrimaryRoutes`, `ExtraRecords`, the filter rule,
+  `CertDomains`, and the Service's name in `validateSetDNS`.
+
+The client's source suggests the first check will pass: a single address in Tailscale's
+range is always routable (`ts:net/routemanager/routemanager.go`).
+Tailscale's own test turns accept-routes on and uses addresses outside its range, so it does
+not prove it. **If any of these fails, stop and ask the owner.**
+
+### S1. Ask machines for their service list
+
+- `sendC2N` (`hscontrol/state/client_update.go`) always sends POST and words its errors for
+  client updates. Give it a method and neutral errors.
+- Copy the single-flight pattern of `RequestClientUpdate`. The answer already arrives at
+  `C2NResponseHandler` (`hscontrol/noise.go`), limited to 64 KiB.
+- Add a field to `mapRequestDelta` (`hscontrol/state/maprequest.go`) and set it in
+  `UpdateNodeFromMapRequest` (`hscontrol/state/state.go`). Today a new `ServicesHash` is
+  stored and nothing reacts to it.
+- This step also adds the setting that turns Services on. Name it in the pull request, and
+  run `go generate ./hscontrol/types/` for the generated files.
+- Keep each machine's list in memory in `State`.
+- c2n needs a live stream. After a new long poll, fetch once the node is added and its
+  changes are sent. Never fetch inside the poll handler, and limit how many run at once.
+- Compare the returned hash with the newest `Hostinfo`. If they differ, drop the answer
+  **and fetch again**: a second change can join the request already in flight and get its old
+  answer. An empty hash means no Services, so clear the list without asking.
+- The list is untrusted input: check the names, and limit the number of entries and ports.
+- **Done when** a test with `servertest.WithC2NHandler` shows a fetch on connect and on a
+  hash change, none while the setting is off, and that bad or stale answers are dropped.
+- This is small, general, and a good piece to offer upstream if the owner wants that.
+
+### S2. Storage, IPs and names
+
+- The new file, its own migrations, and create, read, update and delete.
+- `IPAllocator.Next` (`hscontrol/db/ip.go`) can hand out the VIP pair, but `NewIPAllocator`
+  loads used addresses only from nodes. Load the VIPs too, or **a restart can give a
+  Service's IP to a new machine**.
+- `reservedLabel` (`hscontrol/state/state.go`) and the collision check in `CertDomain`
+  (`hscontrol/types/node.go`) see only the extra records from the configuration. Both must
+  also see Services. Refuse a Service whose name a machine already has, inside the same
+  `NodeStore` write, so two requests cannot take one name.
+
+### S3. Policy
+
+- `parseAlias` and `AutoApproverPolicy` (`hscontrol/policy/v2/types.go`) know nothing about
+  Services, and a policy with `autoApprovers.services` fails to load today.
+- Allow `svc:` as a destination in ACLs, grants and policy tests, and in `autoApprovers`.
+  Refuse it everywhere else. An unknown Service resolves to nothing and is not an error.
+- Attach the Services to the compiled policy the way `withNodesByTag` does.
+- Offer no approval by a Service's own tags in the first version.
+
+### S4. One host, over HTTP and TCP
+
+- Refuse untagged hosts on the server. The client's own check protects nothing.
+- Every place that tests "is this node the destination" needs the hosted VIPs:
+  `ReduceFilterRules`, `destReachesNode` and `reduceCapGrantRule`
+  (`hscontrol/policy/policyutil/reduce.go`), `BuildPeerMap` (`hscontrol/policy/v2/policy.go`),
+  `CanAccess` and `HasPolicyChange` (`hscontrol/types/node.go`).
+- `ReduceFilterRules` has a fast path for nodes without routes and a slower one for nodes
+  with routes. Test hosts of both kinds.
+- **Test with a restricted policy as well as allow-all.** A `*` destination already lets
+  VIP traffic through, so an allow-all test passes while restricted policies are broken.
+- A moved VIP needs the whole peer sent again. `tailcfg.PeerChange` has no `AllowedIPs`.
+- A policy change does not refresh DNS today. Name the trigger that does, and test a grant
+  being added and removed.
+- Show the name and the `services/` capability only to viewers with access. That is this
+  fork's choice; the recording does not show what Tailscale does.
+- Switch `hscontrol/servertest/names_compat_test.go` from faked extra records to the real
+  thing, and compare with the recording. `servertest.WithC2NHandler` answers c2n in tests.
+
+### S5. API and CLI
+
+- Tailscale's API shape in `hscontrol/api/v2`, which also needs the scopes `services` and
+  `services:read` in `hscontrol/scope/scope.go`. Read "Adding an endpoint" in
+  `hscontrol/api/v2/README.md` first.
+- The CLI calls the v0 API, so add a small v0 resource for `headscale services`.
+- For each Service return the VIPs, ports and DNS name, and for each host the approval
+  level, online, active, serving and reported ports. S8 needs all of that in one call.
+- Approval levels are `not-approved`, `approved:auto` and `approved:manual`.
+
+### S6. Certificates (after the domain move)
+
+- `generateDNSConfig` (`hscontrol/mapper/mapper.go`) sends only the machine's own name in
+  `CertDomains`. Append the Services it is approved to host. **Keep its own name first**,
+  because `tsnet` reads entry 0 as its own name.
+- `validateSetDNS` (`hscontrol/noise.go`) accepts only the machine's own name. Accept a
+  Service's name only while the machine is tagged, not expired, approved as a device
+  (`Approved()`) **and approved to host that Service**. Apply the other checks of
+  `CertDomain` to the Service's name as well: lower case, length and `Isolates`. Use one
+  shared function for this check, the certificate names and the `https` capability. **This is
+  the main security boundary of the whole feature.** Keep the match exact.
+- A machine whose own name cannot get a certificate has no `https` capability, so it cannot
+  host an HTTPS Service either. Decide what to do about that, and test it.
+- `maxChallengesPerNode` is 4 (`hscontrol/dns/challenge.go`). Raise it only by the number of
+  approved Services, because the limit also stops a machine from gaining slots by renaming.
+  Test a host with six HTTPS Services.
+- On a public hostname `server_url` should be HTTPS. After a recent connection the client
+  switches to port 443 (`forceNoise443` in `ts:control/controlhttp/client.go`), and an
+  upstream contributor reports that an HTTP-only server cannot get certificates. Private and
+  loopback addresses are exempt, so tests over plain HTTP work. Warn about it; do not refuse
+  to start.
+
+### S7. Failover and draining
+
+- One host serves at a time. `electPrimaryRoutes` (`hscontrol/state/node_store.go`) builds its
+  own candidates from approved routes. Split that part out first, then reuse the choice for
+  VIPs. Keep the result out of `PrimaryRoutes`, which feeds the subnet route path.
+- It prefers the oldest current session, while Tailscale prefers the machine that joined the
+  tailnet first. Choose one and document it.
+- With no host online the election keeps the last one. Always combine "serving" with
+  "online".
+- `HANodes` and `NodeNeedsPeerRecompute` must include Service hosts.
+- `tailscale serve drain` keeps the Service in the list with `Active: false`. Leave it in
+  `service-host` and in the filter until it is cleared or loses its approval, because
+  removing it cuts open connections. Test this with a real client.
+- Add a property test, `TestRapid...`: at most one host serves a VIP, and it is approved.
+
+### S8. Services page in Headplane
+
+Create, approve and drain, with a diagram: who may connect, the Service, its hosts. See
+`.agents/plans/connectors.md` in the Headplane fork.
+
+## Security tests that must exist
+
+- An unapproved, untagged or expired machine cannot get a certificate for a Service.
+- A subnet router approved for the whole range cannot take a VIP.
+- Withdrawing approval takes effect at once. A certificate already issued stays valid until
+  it expires, so document that.
+- Access to a Service does not open the rest of its host, and hosting one gives the host no
+  new access.
+
+## Limits to document
+
+- TCP only. `tailscale serve --tun` is out of scope.
+- Linux clients older than 1.94 need `--accept-routes`, according to Tailscale's docs.
+- Every host orders its own certificate, and Let's Encrypt allows 5 for the same name in 7
+  days.
+- The Tailscale client refuses Funnel on a Service.
+
+## Domain move
+
+The owner does this on their server, before S6. The tailnet gets a subdomain such as
+`ts.example.com`, not a whole registered domain. The nameserver's own name must sit outside
+the tailnet's domain, and many registrars want two nameservers for a whole domain, while
+Headscale is only one.
+
+1. Add `ts.example.com NS ns1.example.com` and `ns1.example.com A <Headscale's public IP>`,
+   with no DS record. If the DNS is at Cloudflare, set `ns1` to "DNS only".
+2. Back up Headscale. Save `tailscale serve status --json` from each machine that serves
+   something.
+3. Change `dns.base_domain` and `dns.challenge.provider.nameserver`, run
+   `headscale check all`, then restart.
+4. From outside the tailnet, `dig +short NS ts.example.com @9.9.9.9` must return
+   `ns1.example.com.`
+5. Set up `tailscale serve` again on those machines. The client stores its configuration
+   under the old full name, so the old setup **stops working**.
+6. Update bookmarks, SSH known hosts, and policy or DNS records that use old names.
+
+To undo it, restore the old settings, restart, and set up `serve` again. Let's Encrypt
+allows 50 new certificates for one registered domain in 7 days.
+
+## When upstream ships its own version
+
+Upstream tracks Services in issue 2845, in the milestone "Serve and Cert", planned for
+0.33.
+
+1. Check the issue and the milestone when you merge from upstream.
+2. Run this fork's tests against upstream's version: names, IPs, approvals, policy,
+   certificates and Headplane.
+3. If they pass, switch. Copy the Services into upstream's storage at startup with the same
+   names, IPs and approvals, and keep the old file as a backup.
+4. If something the owner uses is missing, keep both, with a setting to choose.
+
+A short reconnect cannot be hidden, and command names may differ. Keep the old names
+working.
+
+## Unknown
+
+- What Tailscale sends to a standby host, and to viewers when no host is online.
+- When Tailscale adds a Service's name to `CertDomains`.
+- Whether a `*` destination alone gives access to a Service on Tailscale.
+- How strictly Tailscale compares the ports a host reports with the defined ones.
+
+A new recording with HTTPS on, two hosts, a drain and a restricted policy would answer most
+of these.
+
+An older design from June 2026 is on the branch `claude/tailscale-services-design`. Most of
+its details are out of date; prefer this file.
