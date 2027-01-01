@@ -13,6 +13,13 @@ it, or to move a server from 0.29 to 0.30, follow
 `docs/setup/upgrade-fork-0.30.md`. A 0.29 `config.yaml` with `dns.https_certs`
 stops 0.30 from starting.
 
+## Planned work in this fork
+
+Tailscale Services, and a connectors dashboard in the Headplane fork
+(`B00M3000/headplane`), are planned in `.agents/plans/README.md`: the decisions, the
+status of each step, and what to do next. Read it before you start or continue that
+work, and update its status in the pull request that finishes a step.
+
 ## Commands
 
 ```bash
