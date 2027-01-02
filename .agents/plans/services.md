@@ -4,8 +4,8 @@ Read [README.md](README.md) first for the order, the status and the working rule
 
 Code references are to this repository at `ecb3f7a0b`. Tailscale client references (`ts:`)
 are to `tailscale/tailscale` at `b3c6c8175` (1.107.0). Search for the symbol if a file has
-moved. Everything here was read, not run, except what is marked "S0:". That was run in the
-prototype, see "Result of S0" in [README.md](README.md).
+moved. Everything here was read, not run, except what is marked "S0:" or "S1:". S0 was run in
+the prototype, see "Result of S0" in [README.md](README.md). S1 is on `main`, with tests.
 
 ## What a Service is
 
@@ -90,7 +90,7 @@ HTTPS, several hosts, draining, or viewers without access.
   `{"VIPServices": [{"Name", "Ports", "Active"}], "ServicesHash"}`. `VIPServices` is left out
   when empty, and `Ports` can be `null`. One CLI command can produce two hash changes, first
   active without ports, then with ports. See `ts:tailcfg/c2ntypes.go` and
-  `ts:ipn/ipnlocal/serve.go`.
+  `ts:ipn/ipnlocal/serve.go`. S1: the real client answers this way.
 - **Names:** creating a Service over a machine's name gives 409 "name is in use but is not
   a service". Renaming a machine onto a Service's name gives 400 "already taken". A machine
   joining with the name gets `grafana-1`.
@@ -158,24 +158,42 @@ For later tests with `tsnet`:
 
 ### S1. Ask machines for their service list
 
-- `sendC2N` (`hscontrol/state/client_update.go`) always sends POST and words its errors for
-  client updates. Give it a method and neutral errors.
-- Copy the single-flight pattern of `RequestClientUpdate`. The answer already arrives at
-  `C2NResponseHandler` (`hscontrol/noise.go`), limited to 64 KiB.
-- Add a field to `mapRequestDelta` (`hscontrol/state/maprequest.go`) and set it in
-  `UpdateNodeFromMapRequest` (`hscontrol/state/state.go`). Today a new `ServicesHash` is
-  stored and nothing reacts to it.
-- This step also adds the setting that turns Services on. Name it in the pull request, and
-  run `go generate ./hscontrol/types/` for the generated files.
-- Keep each machine's list in memory in `State`.
-- c2n needs a live stream. After a new long poll, fetch once the node is added and its
-  changes are sent. Never fetch inside the poll handler, and limit how many run at once.
-- Compare the returned hash with the newest `Hostinfo`. If they differ, drop the answer
-  **and fetch again**: a second change can join the request already in flight and get its old
-  answer. An empty hash means no Services, so clear the list without asking.
-- The list is untrusted input: check the names, and limit the number of entries and ports.
-- **Done when** a test with `servertest.WithC2NHandler` shows a fetch on connect and on a
-  hash change, none while the setting is off, and that bad or stale answers are dropped.
+Done. The code is in `hscontrol/state/services.go`, and the setting is `services.enabled`.
+
+How it works:
+
+- `State.NodeServices(id)` returns a machine's last checked list and the hash it belongs to.
+  Nothing calls it yet.
+- A machine is asked once its stream is up and its first changes are sent
+  (`serveLongPoll` in `hscontrol/poll.go`), and when its `ServicesHash` changes
+  (`UpdateNodeFromMapRequest`). A map request that opens a stream asks only once the stream is
+  up.
+- The answer is kept only if its hash is the newest one the machine reported. Otherwise it is
+  dropped and the machine is asked again. An empty hash clears the list without asking, and
+  deleting the machine removes it.
+- One event leads to at most 3 requests, with 1 and then 2 seconds between them. A new report
+  starts the count again. After that the old list stays until the machine reconnects or
+  reports another hash.
+- At most 16 machines are asked at once. A request waits 10 seconds for its answer.
+- A list with anything wrong in it is refused as a whole. The limits are 256 Services for a
+  machine, 64 port ranges for a Service, and 64 KiB for the answer.
+
+What to know for the next steps:
+
+- S1: `RequestClientUpdate` was not a pattern to copy. It shares the answer of the request in
+  flight, and here that answer can be from before the change. So each machine has one
+  goroutine, and a report that comes meanwhile makes it ask again.
+- S1: between a change and the new answer, or after a machine gave no usable one, the list
+  is the **old** one. Compare `ServiceList.Hash` with the `ServicesHash` in the machine's
+  `Hostinfo` where that matters. The list also stays while the machine is offline.
+- S1: `ServiceName.Validate` accepts upper case. Two names that differ only in case are
+  refused as duplicates, but a single `svc:Web` is kept as it came. S2 and S6 need lower case.
+- S1: the list says what a machine claims, nothing more. Untagged and expired machines are
+  asked too. S4 has to check both.
+- S1: nothing tells the rest of the server that a list changed. S4 has to add that, in
+  `serviceLists.askOnce`, and in `request` and `forget` for a list that goes away.
+- S1: `services` is now a top-level key, so the style test of the configuration docs needed an
+  exception for the NixOS options `services.headscale.*`.
 - This is small, general, and a good piece to offer upstream if the owner wants that.
 
 ### S2. Storage, IPs and names
@@ -237,7 +255,7 @@ For later tests with `tsnet`:
   level, online, active, serving and reported ports. S8 needs all of that in one call.
 - Approval levels are `not-approved`, `approved:auto` and `approved:manual`.
 
-### S6. Certificates (after the domain move)
+### S6. Certificates
 
 - `generateDNSConfig` (`hscontrol/mapper/mapper.go`) sends only the machine's own name in
   `CertDomains`. Append the Services it is approved to host. **Keep its own name first**,
@@ -304,10 +322,12 @@ Create, approve and drain, with a diagram: who may connect, the Service, its hos
 
 ## Domain move
 
-The owner does this on their server, before S6. The tailnet gets a subdomain such as
-`ts.example.com`, not a whole registered domain. The nameserver's own name must sit outside
-the tailnet's domain, and many registrars want two nameservers for a whole domain, while
-Headscale is only one.
+**Not a step of this plan.** The owner's tailnet already uses a domain they own, with HTTPS
+working. These instructions are for a server that still needs the move.
+
+The tailnet gets a subdomain such as `ts.example.com`, not a whole registered domain. The
+nameserver's own name must sit outside the tailnet's domain, and many registrars want two
+nameservers for a whole domain, while Headscale is only one.
 
 1. Add `ts.example.com NS ns1.example.com` and `ns1.example.com A <Headscale's public IP>`,
    with no DS record. If the DNS is at Cloudflare, set `ns1` to "DNS only".

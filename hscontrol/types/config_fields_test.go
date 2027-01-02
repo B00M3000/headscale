@@ -387,6 +387,11 @@ func (s docSchema) unknownKeys(text string) []string {
 			continue
 		}
 
+		// The NixOS module's options, not the key `services`.
+		if strings.HasPrefix(key, "services.headscale.") {
+			continue
+		}
+
 		i := strings.LastIndex(key, ".")
 		if !s.open[key[:i]] || !placeholder.MatchString(key[i+1:]) {
 			bad = append(bad, key)

@@ -5,10 +5,10 @@ This is the shared plan for two forks that are built together:
 - **Headscale:** `B00M3000/headscale`, upstream `juanfont/headscale` (this repository)
 - **Headplane:** `B00M3000/headplane`, upstream `tale/headplane`
 
-Last updated 2027-01-02. In Headplane, H1 to H4 are built and merged. In Headscale, **only
-a throwaway prototype of Services exists** (S0, below); nothing of it is on `main`. Beyond
-what S0 tested, the Headscale plan comes from reading source and documentation: treat such
-a claim as "read in the source", and test it before you rely on it.
+Last updated 2027-01-02. In Headplane, H1 to H4 are built and merged. In Headscale, S0 was a
+throwaway prototype (below) and S1 is built; **no Service works yet**. Beyond what S0 and S1
+tested, the Headscale plan comes from reading source and documentation: treat such a claim
+as "read in the source", and test it before you rely on it.
 
 ## The goal
 
@@ -20,8 +20,8 @@ a claim as "read in the source", and test it before you rely on it.
 
 ## Files
 
-- [services.md](services.md): Services in Headscale, the domain move, and what to do when
-  upstream ships its own version.
+- [services.md](services.md): Services in Headscale, how to move a tailnet to another
+  domain, and what to do when upstream ships its own version.
 - [public-sites-later.md](public-sites-later.md): parked. Do not build it.
 - `.agents/plans/connectors.md` in the Headplane fork: the dashboard, steps H1 to H6.
 
@@ -30,7 +30,9 @@ a claim as "read in the source", and test it before you rely on it.
 - Keep the embedded DNS server that answers certificate challenges.
 - If upstream ships its own Services, either run both or switch the backend to upstream's
   without users noticing.
-- The tailnet moves to its own domain before Services go live.
+- S1 to S8 are approved (2027-01-02), one step at a time.
+- The tailnet already uses a domain the owner owns, and HTTPS works there. So there is no
+  domain move to wait for. Do not write the domain down here.
 - Public sites (Funnel, or `cloudflared` connectors) are out of the plan for now.
 
 ## Status
@@ -51,12 +53,12 @@ Headplane, usable on its own:
 Headscale:
 
 - [x] S0. Throwaway prototype. All four checks passed, see "Result of S0" below.
-- [ ] S1. Ask machines for their service list
+- [x] S1. Ask machines for their service list. Setting: `services.enabled`. What it taught is
+      in [services.md](services.md), marked "S1:".
 - [ ] S2. Storage, IPs and names
 - [ ] S3. Policy
 - [ ] S4. One host, over HTTP and TCP
 - [ ] S5. API and CLI
-- [ ] Domain move (the owner does this on their server)
 - [ ] S6. Certificates
 - [ ] S7. Failover and draining
 - [ ] S8. Services page in Headplane
@@ -65,11 +67,12 @@ Headscale:
 
 1. H1, H2, H3, H4.
 2. Beside those: S0, then S1 to S5, while H5 and H6 continue.
-3. Domain move, then S6, S7, S8.
+3. S6, S7, S8.
 
-**Next up:** the owner decides on S1. Approved so far: H1 to H4 and S0, all done. **No other
-step is approved**, so ask before starting one. Once they approve a step, pushing a branch
-and opening a pull request in the fork is part of it. Merging is not.
+**Next up:** S2. S1 to S8 are approved, one step at a time. **H5 and H6 are not**, so ask
+before starting them. Pushing a branch and opening a pull request in the fork is part of an
+approved step. The Coordinator merges the pull request once it is reviewed and its checks
+pass.
 
 ## Result of S0
 
@@ -99,13 +102,12 @@ What it changes for the next steps is in [services.md](services.md), marked "S0:
 - Going back to upstream means removing two blocks from `config.yaml`, and it turns off
   machine certificates too.
 
-S0 did not test: fetching lists from machines, policies with `autogroup:self` or `via`, hosts
-that are also subnet routers, app capabilities, several hosts, draining, PostgreSQL, a public
-certificate authority, or older clients.
+S0 did not test: fetching lists from machines (S1 does), policies with `autogroup:self` or
+`via`, hosts that are also subnet routers, app capabilities, several hosts, draining,
+PostgreSQL, a public certificate authority, or older clients.
 
 ## Questions still open for the owner
 
-- Which domain will the tailnet use? This blocks only the domain move and what follows it.
 - Which upstream version should a Headplane fork release be based on? See H1.
 - Should Headplane keep supporting Headscale 0.29? The recommendation is yes, until the
   owner says their server runs 0.30.
@@ -114,8 +116,9 @@ certificate authority, or older clients.
 
 - Read `AGENTS.md` in the repository you are changing. It overrides this file.
 - Each step is its own pull request with tests.
-- **Ask the owner before** merging, pushing a tag, publishing an image, turning workflows
-  on or off, or changing anything on a live server.
+- The Coordinator merges a pull request once it is reviewed and its checks pass.
+- **Ask the owner before** making a release, pushing a tag, publishing an image, turning
+  workflows on or off, or changing anything on a live server.
 - Merging publishes nothing, as long as `docs-deploy.yml` and `container-main.yml` stay
   turned off (`gh workflow list --all --repo B00M3000/headscale`).
 - In this repository, a tag `vX.Y.Z-fork.N` publishes an image to
