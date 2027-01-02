@@ -465,7 +465,7 @@ func TestServicesRealClient(t *testing.T) {
 		t.Helper()
 
 		_, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{
-			Prefs:                ipn.Prefs{AdvertiseServices: services},
+			AdvertiseServices:    services,
 			AdvertiseServicesSet: true,
 		})
 		require.NoError(t, err)
