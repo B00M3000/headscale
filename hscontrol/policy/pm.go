@@ -43,6 +43,9 @@ type PolicyManager interface {
 	// adjacency may have changed. Both are false when the list is unchanged.
 	SetUsers(users []types.User) (policyChanged, peerMapChanged bool, err error)
 	SetNodes(nodes views.Slice[types.NodeView]) (bool, error)
+	// SetServices replaces the Services that exist, and reports whether the
+	// compiled policy changed; see [policyv2.PolicyManager.SetServices].
+	SetServices(services policyv2.Services) (bool, error)
 	// NodesGeneration counts SetNodes calls that reported a change; see
 	// [policyv2.PolicyManager.NodesGeneration].
 	NodesGeneration() uint64
@@ -78,6 +81,10 @@ type PolicyManager interface {
 
 	// NodeCanApproveRoute reports whether the given node can approve the given route.
 	NodeCanApproveRoute(node types.NodeView, route netip.Prefix) bool
+
+	// NodeCanHostService reports whether autoApprovers.services lets the
+	// given node, which must be tagged, host the given Service.
+	NodeCanHostService(node types.NodeView, name tailcfg.ServiceName) bool
 
 	// NodeNeedsPeerRecompute reports whether peers must recompute their
 	// netmap when the node's online state changes. True for subnet
@@ -142,13 +149,14 @@ func NewPolicyManager(
 	pol []byte,
 	users []types.User,
 	nodes views.Slice[types.NodeView],
+	opts ...policyv2.Option,
 ) (PolicyManager, error) {
 	var (
 		polMan PolicyManager
 		err    error
 	)
 
-	polMan, err = policyv2.NewPolicyManager(pol, users, nodes)
+	polMan, err = policyv2.NewPolicyManager(pol, users, nodes, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -172,8 +180,9 @@ func PreparePolicy(
 	pol []byte,
 	users []types.User,
 	nodes views.Slice[types.NodeView],
+	opts ...policyv2.Option,
 ) (*policyv2.PreparedPolicy, error) {
-	return policyv2.PreparePolicy(pol, users, nodes)
+	return policyv2.PreparePolicy(pol, users, nodes, opts...)
 }
 
 // PolicyManagersForTest returns all available [PolicyManager] implementations to

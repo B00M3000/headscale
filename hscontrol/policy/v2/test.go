@@ -552,6 +552,8 @@ func resolveTestSource(
 		unknown = true
 	case *AutoGroup:
 		unknown = a.Is(AutoGroupTagged) || a.Is(AutoGroupMember)
+	case *Service:
+		return nil, ErrServiceNotAllowed
 	}
 
 	if unknown {
@@ -606,6 +608,10 @@ func evalReachability(
 	dstAddrs, err := awp.Resolve(pol, users, nodes)
 	if err != nil {
 		return false, fmt.Errorf("resolving destination: %w", err)
+	}
+
+	if _, ok := awp.Alias.(*Service); ok && dstAddrs.Empty() {
+		return false, fmt.Errorf("%w: %q", errTestServiceUnknown, dst)
 	}
 
 	if dstAddrs == nil || dstAddrs.Empty() {
@@ -896,16 +902,18 @@ func CheckPolicy(b []byte) error {
 	}
 
 	var (
-		users types.Users
-		nodes types.Nodes
+		users    types.Users
+		nodes    types.Nodes
+		services Services
 	)
 
 	// Empty input parses to no policy, which ValidatePolicy refuses.
 	if pol != nil {
 		users, nodes = standIns(pol)
+		services = standInServices(pol, nodes)
 	}
 
-	return ValidatePolicy(b, users, nodes.ViewSlice())
+	return ValidatePolicy(b, users, nodes.ViewSlice(), WithServices(services))
 }
 
 // ValidatePolicy reports whether a policy write of b would be accepted
@@ -915,8 +923,9 @@ func ValidatePolicy(
 	b []byte,
 	users types.Users,
 	nodes views.Slice[types.NodeView],
+	opts ...Option,
 ) error {
-	_, err := PreparePolicy(b, users, nodes)
+	_, err := PreparePolicy(b, users, nodes, opts...)
 
 	return err
 }
@@ -926,36 +935,22 @@ func ValidatePolicy(
 // `user:*@domain` in that domain, and a node for every tag pol declares.
 // Without a tailnet, every user pol names is taken to exist, an IP address
 // or host matches no stand-in, no user has two nodes, no node has two tags,
-// and `alice@` and `alice@example.com` are two users. The stand-ins skip
+// and `alice@` and `alice@example.com` are two users. Every Service pol names
+// exists too, see [standInServices]. The stand-ins skip
 // every address inside a prefix pol names, so a rule written with an IP
 // never reaches one by accident.
 func standIns(pol *Policy) (types.Users, types.Nodes) {
 	names := make(map[string]bool)
 
-	var free4, free6 netipx.IPSetBuilder
-
-	free4.AddPrefix(standInPrefix4)
-	free4.Remove(standInPrefix4.Addr())
-	free6.AddPrefix(standInPrefix6)
-	free6.Remove(standInPrefix6.Addr())
-
-	add := func(v any) {
-		switch a := v.(type) {
-		case *Username:
+	pol.walkNames(func(v any) {
+		if a, ok := v.(*Username); ok {
 			// The user: prefix is dropped: user:*@domain becomes a user
 			// named and mailed *@domain, user:alice@ the user alice.
 			names[strings.TrimSuffix(strings.TrimPrefix(string(*a), "user:"), "@")] = true
-		case *Prefix:
-			p := netip.Prefix(*a)
-			if p.Bits() > standInPrefix4.Bits() && p.Addr().Is4() ||
-				p.Bits() > standInPrefix6.Bits() && p.Addr().Is6() {
-				free4.RemovePrefix(p)
-				free6.RemovePrefix(p)
-			}
 		}
-	}
+	})
 
-	pol.walkNames(add)
+	free4, free6 := freeStandIns(pol)
 
 	// The builders hold only valid prefixes, so they cannot fail.
 	set4, _ := free4.IPSet()
@@ -1002,6 +997,33 @@ func standIns(pol *Policy) (types.Users, types.Nodes) {
 	}
 
 	return users, nodes
+}
+
+// freeStandIns returns the IPv4 and IPv6 addresses stand-ins may have: those
+// inside no prefix pol names.
+func freeStandIns(pol *Policy) (*netipx.IPSetBuilder, *netipx.IPSetBuilder) {
+	var free4, free6 netipx.IPSetBuilder
+
+	free4.AddPrefix(standInPrefix4)
+	free4.Remove(standInPrefix4.Addr())
+	free6.AddPrefix(standInPrefix6)
+	free6.Remove(standInPrefix6.Addr())
+
+	pol.walkNames(func(v any) {
+		a, ok := v.(*Prefix)
+		if !ok {
+			return
+		}
+
+		p := netip.Prefix(*a)
+		if p.Bits() > standInPrefix4.Bits() && p.Addr().Is4() ||
+			p.Bits() > standInPrefix6.Bits() && p.Addr().Is6() {
+			free4.RemovePrefix(p)
+			free6.RemovePrefix(p)
+		}
+	})
+
+	return &free4, &free6
 }
 
 // standInAddrs returns a function yielding the addresses of set in order,
@@ -1060,6 +1082,12 @@ func (pol *Policy) walkNames(fn func(any)) {
 
 	for _, a := range pol.AutoApprovers.ExitNode {
 		fn(a)
+	}
+
+	for _, approvers := range pol.AutoApprovers.Services {
+		for _, a := range approvers {
+			fn(a)
+		}
 	}
 
 	for _, acl := range pol.ACLs {
@@ -1132,6 +1160,8 @@ func sourceSentence(src string, err error) string {
 		return fmt.Sprintf("the source %q matches more than one user", src)
 	case errors.Is(err, errTestSourceUnknown):
 		return fmt.Sprintf("the source %q names no user or host", src)
+	case errors.Is(err, ErrServiceNotAllowed):
+		return fmt.Sprintf("the source %q is refused: %v", src, err)
 	}
 
 	inner := errors.Unwrap(err)

@@ -682,6 +682,8 @@ func (pol *Policy) compileOtherDests(
 ) []tailcfg.FilterRule {
 	var rules []tailcfg.FilterRule
 
+	otherDests = pol.withoutMissingServices(otherDests)
+
 	// Reuse resolutions while keeping the port encoder's partial-error handling
 	// and logging. Wildcards must retain their special port and companion rules.
 	if len(grant.InternetProtocols) > 1 ||

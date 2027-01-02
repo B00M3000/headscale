@@ -1391,6 +1391,8 @@ func parseAlias(vs string) (Alias, error) {
 		return new(Tag(vs)), nil
 	case isAutoGroup(vs):
 		return new(AutoGroup(vs)), nil
+	case isService(vs):
+		return parseService(vs)
 	}
 
 	if isHost(vs) {
@@ -1865,12 +1867,13 @@ func (to TagOwners) Contains(tagOwner *Tag) error {
 type AutoApproverPolicy struct {
 	Routes   map[netip.Prefix]AutoApprovers `json:"routes,omitempty"`
 	ExitNode AutoApprovers                  `json:"exitNode,omitempty"`
+	Services ServiceApprovers               `json:"services,omitempty"`
 }
 
 // MarshalJSON marshals the AutoApproverPolicy to JSON.
 func (ap AutoApproverPolicy) MarshalJSON() ([]byte, error) {
 	// Marshal empty policies as empty object
-	if ap.Routes == nil && ap.ExitNode == nil {
+	if ap.Routes == nil && ap.ExitNode == nil && ap.Services == nil {
 		return []byte("{}"), nil
 	}
 
@@ -2400,6 +2403,9 @@ type Policy struct {
 	// nodesByTag is set only on the copy [Policy.withNodesByTag] makes for
 	// one compile, and indexes the nodes that compile resolves against.
 	nodesByTag map[string][]types.NodeView
+
+	// services is set only on the copy [Policy.withServices] makes.
+	services Services
 }
 
 // withNodesByTag returns a copy of pol to resolve against nodes, and only
@@ -2796,6 +2802,9 @@ func validateViaDestinations(hosts Hosts, destinations Aliases) error {
 				return ErrGrantViaNonIPDst
 			}
 
+			continue
+		case *Service:
+			// Refused by [Policy.validateServices].
 			continue
 		default:
 			return ErrGrantViaNonIPDst
@@ -3312,6 +3321,8 @@ func (p *Policy) validate() error {
 				if err != nil {
 					errs = append(errs, err)
 				}
+			case *Service:
+				// Refused by [Policy.validateServices].
 			case *Username, *Prefix, Asterix:
 				// User / prefix / wildcard targets are accepted at
 				// parse time and resolved at compile time (where a
@@ -3438,6 +3449,7 @@ func (p *Policy) validate() error {
 		}
 	}
 
+	errs = append(errs, p.validateServices()...)
 	errs = append(errs, validateDERPMap(p.DERPMap)...)
 
 	if err := validateTests(p, p.Tests); err != nil { //nolint:noinlineerr
@@ -3844,6 +3856,10 @@ func unmarshalPolicy(b []byte) (*Policy, error) {
 				"parsing policy from bytes: %w",
 				duplicatePlaced(b, err, ptr, off),
 			)
+		}
+
+		if svcErr := misplacedService(b); svcErr != nil {
+			return nil, svcErr
 		}
 
 		if serr, ok := errors.AsType[*json.SemanticError](err); ok {

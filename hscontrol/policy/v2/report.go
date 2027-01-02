@@ -343,6 +343,7 @@ var (
 		"ssh/*/dst/*",
 		"autoApprovers/routes/*/*",
 		"autoApprovers/exitNode/*",
+		"autoApprovers/services/*/*",
 	)
 	groupRefs = append(
 		slices.Clone(hostRefs),
@@ -350,6 +351,7 @@ var (
 		"tagOwners/*/*",
 		"autoApprovers/routes/*/*",
 		"autoApprovers/exitNode/*",
+		"autoApprovers/services/*/*",
 	)
 	userRefs = append(slices.Clone(tagRefs), "tagOwners/*/*", "groups/*/*")
 )
