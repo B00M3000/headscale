@@ -50,12 +50,18 @@ func TestOpenServicesDBRefusesAFile(t *testing.T) {
 		cfg.Services.Enabled = true
 
 		d, err := OpenServicesDB(&cfg, main)
-		require.NoError(t, err)
+		require.NoError(
+			t,
+			err,
+		)
 		require.NoError(
 			t,
 			d.db.Exec("INSERT INTO migrations (id) VALUES ('209901010000-later')").Error,
 		)
-		require.NoError(t, d.Close())
+		require.NoError(
+			t,
+			d.Close(),
+		)
 
 		require.ErrorIs(t, open(t, main, ""), gormigrate.ErrUnknownPastMigration)
 	})

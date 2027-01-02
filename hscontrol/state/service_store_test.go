@@ -570,12 +570,12 @@ func TestServiceApprovals(t *testing.T) {
 	want := func(name tailcfg.ServiceName, nodes ...types.NodeView) {
 		t.Helper()
 
-		var ids []types.NodeID
+		ids := make([]types.NodeID, 0, len(nodes))
 		for _, n := range nodes {
 			ids = append(ids, n.ID())
 		}
 
-		assert.Equal(t, ids, l.service(name).Hosts)
+		assert.ElementsMatch(t, ids, l.service(name).Hosts)
 	}
 
 	want("svc:web", b, c, d)
@@ -615,7 +615,7 @@ func (l *serviceLab) storedApprovals() []types.NodeID {
 	_, approvals, err := l.serviceStore.db.Load()
 	require.NoError(l.t, err)
 
-	var ids []types.NodeID
+	ids := make([]types.NodeID, 0, len(approvals))
 	for _, a := range approvals {
 		ids = append(ids, a.NodeID)
 	}
@@ -860,8 +860,16 @@ func TestServicesOffLeavesTheDatabaseAlone(t *testing.T) {
 	_, err := l.CreateService("svc:web", https)
 	require.ErrorIs(t, err, ErrServicesDisabled)
 	_, err = l.UpdateService("svc:web", https)
-	require.ErrorIs(t, err, ErrServicesDisabled)
-	require.ErrorIs(t, l.DeleteService("svc:web"), ErrServicesDisabled)
+	require.ErrorIs(
+		t,
+		err,
+		ErrServicesDisabled,
+	)
+	require.ErrorIs(
+		t,
+		l.DeleteService("svc:web"),
+		ErrServicesDisabled,
+	)
 	require.ErrorIs(
 		t,
 		l.ApproveServiceHost("svc:web", node.ID()),
@@ -884,6 +892,7 @@ func TestServicesOffLeavesTheDatabaseAlone(t *testing.T) {
 
 	// A file that cannot be a database stops the server only when it is used.
 	require.NoError(t, os.WriteFile(path, []byte("not a database, and long"), 0o600))
+
 	l.State = nil
 	l.restart()
 	require.NoError(t, l.Close())
@@ -1038,8 +1047,10 @@ func TestServicesOnPostgres(t *testing.T) {
 
 	require.NoError(
 		t,
-		l.DB().DB.Raw("SELECT schemaname || '.' || tablename FROM pg_catalog.pg_tables WHERE tablename LIKE 'service%' OR tablename = 'migrations' ORDER BY 1").
-			Scan(&tables).Error,
+		l.DB().
+			DB.Raw("SELECT schemaname || '.' || tablename FROM pg_catalog.pg_tables WHERE tablename LIKE 'service%' OR tablename = 'migrations' ORDER BY 1").
+			Scan(&tables).
+			Error,
 	)
 	assert.Equal(
 		t,

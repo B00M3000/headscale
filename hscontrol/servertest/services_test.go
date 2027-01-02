@@ -494,3 +494,33 @@ func TestServicesRealClient(t *testing.T) {
 	_, ok = srv.State().NodeServices(id)
 	require.False(t, ok)
 }
+
+// TestServiceKeepsItsNameAndAddresses lets real clients join while a Service
+// has the name one of them asks for and the addresses next in line.
+func TestServiceKeepsItsNameAndAddresses(t *testing.T) {
+	srv := servertest.NewServer(
+		t,
+		servertest.WithServices(),
+		servertest.WithMagicDNS("ts.example.com"),
+	)
+	user := srv.CreateUser(t, "user")
+
+	svc, err := srv.State().CreateService("svc:web", nil)
+	require.NoError(t, err)
+	require.Len(t, svc.IPs(), 2)
+
+	for _, tt := range []struct{ hostname, want string }{
+		{"web", "web-1.ts.example.com."},
+		{"Web", "web-2.ts.example.com."},
+		{"laptop", "laptop.ts.example.com."},
+	} {
+		c := servertest.NewClient(t, srv, tt.hostname, servertest.WithUser(user))
+		self := c.Netmap().SelfNode
+
+		assert.Equal(t, tt.want, self.Name())
+
+		for _, p := range self.Addresses().All() {
+			assert.NotContains(t, svc.IPs(), p.Addr())
+		}
+	}
+}

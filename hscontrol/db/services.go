@@ -247,7 +247,9 @@ func (d *ServicesDB) Update(services ...*types.Service) error {
 	return d.tx(func(tx *gorm.DB) error {
 		for _, svc := range services {
 			// Select: an address can become nil.
-			res := tx.Model(svc).Select("ipv4", "ipv6", "ports", "updated_at").Updates(svc)
+			res := tx.Model(svc).
+				Select("ipv4", "ipv6", "ports", "updated_at").
+				Updates(svc)
 			if res.Error != nil {
 				return res.Error
 			}

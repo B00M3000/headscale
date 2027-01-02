@@ -4,8 +4,9 @@ Read [README.md](README.md) first for the order, the status and the working rule
 
 Code references are to this repository at `ecb3f7a0b`. Tailscale client references (`ts:`)
 are to `tailscale/tailscale` at `b3c6c8175` (1.107.0). Search for the symbol if a file has
-moved. Everything here was read, not run, except what is marked "S0:" or "S1:". S0 was run in
-the prototype, see "Result of S0" in [README.md](README.md). S1 is on `main`, with tests.
+moved. Everything here was read, not run, except what is marked "S0:", "S1:" or "S2:". S0 was
+run in the prototype, see "Result of S0" in [README.md](README.md). S1 and S2 are built, with
+tests.
 
 ## What a Service is
 
@@ -37,14 +38,17 @@ S0: both halves are true. Upstream `v0.30.0-beta.1` refused a database with one 
 ("invalid schema"), and opened the one the prototype had used with `services.sqlite` beside it.
 "The fork's lines" are two blocks, and upstream refuses to start while either is there:
 
-- the settings of Services ("unknown configuration key")
+- the settings of Services ("unknown configuration key"). S2: upstream's binary opened a
+  database that this branch had used with Services on, and the schema was the same after.
 - `dns.challenge.provider` with `name: embedded` ("unknown DNS provider"). Without another
   provider, `dns.certificates` has to go as well, so **going back also ends HTTPS certificates
   for machines**.
 
 Rules for the second file:
 
-- On PostgreSQL, put the tables in their own schema.
+- On PostgreSQL, put the tables in their own schema. S2: they share the main database's
+  connections. The database user needs the right to create a schema, or an admin creates
+  `headscale_services` for it.
 - Foreign keys cannot cross the two files. Delete a host's rows when its node is deleted,
   and drop rows for unknown nodes at startup.
 - Store the machine key beside the node ID in every approval. Restoring an old backup of
@@ -198,14 +202,57 @@ What to know for the next steps:
 
 ### S2. Storage, IPs and names
 
-- The new file, its own migrations, and create, read, update and delete.
-- `IPAllocator.Next` (`hscontrol/db/ip.go`) can hand out the VIP pair, but `NewIPAllocator`
-  loads used addresses only from nodes. Load the VIPs too, or **a restart can give a
-  Service's IP to a new machine**.
-- `reservedLabel` (`hscontrol/state/state.go`) and the collision check in `CertDomain`
-  (`hscontrol/types/node.go`) see only the extra records from the configuration. Both must
-  also see Services. Refuse a Service whose name a machine already has, inside the same
-  `NodeStore` write, so two requests cannot take one name.
+Done. The code is in `hscontrol/state/service_store.go` and `hscontrol/db/services.go`. The
+file is `services.sqlite` beside the main database, or `services.sqlite_path`. On PostgreSQL it
+is the schema `headscale_services`.
+
+How it works:
+
+- `State` has `CreateService`, `GetService`, `ListServices`, `UpdateService` (ports only),
+  `DeleteService`, `ApproveServiceHost` and `WithdrawServiceHost`. Nothing calls them yet.
+  Reads come from memory.
+- A name is reserved inside the `NodeStore`'s writer goroutine (`NodeStore.inWriter`), and
+  addresses come from the machines' allocator. Those are the two places where machines get
+  theirs, so two requests cannot take one.
+- A Service cannot take the name of a machine or an extra DNS record. A machine cannot be
+  renamed to a Service's name, and one that joins with it gets a suffix.
+
+When something else has what a Service had:
+
+- S2: a machine that joined while Services were off **keeps** the address and the name.
+  - The Service gets another address at the next start with Services on, which is logged.
+    Without a free address the server still starts, and the Service has none until a later
+    start finds one.
+  - The Service is without its name for as long as the machine has it, which is logged too. It
+    has the name back once the machine is renamed or deleted, without a restart. An extra DNS
+    record that is added later does the same.
+- S2: a change of the configured ranges changes no address a Service has, as for machines. A
+  Service gets an address of a family that is added, at the next start. It keeps the one of a
+  family that is removed, so that nobody else has it when the family comes back.
+- S2: `BackfillNodeIPs` uses the same allocator and never touches a Service.
+
+What to know for the next steps:
+
+- S2: **check `Service.NameHolder` before you send a Service or allow its certificate** (S4,
+  S6). When it is not empty, the name leads to something else.
+- S2: a Service can have one address or none, and one of a family that is no longer configured.
+  S4 has to handle each.
+- S2: `Service.Hosts` leaves out machines that are gone and those whose machine key is not the
+  approved one. It says nothing about tags, expiry or the device approval. S4 and S6 have to
+  check those.
+- S2: a machine that has a Service's name gets no certificate (`CertDomain`), because an
+  admin gave the name to the Service. Deleting that Service allows it again, but does not tell
+  the machine. S5 can queue a self refresh there.
+- S2: no function returns a `change.Change` yet. S4 has to add that to the writes.
+- S2: an approval does not store whether it was automatic. S3 and S5 need that for
+  `approved:auto`, so add a column in a new migration.
+- S2: the API shape also has a comment, tags and annotations, which are not stored. Ports are
+  checked for form only, so S5 has to refuse what is not TCP.
+- S2: a Service cannot be renamed, and Tailscale's Go client has no call for it either.
+- S2: a new machine is stored under the name it asked for before the name gets its suffix. A
+  crash between the two leaves the Service without its name at the next start. It is logged,
+  and renaming the machine fixes it.
+- S2: back up both files together. One server at a time can use a `services.sqlite`.
 
 ### S3. Policy
 
