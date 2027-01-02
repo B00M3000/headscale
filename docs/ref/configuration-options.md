@@ -3475,6 +3475,7 @@ Support for Tailscale Services, `tailscale serve --service`. It is not finished.
     ```yaml
     services:
       enabled: false
+      sqlite_path: ""
     ```
 
 ### `services.enabled` { #services.enabled data-toc-label="enabled" }
@@ -3483,7 +3484,7 @@ Support for Tailscale Services, `tailscale serve --service`. It is not finished.
 - **Default:** `false`
 - **Env:** `HEADSCALE_SERVICES_ENABLED`
 
-Makes headscale ask each node which Services it offers, when it connects and when they change. Nothing uses the answers yet, so leave it off.
+Makes headscale ask each node which Services it offers, when it connects and when they change, and open the database Services are stored in. Nothing uses either yet, so leave it off.
 
 === "YAML"
 
@@ -3502,6 +3503,33 @@ Makes headscale ask each node which Services it offers, when it connects and whe
 
     ```nix
     services.headscale.settings.services.enabled = true;
+    ```
+
+### `services.sqlite_path` { #services.sqlite_path data-toc-label="sqlite_path" }
+
+- **Type:** [string](#type-string)
+- **Default:** `""`
+- **Env:** `HEADSCALE_SERVICES_SQLITE_PATH`
+
+The file Services are stored in when [`database.type`](#database.type) is `sqlite`, relative to the configuration file. Empty uses the file services.sqlite beside [`database.sqlite.path`](#database.sqlite.path). Back up both files together. PostgreSQL keeps Services in the schema headscale_services of its database instead.
+
+=== "YAML"
+
+    ```yaml
+    services:
+      sqlite_path: /opt/headscale/services.sqlite
+    ```
+
+=== "Environment"
+
+    ```shell
+    export HEADSCALE_SERVICES_SQLITE_PATH=/opt/headscale/services.sqlite
+    ```
+
+=== "NixOS"
+
+    ```nix
+    services.headscale.settings.services.sqlite_path = "/opt/headscale/services.sqlite";
     ```
 
 ## `tuning` { #tuning data-toc-label="tuning" }

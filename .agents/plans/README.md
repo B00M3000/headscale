@@ -6,8 +6,8 @@ This is the shared plan for two forks that are built together:
 - **Headplane:** `B00M3000/headplane`, upstream `tale/headplane`
 
 Last updated 2027-01-02. In Headplane, H1 to H4 are built and merged. In Headscale, S0 was a
-throwaway prototype (below) and S1 is built; **no Service works yet**. Beyond what S0 and S1
-tested, the Headscale plan comes from reading source and documentation: treat such a claim
+throwaway prototype (below) and S1 and S2 are built; **no Service works yet**. Beyond what
+S0 to S2 tested, the Headscale plan comes from reading source and documentation: treat such a claim
 as "read in the source", and test it before you rely on it.
 
 ## The goal
@@ -55,7 +55,8 @@ Headscale:
 - [x] S0. Throwaway prototype. All four checks passed, see "Result of S0" below.
 - [x] S1. Ask machines for their service list. Setting: `services.enabled`. What it taught is
       in [services.md](services.md), marked "S1:".
-- [ ] S2. Storage, IPs and names
+- [x] S2. Storage, IPs and names. Setting: `services.sqlite_path`, optional. What it taught is
+      in [services.md](services.md), marked "S2:".
 - [ ] S3. Policy
 - [ ] S4. One host, over HTTP and TCP
 - [ ] S5. API and CLI
@@ -69,7 +70,7 @@ Headscale:
 2. Beside those: S0, then S1 to S5, while H5 and H6 continue.
 3. S6, S7, S8.
 
-**Next up:** S2. S1 to S8 are approved, one step at a time. **H5 and H6 are not**, so ask
+**Next up:** S3. S1 to S8 are approved, one step at a time. **H5 and H6 are not**, so ask
 before starting them. Pushing a branch and opening a pull request in the fork is part of an
 approved step. The Coordinator merges the pull request once it is reviewed and its checks
 pass.

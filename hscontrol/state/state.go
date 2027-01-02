@@ -237,6 +237,10 @@ type State struct {
 	// services.enabled is set.
 	services *serviceLists
 
+	// serviceStore is the Tailscale Services that are defined, nil unless
+	// services.enabled is set.
+	serviceStore *serviceStore
+
 	// subsystem keeping state
 	// db provides persistent storage and database operations
 	db *hsdb.HSDatabase
@@ -607,6 +611,18 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		return nil, fmt.Errorf("checking node addresses: %w", err)
 	}
 
+	// Before anything allocates: it reserves the addresses of Services.
+	serviceStore, err := openServiceStore(cfg, db, ipAlloc, nodes)
+	if err != nil {
+		return nil, fmt.Errorf("loading services: %w", err)
+	}
+
+	defer func() {
+		if err != nil {
+			_ = serviceStore.close()
+		}
+	}()
+
 	users, err := db.ListUsers(nil)
 	if err != nil {
 		return nil, fmt.Errorf("loading users: %w", err)
@@ -670,13 +686,18 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		defaults.NodeStoreBatchTimeout,
 	)
 
-	nodeStore := NewNodeStore(nodes, policyPeersFunc(polMan), batchSize, batchTimeout)
+	nodeStore := newNodeStore(
+		nodes,
+		policyPeersFunc(polMan),
+		batchSize,
+		batchTimeout,
+		func(label string) bool {
+			return isExtraRecord(cfg, label) || serviceStore.reserves(label)
+		},
+	)
 	polMan.SetRouterSession(nodeStore.RouterSession)
-	nodeStore.reservedLabel = func(label string) bool {
-		return cfg.DNSConfig.BaseDomain != "" &&
-			cfg.HasExtraRecord(label+"."+cfg.DNSConfig.BaseDomain)
-	}
 	nodeStore.Start()
+	serviceStore.useNodes(nodeStore)
 
 	s := &State{
 		cfg: cfg,
@@ -689,6 +710,7 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		nodeStore:           nodeStore,
 		pings:               newPingTracker(),
 		services:            newServiceLists(cfg.Services, nodeStore.servicesHash),
+		serviceStore:        serviceStore,
 
 		sshCheckAuth:  make(map[sshCheckPair]sshCheckAuthRecord),
 		publishing:    make(map[types.NodeID]UpdateNodeFunc),
@@ -781,7 +803,7 @@ func (s *State) Close() error {
 	s.authCache.Purge()
 	s.authCache.Close()
 
-	err := s.db.Close()
+	err := errors.Join(s.serviceStore.close(), s.db.Close())
 	if err != nil {
 		return fmt.Errorf("closing database: %w", err)
 	}
@@ -1157,7 +1179,7 @@ func (s *State) forgetDeletedUser(del *UserDeletion) []change.Change {
 	}
 
 	peers := s.nodeStore.DeleteNodes(removed, updates)
-	s.services.forget(removed...)
+	s.forgetServiceNodes(removed...)
 
 	for _, n := range del.Nodes {
 		s.ipAlloc.FreeIPs(n.IPs())
@@ -1683,7 +1705,7 @@ func (s *State) DeleteNode(node types.NodeView) ([]change.Change, error) {
 	// write: a persist that still finds the node updates no row, and holding
 	// it would give every concurrent delete a NodeStore batch of its own.
 	peers := s.nodeStore.DeleteNode(node.ID())
-	s.services.forget(node.ID())
+	s.forgetServiceNodes(node.ID())
 
 	s.ipAlloc.FreeIPs(node.IPs())
 
@@ -2433,7 +2455,7 @@ func (s *State) deleteClaimed(
 	peers := s.nodeStore.DeleteNode(nodeID)
 	removed = true
 
-	s.services.forget(nodeID)
+	s.forgetServiceNodes(nodeID)
 
 	s.ipAlloc.FreeIPs(node.IPs())
 
@@ -2763,7 +2785,7 @@ func (s *State) WarnNodesHoldingExtraRecords() []types.NodeID {
 	var ids []types.NodeID
 
 	for _, n := range s.nodeStore.ListNodes().All() {
-		if !s.nodeStore.reservedLabel(n.GivenName()) {
+		if !isExtraRecord(s.cfg, n.GivenName()) {
 			continue
 		}
 
@@ -2773,6 +2795,8 @@ func (s *State) WarnNodesHoldingExtraRecords() []types.NodeID {
 			Str("record", n.GivenName()+"."+s.cfg.DNSConfig.BaseDomain).
 			Msg("node keeps a name that is also an extra DNS record")
 	}
+
+	s.serviceStore.warnLostNames()
 
 	return ids
 }

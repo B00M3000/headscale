@@ -147,6 +147,7 @@ func TestConfigFields(t *testing.T) {
 		"api.rate_limit.requests",
 		"api.rate_limit.window",
 		"services.enabled",
+		"services.sqlite_path",
 		"tuning.batch_change_delay",
 		"tuning.node_mapsession_buffered_chan_size",
 		"tuning.batcher_workers",
