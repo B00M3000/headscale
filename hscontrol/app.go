@@ -376,6 +376,14 @@ func (h *Headscale) Change(cs ...change.Change) {
 		}
 	}
 
+	// S0: who sees the Service's name, and who may get its certificate, follow the
+	// policy and the host's tags, and neither resends DNS. The real thing should
+	// queue a self refresh for the nodes concerned, see State.DrainSelfRefreshes.
+	if h.cfg.Services.Enabled &&
+		slices.ContainsFunc(cs, func(c change.Change) bool { return c.IncludePolicy }) {
+		cs = append(slices.Clone(cs), change.ExtraRecords())
+	}
+
 	h.mapBatcher.AddWork(slices.Concat(cs, h.state.DrainSelfRefreshes())...)
 }
 

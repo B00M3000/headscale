@@ -30,7 +30,6 @@ import (
 	hsdns "github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/servertest"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/juanfont/headscale/hscontrol/types/change"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -277,8 +276,6 @@ func (env *s0Env) setPolicy(t *testing.T, policy string) {
 		changes, err := env.srv.State().ReloadPolicy()
 		require.NoError(t, err)
 		env.srv.App.Change(changes...)
-		// A policy change does not send DNS; the Service's name depends on it.
-		env.srv.App.Change(change.ExtraRecords())
 	}
 }
 
