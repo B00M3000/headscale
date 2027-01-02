@@ -37,6 +37,8 @@ const (
 var (
 	// ErrC2NBadAnswer is a c2n answer that is not a 200 or cannot be read.
 	ErrC2NBadAnswer = errors.New("node answered the c2n request with an error")
+	// ErrC2NNoAnswer is a c2n request that the node did not answer in time.
+	ErrC2NNoAnswer = errors.New("node did not answer the c2n request in time")
 	// ErrShuttingDown is a c2n request that the server's shutdown ended.
 	ErrShuttingDown = errors.New("server is shutting down")
 )
@@ -121,7 +123,11 @@ func (s *State) requestClientUpdate(
 		return &ClientUpdateRefusedError{Reason: UpdateNotConnected}
 	}
 
-	raw, req, err := s.sendC2N(ctx, nodeID, "/update", send)
+	raw, req, err := s.sendC2N(ctx, nodeID, http.MethodPost, "/update", send)
+	if errors.Is(err, ErrC2NNoAnswer) {
+		return &ClientUpdateRefusedError{Reason: UpdateAnswerNotInTime}
+	}
+
 	if err != nil {
 		return err
 	}
@@ -202,17 +208,18 @@ func refusedBadAnswer(err error) error {
 	return &ClientUpdateRefusedError{Reason: UpdateRefusedByClient, Err: err}
 }
 
-// sendC2N sends a POST to path on the node's c2n handler, carried in a
-// [tailcfg.PingRequest], and waits for the node's raw HTTP response.
+// sendC2N sends a request without a body to path on the node's c2n handler,
+// carried in a [tailcfg.PingRequest], and waits for the node's raw HTTP
+// response. A node that does not answer is [ErrC2NNoAnswer].
 func (s *State) sendC2N(
 	ctx context.Context,
 	nodeID types.NodeID,
-	path string,
+	method, path string,
 	send func(...change.Change),
 ) ([]byte, *http.Request, error) {
 	req, err := http.NewRequestWithContext(
 		ctx,
-		http.MethodPost,
+		method,
 		"http://headscale"+path,
 		nil,
 	)
@@ -259,11 +266,8 @@ func (s *State) sendC2N(
 
 		return raw, req, nil
 	case <-timer.C:
-		return nil, nil, &ClientUpdateRefusedError{Reason: UpdateAnswerNotInTime}
+		return nil, nil, ErrC2NNoAnswer
 	case <-ctx.Done():
-		return nil, nil, &ClientUpdateRefusedError{
-			Reason: UpdateAnswerNotInTime,
-			Err:    ctx.Err(),
-		}
+		return nil, nil, ctx.Err()
 	}
 }

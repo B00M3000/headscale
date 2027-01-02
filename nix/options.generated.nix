@@ -1036,6 +1036,16 @@ in
       };
     };
   };
+  services = {
+    enabled = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Makes headscale ask each node which Services it offers, when it connects and when they change. Nothing uses the answers yet, so leave it off.
+      '';
+      example = true;
+    };
+  };
   tuning = {
     batch_change_delay = lib.mkOption {
       type = t.duration;

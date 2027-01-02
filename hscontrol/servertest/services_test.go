@@ -1,0 +1,402 @@
+package servertest_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/juanfont/headscale/hscontrol/servertest"
+	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"tailscale.com/tailcfg"
+)
+
+// servicesAnswerTimeout is well below the 10 seconds a request waits for its
+// answer, so a node that waited for another one's fails the test.
+const servicesAnswerTimeout = 8 * time.Second
+
+// serviceHost answers c2n "GET /vip-services" the way tailscaled does, with
+// the Services it was last set to, and counts the requests.
+type serviceHost struct {
+	mu    sync.Mutex
+	res   tailcfg.C2NVIPServicesResponse
+	calls int
+	other []string
+
+	// answer, if set, replaces the answer.
+	answer http.HandlerFunc
+}
+
+func (h *serviceHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+
+	if r.Method != http.MethodGet || r.URL.Path != "/vip-services" {
+		h.other = append(h.other, r.Method+" "+r.URL.Path)
+		h.mu.Unlock()
+		http.NotFound(w, r)
+
+		return
+	}
+
+	h.calls++
+	res, answer := h.res, h.answer
+	h.mu.Unlock()
+
+	if answer != nil {
+		answer(w, r)
+
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+
+	err := json.NewEncoder(w).Encode(res)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (h *serviceHost) seenCalls() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.calls
+}
+
+func (h *serviceHost) setAnswer(answer http.HandlerFunc) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.answer = answer
+}
+
+// offer sets the Services the host answers with; the hash names them.
+func (h *serviceHost) offer(names ...string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.res = tailcfg.C2NVIPServicesResponse{ServicesHash: strings.Join(names, "+")}
+	for _, name := range names {
+		h.res.VIPServices = append(h.res.VIPServices, &tailcfg.VIPService{
+			Name: tailcfg.ServiceName("svc:" + name),
+			Ports: []tailcfg.ProtoPortRange{
+				{Proto: 6, Ports: tailcfg.PortRange{First: 443, Last: 443}},
+			},
+			Active: true,
+		})
+	}
+
+	return h.res.ServicesHash
+}
+
+func serviceHostinfo(name, hash string) *tailcfg.Hostinfo {
+	return &tailcfg.Hostinfo{
+		BackendLogID: "servertest-" + name,
+		Hostname:     name,
+		ServicesHash: hash,
+	}
+}
+
+func newServiceHost(
+	t *testing.T,
+	srv *servertest.TestServer,
+	user *types.User,
+	name string,
+	services ...string,
+) (*serviceHost, *servertest.TestClient, types.NodeID) {
+	t.Helper()
+
+	h := &serviceHost{}
+	hash := h.offer(services...)
+	c := servertest.NewClient(
+		t,
+		srv,
+		name,
+		servertest.WithUser(user),
+		servertest.WithHostinfo(serviceHostinfo(name, hash)),
+		servertest.WithC2NHandler(h),
+	)
+
+	return h, c, types.NodeID(c.Netmap().SelfNode.ID()) //nolint:gosec
+}
+
+// reportServices sends hash the way tailscaled reports changed Services.
+func reportServices(t *testing.T, c *servertest.TestClient, hash string) {
+	t.Helper()
+
+	c.Direct().SetHostinfo(serviceHostinfo(c.Name, hash))
+	require.NoError(t, c.Direct().SendUpdate(t.Context()))
+}
+
+func requireServices(
+	t *testing.T,
+	srv *servertest.TestServer,
+	id types.NodeID,
+	names ...string,
+) {
+	t.Helper()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		list, ok := srv.State().NodeServices(id)
+		assert.True(c, ok)
+
+		var got []string
+		for _, svc := range list.Services {
+			got = append(got, svc.Name.WithoutPrefix())
+		}
+
+		assert.Equal(c, names, got)
+		assert.Equal(c, strings.Join(names, "+"), list.Hash)
+	}, servicesAnswerTimeout, 10*time.Millisecond, "services of node %d", id)
+}
+
+// quietFor fails the test if the host is asked more than want times while it
+// watches, long enough for a stray request to get through the batcher.
+func quietFor(t *testing.T, h *serviceHost, want int) {
+	t.Helper()
+
+	require.Never(
+		t,
+		func() bool { return h.seenCalls() != want },
+		time.Second,
+		10*time.Millisecond,
+		"want %d requests",
+		want,
+	)
+}
+
+func TestServicesAskedOnConnectAndChange(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t, servertest.WithServices())
+	user := srv.CreateUser(t, "services")
+	h, c, id := newServiceHost(t, srv, user, "host", "web")
+
+	requireServices(t, srv, id, "web")
+	quietFor(t, h, 1)
+
+	// An update that leaves the Services alone asks nothing.
+	reportServices(t, c, "web")
+	quietFor(t, h, 1)
+
+	reportServices(t, c, h.offer("web", "db"))
+	requireServices(t, srv, id, "web", "db")
+	quietFor(t, h, 2)
+
+	// A new stream asks again, also for Services that changed offline.
+	c.Disconnect(t)
+	c.Direct().SetHostinfo(serviceHostinfo(c.Name, h.offer("db")))
+	c.Reconnect(t)
+	requireServices(t, srv, id, "db")
+	quietFor(t, h, 3)
+
+	reportServices(t, c, h.offer())
+
+	_, ok := srv.State().NodeServices(id)
+	require.False(t, ok, "an empty hash clears the list")
+	quietFor(t, h, 3)
+	require.Empty(t, h.other)
+}
+
+func TestServicesOffByDefault(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t)
+	user := srv.CreateUser(t, "services")
+	h, c, id := newServiceHost(t, srv, user, "host", "web")
+
+	reportServices(t, c, h.offer("web", "db"))
+	c.Reconnect(t)
+	quietFor(t, h, 0)
+	require.Empty(t, h.other)
+
+	_, ok := srv.State().NodeServices(id)
+	require.False(t, ok)
+}
+
+func TestServicesOfDeletedNode(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t, servertest.WithServices())
+	user := srv.CreateUser(t, "services")
+	_, _, id := newServiceHost(t, srv, user, "host", "web")
+	requireServices(t, srv, id, "web")
+
+	node, ok := srv.State().GetNodeByID(id)
+	require.True(t, ok)
+
+	changes, err := srv.State().DeleteNode(node)
+	require.NoError(t, err)
+	srv.App.Change(changes...)
+
+	_, ok = srv.State().NodeServices(id)
+	require.False(t, ok)
+}
+
+// TestServicesBadAnswers sends each bad answer through the real client and
+// the real handler, and then a good one that must still be taken.
+func TestServicesBadAnswers(t *testing.T) {
+	t.Parallel()
+
+	write := func(body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}
+	}
+
+	for name, answer := range map[string]http.HandlerFunc{
+		"error status": http.NotFound,
+		"broken JSON":  write(`{"VIPServices":[`),
+		"wrong hash":   write(`{"ServicesHash":"other"}`),
+		"invalid name": write(
+			`{"VIPServices":[{"Name":"web"}],"ServicesHash":"web+db"}`,
+		),
+		"too large": write(
+			`{"ServicesHash":"web+db"}` + strings.Repeat(" ", 64<<10),
+		),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := servertest.NewServer(t, servertest.WithServices())
+			user := srv.CreateUser(t, "services")
+			h, c, id := newServiceHost(t, srv, user, "host", "web")
+			requireServices(t, srv, id, "web")
+
+			h.setAnswer(answer)
+			reportServices(t, c, h.offer("web", "db"))
+			require.Eventually(
+				t,
+				func() bool { return h.seenCalls() > 1 },
+				servicesAnswerTimeout,
+				10*time.Millisecond,
+			)
+			requireServices(t, srv, id, "web")
+
+			h.setAnswer(nil)
+			reportServices(t, c, h.offer("web", "db", "new"))
+			require.Eventually(t, func() bool {
+				list, _ := srv.State().NodeServices(id)
+
+				return list.Hash == "web+db+new"
+			}, 15*time.Second, 10*time.Millisecond, "a good answer after a bad one")
+		})
+	}
+}
+
+// TestServicesManyNodes changes the Services of more nodes than are asked at
+// once. None of them answers until as many as may be asked are.
+func TestServicesManyNodes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		limit = 16 // state.maxServiceAsks
+		nodes = limit + 8
+	)
+
+	srv := servertest.NewServer(
+		t,
+		servertest.WithServices(),
+		servertest.WithNodeStoreBatchTimeout(time.Millisecond),
+	)
+	user := srv.CreateUser(t, "services")
+	release := make(chan struct{})
+	asked := make(chan struct{}, 2*nodes)
+	ids := make([]types.NodeID, nodes)
+	clients := make([]*servertest.TestClient, nodes)
+
+	for i := range nodes {
+		name := fmt.Sprintf("host%d", i)
+		host := &serviceHost{}
+		host.offer(name)
+
+		clients[i] = servertest.NewClient(
+			t,
+			srv,
+			name,
+			servertest.WithUser(user),
+			servertest.WithHostinfo(serviceHostinfo(name, "")),
+			servertest.WithC2NHandler(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					asked <- struct{}{}
+
+					<-release
+					host.ServeHTTP(w, r)
+				}),
+			),
+		)
+		ids[i] = types.NodeID(clients[i].Netmap().SelfNode.ID()) //nolint:gosec
+	}
+
+	for _, c := range clients {
+		reportServices(t, c, c.Name)
+	}
+
+	require.Eventually(
+		t,
+		func() bool { return len(asked) >= limit },
+		servicesAnswerTimeout,
+		time.Millisecond,
+	)
+	assert.Len(t, asked, limit, "nodes asked at once")
+	close(release)
+
+	for i, id := range ids {
+		requireServices(t, srv, id, clients[i].Name)
+	}
+}
+
+// TestServicesSilentNode: a node that never answers does not hold up its own
+// stream, other nodes, or the shutdown.
+func TestServicesSilentNode(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	defer close(release)
+
+	var done time.Time
+
+	// The server and its clients stop as the subtest ends.
+	t.Run("running", func(t *testing.T) {
+		srv := servertest.NewServer(t, servertest.WithServices())
+		user := srv.CreateUser(t, "services")
+
+		silent := &serviceHost{
+			answer: func(http.ResponseWriter, *http.Request) {
+				<-release
+				// The client would log to a test that has ended.
+				runtime.Goexit()
+			},
+		}
+		c := servertest.NewClient(
+			t,
+			srv,
+			"silent",
+			servertest.WithUser(user),
+			servertest.WithHostinfo(serviceHostinfo("silent", "web")),
+			servertest.WithC2NHandler(silent),
+		)
+
+		require.Eventually(
+			t,
+			func() bool { return silent.seenCalls() == 1 },
+			servicesAnswerTimeout,
+			10*time.Millisecond,
+		)
+
+		_, _, id := newServiceHost(t, srv, user, "host", "db")
+		requireServices(t, srv, id, "db")
+		c.WaitForPeers(t, 1, servicesAnswerTimeout)
+		require.Equal(t, 1, silent.seenCalls(), "the request is still in flight")
+
+		done = time.Now()
+	})
+
+	require.Less(t, time.Since(done), 5*time.Second, "shutdown waited for the answer")
+}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -199,4 +200,28 @@ func TestRequestClientUpdateOneAtATime(t *testing.T) {
 	}
 
 	require.Equal(t, int32(1), pings.Load(), "one ping for every caller")
+}
+
+// TestRequestClientUpdateNoAnswer holds the error, and its words, for a node
+// that does not answer and for a server that shuts down meanwhile.
+func TestRequestClientUpdateNoAnswer(t *testing.T) {
+	_, s, id := persistTestSetup(t)
+
+	s.nodeStore.UpdateNode(id, func(n *types.Node) {
+		n.Hostinfo = &tailcfg.Hostinfo{IPNVersion: "1.80.0", AllowsUpdate: true}
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		err := s.RequestClientUpdate(t.Context(), id, true, func(...change.Change) {})
+
+		require.Equal(t, &ClientUpdateRefusedError{Reason: UpdateAnswerNotInTime}, err)
+		require.EqualError(t, err, "client update not started: timeout")
+		require.Equal(t, c2nTimeout, time.Since(started))
+	})
+
+	err := s.RequestClientUpdate(t.Context(), id, true, func(...change.Change) {
+		s.pings.drain()
+	})
+	require.Equal(t, ErrShuttingDown, err)
 }

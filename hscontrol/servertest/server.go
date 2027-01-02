@@ -73,6 +73,7 @@ type serverConfig struct {
 	revokedRetention *time.Duration
 	policyFile       string
 	connectedSeen    func() time.Time
+	services         bool
 }
 
 func defaultServerConfig() *serverConfig {
@@ -90,6 +91,11 @@ func defaultServerConfig() *serverConfig {
 // node, so the minute a test expects is the one the server prints.
 func WithConnectedSeen(now func() time.Time) ServerOption {
 	return func(c *serverConfig) { c.connectedSeen = now }
+}
+
+// WithServices sets services.enabled, so nodes are asked for their Services.
+func WithServices() ServerOption {
+	return func(c *serverConfig) { c.services = true }
 }
 
 // WithPolicyFile reads the policy from path, and watches it as a server does.
@@ -219,6 +225,7 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 	cfg.API.RateLimit.Requests = 0
 	cfg.Taildrop.Enabled = sc.taildropEnabled
 	cfg.LogTail.Enabled = sc.logTailEnabled
+	cfg.Services.Enabled = sc.services
 	cfg.Tuning.BatchChangeDelay = sc.batchDelay
 	cfg.Tuning.BatcherWorkers = sc.batcherWorkers
 	cfg.Tuning.NodeMapSessionBufferedChanSize = sc.bufferedChanSize

@@ -233,6 +233,10 @@ type State struct {
 	// clientUpdates keeps one client update in flight for a node.
 	clientUpdates singleflight.Group
 
+	// services is the Tailscale Services nodes offer, nil unless
+	// services.enabled is set.
+	services *serviceLists
+
 	// subsystem keeping state
 	// db provides persistent storage and database operations
 	db *hsdb.HSDatabase
@@ -684,6 +688,7 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		authCacheExpiration: cacheExpiration,
 		nodeStore:           nodeStore,
 		pings:               newPingTracker(),
+		services:            newServiceLists(cfg.Services, nodeStore.servicesHash),
 
 		sshCheckAuth:  make(map[sshCheckPair]sshCheckAuthRecord),
 		publishing:    make(map[types.NodeID]UpdateNodeFunc),
@@ -1152,6 +1157,7 @@ func (s *State) forgetDeletedUser(del *UserDeletion) []change.Change {
 	}
 
 	peers := s.nodeStore.DeleteNodes(removed, updates)
+	s.services.forget(removed...)
 
 	for _, n := range del.Nodes {
 		s.ipAlloc.FreeIPs(n.IPs())
@@ -1677,6 +1683,7 @@ func (s *State) DeleteNode(node types.NodeView) ([]change.Change, error) {
 	// write: a persist that still finds the node updates no row, and holding
 	// it would give every concurrent delete a NodeStore batch of its own.
 	peers := s.nodeStore.DeleteNode(node.ID())
+	s.services.forget(node.ID())
 
 	s.ipAlloc.FreeIPs(node.IPs())
 
@@ -2425,6 +2432,8 @@ func (s *State) deleteClaimed(
 
 	peers := s.nodeStore.DeleteNode(nodeID)
 	removed = true
+
+	s.services.forget(nodeID)
 
 	s.ipAlloc.FreeIPs(node.IPs())
 
@@ -6324,6 +6333,7 @@ func (s *State) UpdateNodeFromMapRequest(
 		delta.peerHostinfoChanged = newHostinfo != nil &&
 			!peerHostinfoEqual(currentNode.Hostinfo.View(), newHostinfo.View())
 		delta.dnsMetadataChanged = dnsMetadataChanged(currentNode.Hostinfo, newHostinfo)
+		delta.servicesHashChanged = servicesHashChanged(currentNode.Hostinfo, newHostinfo)
 		delta.capVerChanged = currentNode.CapVer != req.Version
 		currentNode.CapVer = req.Version
 
@@ -6395,6 +6405,11 @@ func (s *State) UpdateNodeFromMapRequest(
 		s.selfRefreshMu.Lock()
 		s.selfRefresh = append(s.selfRefresh, id)
 		s.selfRefreshMu.Unlock()
+	}
+
+	// A streaming request asks once its stream is up, see poll.go.
+	if delta.servicesHashChanged && !req.Stream {
+		s.services.request(id)
 	}
 
 	// SubnetRoutes = announced ∩ approved, so a Hostinfo update can
