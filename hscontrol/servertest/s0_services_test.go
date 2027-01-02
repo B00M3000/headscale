@@ -34,10 +34,13 @@ import (
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go4.org/netipx"
 	"tailscale.com/ipn"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
 	"tailscale.com/tstest/acmetest"
 	"tailscale.com/types/logger"
+	"tailscale.com/wgengine/filter"
 )
 
 const (
@@ -138,21 +141,25 @@ func newS0Env(t *testing.T, policy string) *s0Env {
 	bob := env.srv.CreateUser(t, "bob")
 	env.setPolicy(t, policy)
 
-	env.host = env.join(t, "svchost", env.srv.CreateTaggedPreAuthKey(
+	hostKey := env.srv.CreateTaggedPreAuthKey(
 		t,
 		types.UserID(alice.ID),
 		[]string{types.S0HostTag},
-	))
-	env.client = env.join(
-		t,
-		"alice-laptop",
-		env.srv.CreatePreAuthKey(t, types.UserID(alice.ID)),
 	)
-	env.other = env.join(
-		t,
-		"bob-laptop",
-		env.srv.CreatePreAuthKey(t, types.UserID(bob.ID)),
-	)
+	aliceKey := env.srv.CreatePreAuthKey(t, types.UserID(alice.ID))
+	bobKey := env.srv.CreatePreAuthKey(t, types.UserID(bob.ID))
+
+	env.host = env.start(t, "svchost", hostKey)
+	env.client = env.start(t, "alice-laptop", aliceKey)
+	env.other = env.start(t, "bob-laptop", bobKey)
+
+	var wg sync.WaitGroup
+	for _, ts := range []*tsnet.Server{env.host, env.client, env.other} {
+		wg.Go(func() { assert.NoError(t, s0Up(t.Context(), ts)) })
+	}
+
+	wg.Wait()
+	require.False(t, t.Failed(), "a machine did not join")
 
 	// The Service itself, over HTTPS.
 	web, err := env.host.ListenService(
@@ -207,7 +214,8 @@ func s0Banner(ln net.Listener, text string) {
 	}
 }
 
-func (env *s0Env) join(t *testing.T, name, key string) *tsnet.Server {
+// start returns a machine that has not joined yet.
+func (env *s0Env) start(t *testing.T, name, key string) *tsnet.Server {
 	t.Helper()
 
 	controlAddr := strings.TrimPrefix(env.srv.URL, "http://")
@@ -221,26 +229,42 @@ func (env *s0Env) join(t *testing.T, name, key string) *tsnet.Server {
 				return env.srv.MemNet().Dial(ctx, network, addr)
 			}
 
+			// A machine that has no route to a tailnet address falls back to this
+			// dialer. Never let that reach a tailnet the test machine is on.
+			ap, err := netip.ParseAddrPort(addr)
+			if err == nil && tsaddr.IsTailscaleIP(ap.Addr()) {
+				return nil, errS0NoRoute
+			}
+
 			return new(net.Dialer).DialContext(ctx, network, addr)
 		},
 		Logf: logger.Discard,
 	}
 	t.Cleanup(func() { ts.Close() })
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	return ts
+}
+
+var errS0NoRoute = errors.New("s0: this machine has no peer with that address")
+
+func s0Up(ctx context.Context, ts *tsnet.Server) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	_, err := ts.Up(ctx)
-	require.NoError(t, err)
+	if err != nil {
+		return err
+	}
 
 	lc, err := ts.LocalClient()
-	require.NoError(t, err)
+	if err != nil {
+		return err
+	}
 
 	// --accept-routes=false, said out loud.
 	_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{RouteAllSet: true})
-	require.NoError(t, err)
 
-	return ts
+	return err
 }
 
 func (env *s0Env) setPolicy(t *testing.T, policy string) {
@@ -378,6 +402,28 @@ func s0Resolve(t *testing.T, ts *tsnet.Server, name, qtype string) []string {
 // TestS0ServiceHTTPS is checks 1 and 2.
 func TestS0ServiceHTTPS(t *testing.T) { //nolint:paralleltest // process-wide Service
 	env := newS0Env(t, s0AllowAll)
+
+	// The first contact between two machines is slow here because the test has no
+	// relay. Measure it on the host's own address, so it is not blamed on the
+	// Service.
+	own, _ := env.host.TailscaleIPs()
+	start := time.Now()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+
+		assert.NoError(c, env.try(ctx, s0Target{
+			from: env.client,
+			addr: netip.AddrPortFrom(own, 8081).String(),
+			want: "own:8081",
+		}))
+	}, 60*time.Second, 200*time.Millisecond)
+	t.Logf(
+		"first contact, host's own address: %v",
+		time.Since(start).Round(time.Millisecond),
+	)
+
 	state, remote := env.waitHTTPS(t)
 
 	t.Run("check1_accept_routes_off", func(t *testing.T) { //nolint:paralleltest
@@ -593,6 +639,38 @@ func TestS0RestrictedGrant(t *testing.T) { //nolint:paralleltest // process-wide
 			assert.Equal(t, types.S0VIPs[i].String(), dp.IP)
 			assert.Equal(t, uint16(443), dp.Ports.First)
 			assert.Equal(t, uint16(443), dp.Ports.Last)
+		}
+
+		// bob has no route to the VIP, so his own machine stops him first. Ask the
+		// client's filter code what the host would do with his packets.
+		matches, err := filter.MatchesFromFilterRules(rules)
+		require.NoError(t, err)
+
+		var local netipx.IPSetBuilder
+		for _, ip := range append(host.IPs(), types.S0VIPs...) {
+			local.Add(ip)
+		}
+
+		localSet, err := local.IPSet()
+		require.NoError(t, err)
+
+		f := filter.New(matches, nil, localSet, localSet, nil, logger.Discard)
+		bob4, bob6 := env.other.TailscaleIPs()
+
+		for i, from := range []struct{ alice, bob netip.Addr }{{v4, bob4}, {v6, bob6}} {
+			vip := types.S0VIPs[i]
+			assert.Equal(t, filter.Accept, f.CheckTCP(from.alice, vip, 443))
+			assert.Equal(t, filter.Drop, f.CheckTCP(from.alice, vip, 8443))
+			assert.Equal(t, filter.Drop, f.CheckTCP(from.alice, host.IPs()[i], 443))
+			assert.Equal(t, filter.Drop, f.CheckTCP(from.alice, host.IPs()[i], 8081))
+			assert.Equal(t, filter.Drop, f.CheckTCP(from.bob, vip, 443))
+			t.Logf(
+				"host's filter: alice -> %s:443 %v, bob -> %s:443 %v",
+				vip,
+				f.CheckTCP(from.alice, vip, 443),
+				vip,
+				f.CheckTCP(from.bob, vip, 443),
+			)
 		}
 	})
 
