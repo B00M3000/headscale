@@ -529,13 +529,20 @@ func (l *serviceStore) release(label string) {
 	delete(l.byLabel, label)
 }
 
-// find returns the Service called name. Only a caller that holds writeMu may
-// use it after another write.
-func (l *serviceStore) find(name tailcfg.ServiceName) (*storedService, error) {
+// lookup returns the Service called name, if there is one. Only a caller that
+// holds writeMu may use it after another write.
+func (l *serviceStore) lookup(name tailcfg.ServiceName) (*storedService, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
 	svc, ok := l.byLabel[strings.ToLower(name.WithoutPrefix())]
+
+	return svc, ok
+}
+
+// find is [serviceStore.lookup] for an admin, who is told when there is none.
+func (l *serviceStore) find(name tailcfg.ServiceName) (*storedService, error) {
+	svc, ok := l.lookup(name)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrServiceNotFound, name)
 	}

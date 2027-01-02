@@ -94,8 +94,8 @@ func (s *State) autoApproveLocked(id types.NodeID) {
 			continue
 		}
 
-		svc, err := s.serviceStore.find(name)
-		if err != nil {
+		svc, ok := s.serviceStore.lookup(name)
+		if !ok {
 			continue
 		}
 
@@ -105,7 +105,7 @@ func (s *State) autoApproveLocked(id types.NodeID) {
 			continue
 		}
 
-		err = s.serviceStore.saveApproval(svc, types.ServiceApproval{
+		err := s.serviceStore.saveApproval(svc, types.ServiceApproval{
 			NodeID:     id,
 			MachineKey: node.MachineKey(),
 			Auto:       true,
