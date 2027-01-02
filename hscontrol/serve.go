@@ -821,8 +821,10 @@ func drainDeadline(ctx context.Context) (func() context.Context, func()) {
 func (h *Headscale) startMapSessions(drain func() context.Context) func() {
 	h.mapBatcher = mapper.NewBatcherAndMapper(h.cfg, h.state)
 	h.mapBatcher.Start()
+	stopServiceLists := h.state.StartServiceLists(h.mapBatcher.IsConnected, h.Change)
 
 	return sync.OnceFunc(func() {
+		stopServiceLists()
 		h.clientStreams.close()
 		log.Info().Msg("closing batcher")
 		h.mapBatcher.Close()

@@ -46,6 +46,10 @@ type mapRequestDelta struct {
 	// node's NextDNS device metadata (Hostname, OS) changed.
 	dnsMetadataChanged bool
 
+	// servicesHashChanged reports whether the hash of the Tailscale Services
+	// the node offers changed, so its list has to be asked for again.
+	servicesHashChanged bool
+
 	// routesChanged reports whether announced routes (RoutableIPs)
 	// changed. Routes are policy and election inputs, so they are tracked
 	// on their own.
@@ -78,6 +82,7 @@ func (d mapRequestDelta) MarshalZerologObject(e *zerolog.Event) {
 	e.Bool("hostinfo.changed", d.hostinfoChanged).
 		Bool("hostinfo.peer_changed", d.peerHostinfoChanged).
 		Bool("capver.changed", d.capVerChanged).
+		Bool("services_hash.changed", d.servicesHashChanged).
 		Bool("routes.changed", d.routesChanged).
 		Bool("derp.changed", d.derpChanged).
 		Int("derp.old", int(d.oldDERP)).
@@ -189,4 +194,13 @@ func netInfoEqualIgnoringDERP(old, current *tailcfg.NetInfo) bool {
 	currentCopy.PreferredDERP = 0
 
 	return oldCopy.BasicallyEqual(&currentCopy)
+}
+
+func servicesHashChanged(previous, reported *tailcfg.Hostinfo) bool {
+	if reported == nil {
+		return false
+	}
+
+	return previous == nil && reported.ServicesHash != "" ||
+		previous != nil && previous.ServicesHash != reported.ServicesHash
 }

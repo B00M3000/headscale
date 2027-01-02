@@ -295,6 +295,10 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	// [API](https://headscale.net/stable/ref/api/).
 	API APIConfig `koanf:"api"`
 
+	// Services is support for Tailscale Services, `tailscale serve --service`.
+	// It is not finished.
+	Services ServicesConfig `koanf:"services"`
+
 	// Tuning holds performance settings that rarely need changing.
 	Tuning Tuning `koanf:"tuning"`
 
@@ -883,6 +887,14 @@ type LogTailConfig struct {
 type TaildropConfig struct {
 	// Enabled gives every node the file-sharing capability. False omits
 	// it from the baseline; a policy `nodeAttrs` grant can still give it.
+	Enabled bool `koanf:"enabled"`
+}
+
+// ServicesConfig controls Tailscale Services.
+type ServicesConfig struct {
+	// Enabled makes headscale ask each node which Services it offers, when
+	// it connects and when they change. Nothing uses the answers yet, so
+	// leave it off.
 	Enabled bool `koanf:"enabled"`
 }
 

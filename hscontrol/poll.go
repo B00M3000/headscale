@@ -350,6 +350,7 @@ func (m *mapSession) serveLongPoll() {
 
 	m.h.Change(mapReqChange)
 	m.h.Change(connectChanges...)
+	m.h.state.RequestNodeServices(m.node.ID())
 
 	// Loop through updates and continuously send them to the
 	// client.

@@ -3466,6 +3466,44 @@ At least 1s. The server estimates the sliding count from the current window and 
     services.headscale.settings.api.rate_limit.window = "1m";
     ```
 
+## `services` { #services data-toc-label="services" }
+
+Support for Tailscale Services, `tailscale serve --service`. It is not finished.
+
+??? example "All `services` keys and defaults"
+
+    ```yaml
+    services:
+      enabled: false
+    ```
+
+### `services.enabled` { #services.enabled data-toc-label="enabled" }
+
+- **Type:** [boolean](#type-boolean)
+- **Default:** `false`
+- **Env:** `HEADSCALE_SERVICES_ENABLED`
+
+Makes headscale ask each node which Services it offers, when it connects and when they change. Nothing uses the answers yet, so leave it off.
+
+=== "YAML"
+
+    ```yaml
+    services:
+      enabled: true
+    ```
+
+=== "Environment"
+
+    ```shell
+    export HEADSCALE_SERVICES_ENABLED=true
+    ```
+
+=== "NixOS"
+
+    ```nix
+    services.headscale.settings.services.enabled = true;
+    ```
+
 ## `tuning` { #tuning data-toc-label="tuning" }
 
 Holds performance settings that rarely need changing.

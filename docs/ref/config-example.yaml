@@ -592,6 +592,14 @@ api:
     # window and a weighted share of the previous one.
     window: 10s
 
+# Support for Tailscale Services, `tailscale serve --service`. It is not
+# finished.
+services:
+
+  # Makes headscale ask each node which Services it offers, when it connects and
+  # when they change. Nothing uses the answers yet, so leave it off.
+  enabled: false
+
 # Holds performance settings that rarely need changing.
 tuning:
 

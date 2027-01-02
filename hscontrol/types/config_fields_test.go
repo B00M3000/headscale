@@ -146,6 +146,7 @@ func TestConfigFields(t *testing.T) {
 		"api.cors.allowed_origins",
 		"api.rate_limit.requests",
 		"api.rate_limit.window",
+		"services.enabled",
 		"tuning.batch_change_delay",
 		"tuning.node_mapsession_buffered_chan_size",
 		"tuning.batcher_workers",
@@ -249,6 +250,7 @@ func TestConfigTree(t *testing.T) {
 		"api",
 		"api.cors",
 		"api.rate_limit",
+		"services",
 		"tuning",
 	}
 
@@ -382,6 +384,11 @@ func (s docSchema) unknownKeys(text string) []string {
 		first, _, _ := strings.Cut(key, ".")
 
 		if !keyLike.MatchString(key) || !s.top[first] || s.paths[key] {
+			continue
+		}
+
+		// The NixOS module's options, not the key `services`.
+		if strings.HasPrefix(key, "services.headscale.") {
 			continue
 		}
 
