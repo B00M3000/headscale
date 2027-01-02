@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	hsdb "github.com/juanfont/headscale/hscontrol/db"
+	"github.com/juanfont/headscale/hscontrol/policy"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog/log"
@@ -47,6 +48,10 @@ type Service struct {
 	// Hosts are the nodes approved to host the Service, in order. An
 	// approval says nothing of the node's tags or expiry.
 	Hosts []types.NodeID
+
+	// AutoHosts are those of Hosts that autoApprovers.services approved; an
+	// admin approved the others.
+	AutoHosts []types.NodeID
 }
 
 // CreateService defines a Service, with an address of each configured family
@@ -57,7 +62,19 @@ func (s *State) CreateService(
 	name tailcfg.ServiceName,
 	ports []tailcfg.ProtoPortRange,
 ) (Service, error) {
-	return s.serviceStore.create(name, ports)
+	svc, err := s.serviceStore.create(name, ports)
+	if err != nil {
+		return Service{}, err
+	}
+
+	// Nodes may have offered it already.
+	s.autoApproveServices()
+
+	if now, ok := s.GetService(svc.Name); ok && now.ID == svc.ID {
+		svc = now
+	}
+
+	return svc, nil
 }
 
 // GetService returns the Service called name, in any case.
@@ -85,15 +102,26 @@ func (s *State) DeleteService(name tailcfg.ServiceName) error {
 	return s.serviceStore.remove(name)
 }
 
-// ApproveServiceHost lets the node host the Service.
+// ApproveServiceHost lets the node host the Service, as an admin decides:
+// also when autoApprovers approved it before.
 func (s *State) ApproveServiceHost(name tailcfg.ServiceName, id types.NodeID) error {
 	return s.serviceStore.approve(name, id)
 }
 
-// WithdrawServiceHost ends [State.ApproveServiceHost]. It is no error when the
-// node was not approved.
+// WithdrawServiceHost ends an approval, by an admin or automatic. Nothing
+// approves the node for the Service again until an admin does, or the node
+// stops offering the Service and offers it anew. It is no error when the node
+// was not approved.
 func (s *State) WithdrawServiceHost(name tailcfg.ServiceName, id types.NodeID) error {
-	return s.serviceStore.withdraw(name, id)
+	err := s.serviceStore.withdraw(name, id)
+	if err != nil {
+		return err
+	}
+
+	// A node that does not offer the Service now has stopped already.
+	s.settleServiceOffers(id)
+
+	return nil
 }
 
 // forgetServiceNodes drops what Services know of deleted nodes. Call it after
@@ -121,6 +149,8 @@ type serviceStore struct {
 	db      *hsdb.ServicesDB
 	ipAlloc *hsdb.IPAllocator
 	nodes   *NodeStore
+	// polMan compiles rules to the addresses of Services.
+	polMan policy.PolicyManager
 
 	// writeMu makes each write one step, from its checks to memory.
 	writeMu sync.Mutex
@@ -137,8 +167,15 @@ type serviceStore struct {
 type storedService struct {
 	types.Service
 
-	// approved is the machine each approval was given to.
-	approved map[types.NodeID]key.MachinePublic
+	// approvals is what was decided about each node, withdrawals included.
+	approvals map[types.NodeID]types.ServiceApproval
+}
+
+func newStoredService(svc types.Service) *storedService {
+	return &storedService{
+		Service:   svc,
+		approvals: make(map[types.NodeID]types.ServiceApproval),
+	}
 }
 
 // openServiceStore loads the Services of cfg, if they are enabled, and
@@ -191,14 +228,11 @@ func openServiceStore(
 
 	for _, svc := range services {
 		label := svc.Name.WithoutPrefix()
-		stored := &storedService{
-			Service:  svc,
-			approved: make(map[types.NodeID]key.MachinePublic),
-		}
+		stored := newStoredService(svc)
 
 		for _, a := range approvals {
 			if a.ServiceID == svc.ID {
-				stored.approved[a.NodeID] = a.MachineKey
+				stored.approvals[a.NodeID] = a
 			}
 		}
 
@@ -318,7 +352,7 @@ func settleApprovals(
 			continue
 		}
 
-		err := db.Withdraw(a.ServiceID, a.NodeID)
+		err := db.DeleteApproval(a.ServiceID, a.NodeID)
 		if err != nil {
 			return nil, fmt.Errorf("removing an approval of a service: %w", err)
 		}
@@ -333,13 +367,14 @@ func settleApprovals(
 	return kept, nil
 }
 
-// useNodes sets the NodeStore, once, before the State is shared.
-func (l *serviceStore) useNodes(nodes *NodeStore) {
+// use sets the NodeStore and the policy manager, once, before the State is
+// shared. The policy manager has the Services already.
+func (l *serviceStore) use(nodes *NodeStore, polMan policy.PolicyManager) {
 	if l == nil {
 		return
 	}
 
-	l.nodes = nodes
+	l.nodes, l.polMan = nodes, polMan
 	l.cfg.SetServiceLabels(l.reserves)
 }
 
@@ -434,14 +469,13 @@ func (l *serviceStore) create(
 		return Service{}, fmt.Errorf("saving %s: %w", svc.Name, err)
 	}
 
-	stored := &storedService{
-		Service:  svc,
-		approved: make(map[types.NodeID]key.MachinePublic),
-	}
-
 	l.mu.Lock()
-	l.byLabel[label] = stored
+	l.byLabel[label] = newStoredService(svc)
 	l.mu.Unlock()
+
+	// On an error, which is logged, rules go without the Service: that gives
+	// less access than the policy says, never more.
+	_ = l.updatePolicy()
 
 	// The name was free when it was claimed.
 	return Service{Service: svc.Clone()}, nil
@@ -569,16 +603,22 @@ func (l *serviceStore) describe(
 		out.NameHolder = "an extra DNS record"
 	}
 
-	for id, machine := range svc.approved {
+	for id, a := range svc.approvals {
 		// The check of the key is what keeps an approval from a node that
 		// has the ID of the one it was given to.
 		node, ok := l.nodes.GetNode(id)
-		if ok && node.MachineKey() == machine {
-			out.Hosts = append(out.Hosts, id)
+		if !ok || node.MachineKey() != a.MachineKey || a.Withdrawn {
+			continue
+		}
+
+		out.Hosts = append(out.Hosts, id)
+		if a.Auto {
+			out.AutoHosts = append(out.AutoHosts, id)
 		}
 	}
 
 	slices.Sort(out.Hosts)
+	slices.Sort(out.AutoHosts)
 
 	return out
 }
@@ -639,7 +679,12 @@ func (l *serviceStore) remove(name tailcfg.ServiceName) error {
 	}
 
 	l.release(svc.Name.WithoutPrefix())
-	l.ipAlloc.FreeIPs(svc.IPs())
+
+	// Freed only once no rule has them: the next node could get one.
+	err = l.updatePolicy()
+	if err == nil {
+		l.ipAlloc.FreeIPs(svc.IPs())
+	}
 
 	return nil
 }
@@ -669,17 +714,27 @@ func (l *serviceStore) approve(name tailcfg.ServiceName, id types.NodeID) error 
 		return fmt.Errorf("%w: %d", ErrServiceHostInvalid, id)
 	}
 
-	err = l.db.Approve(
-		&types.ServiceApproval{ServiceID: svc.ID, NodeID: id, MachineKey: machine},
-	)
+	return l.saveApproval(svc, types.ServiceApproval{NodeID: id, MachineKey: machine})
+}
+
+// saveApproval stores a for svc. The caller holds writeMu.
+func (l *serviceStore) saveApproval(svc *storedService, a types.ServiceApproval) error {
+	a.ServiceID = svc.ID
+
+	err := l.db.SaveApproval(&a)
 	if err != nil {
-		return fmt.Errorf("saving the approval of node %d for %s: %w", id, svc.Name, err)
+		return fmt.Errorf(
+			"saving the approval of node %d for %s: %w",
+			a.NodeID,
+			svc.Name,
+			err,
+		)
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	svc.approved[id] = machine
+	svc.approvals[a.NodeID] = a
 
 	return nil
 }
@@ -697,22 +752,15 @@ func (l *serviceStore) withdraw(name tailcfg.ServiceName, id types.NodeID) error
 		return err
 	}
 
-	err = l.db.Withdraw(svc.ID, id)
-	if err != nil {
-		return fmt.Errorf(
-			"removing the approval of node %d for %s: %w",
-			id,
-			svc.Name,
-			err,
-		)
+	a, ok := svc.approvals[id]
+	if !ok || a.Withdrawn {
+		return nil
 	}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	delete(svc.approved, id)
-
-	return nil
+	return l.saveApproval(
+		svc,
+		types.ServiceApproval{NodeID: id, MachineKey: a.MachineKey, Withdrawn: true},
+	)
 }
 
 // forget removes the approvals of deleted nodes.
@@ -732,10 +780,10 @@ func (l *serviceStore) forget(ids ...types.NodeID) {
 		found := false
 
 		for _, svc := range l.byLabel {
-			_, ok := svc.approved[id]
+			_, ok := svc.approvals[id]
 			found = found || ok
 
-			delete(svc.approved, id)
+			delete(svc.approvals, id)
 		}
 
 		if found {

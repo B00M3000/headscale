@@ -524,3 +524,132 @@ func TestServiceKeepsItsNameAndAddresses(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceHostApprovedRealClient: a machine whose tailscaled offers a
+// Service is approved by the policy, keeps the approval while it is offline,
+// and loses it when it stops offering.
+func TestServiceHostApprovedRealClient(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t, servertest.WithServices())
+	user := srv.CreateUser(t, "services")
+
+	_, err := srv.State().SetPolicy([]byte(`{
+		"tagOwners": {"tag:web": []},
+		"autoApprovers": {"services": {"svc:web": ["tag:web"], "svc:db": ["tag:web"]}}
+	}`))
+	require.NoError(t, err)
+
+	for _, name := range []tailcfg.ServiceName{"svc:web", "svc:db"} {
+		_, err = srv.State().CreateService(name, nil)
+		require.NoError(t, err)
+	}
+
+	ts := &tsnet.Server{
+		Dir:        t.TempDir(),
+		Hostname:   "host",
+		ControlURL: srv.URL,
+		AuthKey:    srv.CreatePreAuthKey(t, types.UserID(user.ID)),
+		SystemDial: srv.MemNet().Dial,
+		Logf:       logger.Discard,
+	}
+	t.Cleanup(func() { ts.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	status, err := ts.Up(ctx)
+	require.NoError(t, err)
+
+	node, ok := srv.State().GetNodeByNodeKey(status.Self.PublicKey)
+	require.True(t, ok)
+
+	id := node.ID()
+
+	lc, err := ts.LocalClient()
+	require.NoError(t, err)
+
+	edit := func(prefs *ipn.MaskedPrefs) {
+		t.Helper()
+
+		_, err := lc.EditPrefs(ctx, prefs)
+		require.NoError(t, err)
+	}
+	advertise := func(services ...string) {
+		t.Helper()
+		edit(&ipn.MaskedPrefs{
+			AdvertiseServices:    services,
+			AdvertiseServicesSet: true,
+		})
+	}
+
+	eventually := func(what string, cond func() bool) {
+		t.Helper()
+		require.Eventually(t, cond, servicesAnswerTimeout, 10*time.Millisecond, what)
+	}
+	offers := func() bool {
+		_, ok := srv.State().NodeServices(id)
+
+		return ok
+	}
+	hosts := func(name tailcfg.ServiceName) bool {
+		svc, _ := srv.State().GetService(name)
+
+		return len(svc.AutoHosts) == 1 && svc.AutoHosts[0] == id
+	}
+
+	// connect is `tailscale down` or `tailscale up`.
+	connect := func(up bool) {
+		t.Helper()
+		edit(&ipn.MaskedPrefs{
+			WantRunning:    up,
+			WantRunningSet: true,
+		})
+		// A node that leaves has 10 seconds to come back before it is offline.
+		require.Eventually(t, func() bool {
+			n, ok := srv.State().GetNodeByID(id)
+
+			return ok && n.Online() == up
+		}, 30*time.Second, 10*time.Millisecond, "online: %v", up)
+	}
+	unchanged := func(what string) {
+		t.Helper()
+		require.Never(
+			t,
+			func() bool { return !hosts("svc:web") || hosts("svc:db") },
+			time.Second,
+			20*time.Millisecond,
+			what,
+		)
+	}
+
+	advertise("svc:web", "svc:db")
+	eventually("it answered", offers)
+	require.False(t, hosts("svc:web"), "it has no tag")
+
+	_, _, err = srv.State().SetNodeTags(id, []string{"tag:web"})
+	require.NoError(t, err)
+	require.True(t, hosts("svc:web"), "tagged")
+	require.True(t, hosts("svc:db"), "tagged")
+
+	// One approval is withdrawn, until the machine stops offering the Service.
+	require.NoError(t, srv.State().WithdrawServiceHost("svc:db", id))
+
+	advertise()
+	eventually("it stopped offering both", func() bool {
+		return !offers() && !hosts("svc:web")
+	})
+
+	advertise("svc:web", "svc:db")
+	eventually("it offers both anew", func() bool {
+		return hosts("svc:web") && hosts("svc:db")
+	})
+
+	// Nothing changes while it is away, nor when it is back with the same
+	// offers.
+	require.NoError(t, srv.State().WithdrawServiceHost("svc:db", id))
+	connect(false)
+	unchanged("it is only offline")
+	connect(true)
+	unchanged("it is back")
+}

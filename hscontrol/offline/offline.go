@@ -325,12 +325,44 @@ func (d *DB) CheckPolicy(pol []byte) error {
 		return fmt.Errorf("the nodes cannot be read: %w", err)
 	}
 
-	_, err = policy.PreparePolicy(pol, users, nodes.ViewSlice())
+	services, err := d.services(pol)
+	if err != nil {
+		return fmt.Errorf("the services cannot be read: %w", err)
+	}
+
+	_, err = policy.PreparePolicy(
+		pol,
+		users,
+		nodes.ViewSlice(),
+		policyv2.WithServices(services),
+	)
 	if err != nil {
 		return refused(err)
 	}
 
 	return nil
+}
+
+// services is the Services that exist, as far as pol needs them: a policy
+// that names none can be stored without them.
+func (d *DB) services(pol []byte) (policyv2.Services, error) {
+	parsed, err := policyv2.ParsePolicy(pol)
+	if err != nil || !parsed.NamesServices() {
+		//nolint:nilerr // the check of the policy reports it
+		return policyv2.Services{}, nil
+	}
+
+	stored, err := hsdb.ReadServices(d.cfg, d.db)
+	if err != nil {
+		return nil, err
+	}
+
+	services := make(policyv2.Services, len(stored))
+	for _, svc := range stored {
+		services[svc.Name] = svc.IPs()
+	}
+
+	return services, nil
 }
 
 // SetPolicy stores pol after [DB.CheckPolicy], as a write of API v0 does;

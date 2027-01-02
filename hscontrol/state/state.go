@@ -674,7 +674,12 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		}
 	}
 
-	polMan, err := policy.NewPolicyManager(pol, users, nodes.ViewSlice())
+	polMan, err := policy.NewPolicyManager(
+		pol,
+		users,
+		nodes.ViewSlice(),
+		policyv2.WithServices(serviceStore.addresses()),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("initializing policy manager: %w", err)
 	}
@@ -697,7 +702,7 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 	)
 	polMan.SetRouterSession(nodeStore.RouterSession)
 	nodeStore.Start()
-	serviceStore.useNodes(nodeStore)
+	serviceStore.use(nodeStore, polMan)
 
 	s := &State{
 		cfg: cfg,
@@ -721,6 +726,7 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		policyUsers:     usersKey(users),
 	}
 
+	s.services.onSettled(s.settleServiceOffers)
 	s.deviceApproval.Store(cfg.Node.DeviceApproval)
 	s.storePolicy = db.SetPolicyContext
 	s.policyDoc.Store(s.documentOf(pol, polUpdated))
@@ -2232,6 +2238,10 @@ func (s *State) updateNodeExpiry(
 		s.sshCheckMu.Unlock()
 	}
 
+	if expiryChanged && !expired {
+		s.autoApproveServices(nodeID)
+	}
+
 	// The online flip already re-elected primaries in the NodeStore, so
 	// peers need it even when the database write below fails.
 	var recompute change.Change
@@ -2617,6 +2627,8 @@ func (s *State) setNodeTags(
 	// the node's new owner.
 	routesChange, err := s.AutoApproveRoutes(nodeView)
 	c = c.Merge(routesChange)
+
+	s.autoApproveServices(nodeID)
 
 	if fresh, ok := s.nodeStore.GetNode(nodeID); ok {
 		nodeView = fresh

@@ -537,7 +537,7 @@ func TestServiceSaveFails(t *testing.T) {
 	)
 	fix()
 
-	fix = l.failWrites("DELETE", "service_approvals")
+	fix = l.failWrites("INSERT", "service_approvals")
 
 	require.ErrorContains(
 		t,
@@ -743,7 +743,7 @@ func TestServiceApprovalOfAnotherMachine(t *testing.T) {
 		{NodeID: 999, MachineKey: key.NewMachine().Public()},
 	} {
 		a.ServiceID = svc.ID
-		require.NoError(t, l.serviceStore.db.Approve(&a))
+		require.NoError(t, l.serviceStore.db.SaveApproval(&a))
 	}
 
 	require.Len(t, l.storedApprovals(), 3)
@@ -1136,8 +1136,22 @@ func TestServicesOnPostgres(t *testing.T) {
 	assert.Equal(t, "web-1", l.join("web").GivenName())
 	l.requireOneOwner()
 
-	_, err = l.DeleteNode(b)
-	require.NoError(t, err)
+	// Automatic approvals and withdrawals.
+	l.setPolicy(webApprover)
+
+	auto, withdrawn := l.joinTagged("auto", "tag:web"), l.joinTagged("no", "tag:web")
+	l.offer(auto, "web")
+	l.offer(withdrawn, "web")
+	require.NoError(t, l.WithdrawServiceHost("svc:web", withdrawn.ID()))
+	l.requireHosts([]types.NodeView{auto}, []types.NodeView{b}, "on PostgreSQL")
+	l.offer(withdrawn, "web")
+	l.requireHosts([]types.NodeView{auto}, []types.NodeView{b}, "on PostgreSQL")
+
+	for _, n := range []types.NodeView{b, auto, withdrawn} {
+		_, err = l.DeleteNode(n)
+		require.NoError(t, err)
+	}
+
 	assert.Empty(t, l.storedApprovals())
 
 	var tables []string

@@ -298,7 +298,12 @@ func (s *State) prepare(
 		return nil, fmt.Errorf("loading users: %w", err)
 	}
 
-	p, err := policy.PreparePolicy(pol, users, s.ListNodes())
+	p, err := policy.PreparePolicy(
+		pol,
+		users,
+		s.ListNodes(),
+		policyv2.WithServices(s.serviceStore.addresses()),
+	)
 	if err != nil {
 		_, perr := policyv2.ParsePolicy(pol)
 
@@ -345,7 +350,8 @@ func (s *State) ValidatePolicy(ctx context.Context, pol []byte) error {
 //
 // It approves no routes: auto-approval waits for a node's next change to
 // its announced routes or its next node key rotation, as on Tailscale SaaS,
-// so a reload cannot undo an admin's revoke.
+// so a reload cannot undo an admin's revoke. It does approve hosts of
+// Services, whose withdrawals are stored, see [State.autoApproveServices].
 func (s *State) ReloadPolicy() ([]change.Change, error) {
 	var (
 		changed, derpChanged bool
@@ -701,6 +707,7 @@ func (s *State) policyInstalled() {
 	// or removed.
 	s.ClearSSHCheckAuth()
 	s.nodeStore.RebuildPeerMaps()
+	s.autoApproveServices()
 	log.Info().Msg("Policy reload completed with changes")
 }
 

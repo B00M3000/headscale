@@ -3,6 +3,7 @@ package offline
 import (
 	"database/sql"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -14,6 +15,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/stretchr/testify/require"
+	"tailscale.com/tailcfg"
 )
 
 // env is the environment the CLI would give a new server in dir, whose
@@ -299,4 +301,49 @@ func TestPolicyFile(t *testing.T) {
 	_, err = d.SetPolicy([]byte("{}"))
 	require.Equal(t, &ReadOnlyError{Path: path}, err)
 	require.NoError(t, d.CheckPolicy([]byte("{}")), "a check works in file mode")
+}
+
+// TestPolicyServices: a test about a Service sees the Services that are
+// stored, and a policy that tests none is stored without them.
+func TestPolicyServices(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rule = `"acls": [{"action": "accept", "src": ["alice@"], "dst": ["svc:web:443"]}]`
+		test = `"tests": [{"src": "alice@", "accept": ["svc:web:443"]}]`
+	)
+
+	d := open(t, "HEADSCALE_SERVICES_ENABLED=true")
+	user := d.db.CreateUserForTest("alice")
+	d.db.CreateRegisteredNodeForTest(user, "laptop")
+
+	_, err := d.SetPolicy([]byte("{" + rule + "}"))
+	require.NoError(t, err)
+
+	_, err = d.SetPolicy([]byte("{" + rule + ", " + test + "}"))
+	require.ErrorContains(t, err, "there is no such Service")
+
+	services, err := hsdb.OpenServicesDB(d.cfg, d.db)
+	require.NoError(t, err)
+	require.NoError(t, services.Create(&types.Service{
+		Name:  "svc:web",
+		IPv4:  new(netip.MustParseAddr("100.64.0.50")),
+		Ports: []tailcfg.ProtoPortRange{},
+	}))
+	require.NoError(t, services.Close())
+
+	_, err = d.SetPolicy([]byte("{" + rule + ", " + test + "}"))
+	require.NoError(t, err)
+
+	// A database that cannot be read stops only the policy that needs it.
+	require.NoError(
+		t,
+		os.WriteFile(d.cfg.ServicesSQLitePath(), []byte("no database, and long"), 0o600),
+	)
+
+	_, err = d.SetPolicy([]byte("{" + rule + ", " + test + "}"))
+	require.ErrorContains(t, err, "the services cannot be read")
+
+	_, err = d.SetPolicy([]byte("{}"))
+	require.NoError(t, err)
 }

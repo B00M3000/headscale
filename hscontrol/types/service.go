@@ -58,15 +58,24 @@ func (s Service) Clone() Service {
 	return c
 }
 
-// ServiceApproval lets one machine host one Service.
+// ServiceApproval is what was last decided about one machine hosting one
+// Service: it may, or, with Withdrawn set, an admin took that back.
 type ServiceApproval struct {
 	ServiceID uint64 `gorm:"primaryKey;autoIncrement:false"`
 	NodeID    NodeID `gorm:"primaryKey;autoIncrement:false"`
 
-	// MachineKey is the machine the admin approved. The node ID is from
+	// MachineKey is the machine it was decided for. The node ID is from
 	// another database, where a restored backup can give it to another
 	// machine.
 	MachineKey key.MachinePublic `gorm:"serializer:text"`
+
+	// Auto is an approval by the policy's autoApprovers, not by an admin. It
+	// ends when the machine stops offering the Service.
+	Auto bool
+
+	// Withdrawn is no approval, and keeps autoApprovers from giving one until
+	// the machine stops offering the Service.
+	Withdrawn bool
 
 	CreatedAt time.Time
 }
