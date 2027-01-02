@@ -2387,6 +2387,9 @@ var nodeFieldImpact = map[string]string{
 	"SessionEpoch":       "payload",
 	"SessionStart":       "election",
 	"CapVer":             "payload",
+	// No write sets it: the writer does, and placeServicesIn reports it in
+	// place of updateChanges.
+	"HostedVIPs": "relation",
 }
 
 // TestUpdateChangesCoversEveryNodeField guards against a new types.Node

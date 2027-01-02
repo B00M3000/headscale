@@ -347,7 +347,9 @@ What the plan had wrong or not at all:
   told of their Services. Its routes in that range do not count (`rangesBehind`).
 - S4: a client keeps a peer's old addresses until that peer is sent again. So the former host and
   the new one go out in the same response (`mapper.serviceMoves`, `ServedService.FormerHosts`).
-- S4: `installLocked` keeps writes to Services waiting until the policy is stored or put back.
+- S4: `installLocked` keeps writes to Services waiting until the policy is stored or put back,
+  which can take seconds with a slow database. So `serviceLists.settled` never runs on the
+  goroutine that sends a machine its first map.
 
 What to know for the next steps:
 
