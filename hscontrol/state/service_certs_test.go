@@ -91,10 +91,26 @@ func TestServiceCertChanges(t *testing.T) {
 			func() error { return l.WithdrawServiceHost("svc:web", id) },
 			nil,
 		},
-		{"expired", expire(-time.Minute), []string{"box"}},
-		{"valid again", expire(time.Hour), []string{"box", "db"}},
-		{"no device approval", approve(false), []string{}},
-		{"device approval", approve(true), []string{"box", "db"}},
+		{
+			"expired",
+			expire(-time.Minute),
+			[]string{"box"},
+		},
+		{
+			"valid again",
+			expire(time.Hour),
+			[]string{"box", "db"},
+		},
+		{
+			"no device approval",
+			approve(false),
+			[]string{},
+		},
+		{
+			"device approval",
+			approve(true),
+			[]string{"box", "db"},
+		},
 		{
 			"untagged",
 			func() error {

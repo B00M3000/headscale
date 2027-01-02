@@ -39,12 +39,15 @@ func newCertNet(t *testing.T, options ...servertest.ServerOption) *certNet {
 	n := &certNet{
 		serveNet: &serveNet{
 			T: t,
-			srv: servertest.NewServer(t, append([]servertest.ServerOption{
-				servertest.WithServices(),
-				servertest.WithMagicDNS(realDomain),
-				servertest.WithCertificates(provider),
-				servertest.WithNodeStoreBatchTimeout(time.Millisecond),
-			}, options...)...),
+			srv: servertest.NewServer(t, append(
+				[]servertest.ServerOption{
+					servertest.WithServices(),
+					servertest.WithMagicDNS(realDomain),
+					servertest.WithCertificates(provider),
+					servertest.WithNodeStoreBatchTimeout(time.Millisecond),
+				},
+				options...,
+			)...),
 			users: map[string]*types.User{},
 		},
 		provider: provider,
@@ -396,29 +399,41 @@ func TestServiceCertHostsNothing(t *testing.T) {
 
 	sent := func(options ...servertest.ServerOption) (string, string) {
 		provider := &dnstest.Provider{}
-		srv := servertest.NewServer(t, append([]servertest.ServerOption{
-			servertest.WithMagicDNS(realDomain),
-			servertest.WithCertificates(provider),
-		}, options...)...)
+		srv := servertest.NewServer(t, append(
+			[]servertest.ServerOption{
+				servertest.WithMagicDNS(realDomain),
+				servertest.WithCertificates(provider),
+			},
+			options...,
+		)...)
 		_, _, err := srv.State().UpdatePolicy([]byte(`{` + realMembers + `"acls": []}`))
 		require.NoError(t, err)
 
 		user := srv.CreateUser(t, "alice")
-		first := servertest.NewClient(t, srv, "host",
-			servertest.WithUser(user), servertest.WithTags("tag:web"))
+		first := servertest.NewClient(
+			t,
+			srv,
+			"host",
+			servertest.WithUser(user),
+			servertest.WithTags("tag:web"),
+		)
 
 		if srv.State().ServicesEnabled() {
 			_, err = srv.State().CreateService("svc:web", nil)
 			require.NoError(t, err)
-			require.NoError(
-				t,
-				srv.State().ApproveServiceHost("svc:web", findNodeID(t, srv, "host")),
-			)
+
+			err = srv.State().ApproveServiceHost("svc:web", findNodeID(t, srv, "host"))
+			require.NoError(t, err)
 			first.WaitForCondition(t, "the host has both", 10*time.Second, hasNames(2))
 		}
 
-		c := servertest.NewClient(t, srv, "idle",
-			servertest.WithUser(user), servertest.WithTags("tag:web"))
+		c := servertest.NewClient(
+			t,
+			srv,
+			"idle",
+			servertest.WithUser(user),
+			servertest.WithTags("tag:web"),
+		)
 		c.WaitForCondition(t, "a name", 10*time.Second, hasNames(1))
 
 		nm := c.Netmap()

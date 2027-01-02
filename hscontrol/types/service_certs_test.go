@@ -57,7 +57,11 @@ func TestCertDomains(t *testing.T) {
 		change   func(*Config)
 		want     []string
 	}{
-		{name: "hosts nothing", node: "box", want: []string{"box." + base}},
+		{
+			name: "hosts nothing",
+			node: "box",
+			want: []string{"box." + base},
+		},
 		{
 			name:  "own name first, whatever the order of the names",
 			node:  "box",
@@ -81,15 +85,29 @@ func TestCertDomains(t *testing.T) {
 				c.DNSConfig.Certificates.Enabled = false
 			},
 		},
-		{name: "waits for approval", node: "box", pending: true, hosts: []string{"web"}},
+		{
+			name:    "waits for approval",
+			node:    "box",
+			pending: true,
+			hosts:   []string{"web"},
+		},
 		{
 			// Without its own name first, tsnet would take web for it.
 			name:  "own name is an extra record",
 			node:  "printer",
 			hosts: []string{"web"},
 		},
-		{name: "own name has upper case", node: "Box", hosts: []string{"web"}},
-		{name: "own name too long", node: long, base: longBase, hosts: []string{"web"}},
+		{
+			name:  "own name has upper case",
+			node:  "Box",
+			hosts: []string{"web"},
+		},
+		{
+			name:  "own name too long",
+			node:  long,
+			base:  longBase,
+			hosts: []string{"web"},
+		},
 		{
 			name:     "own name not isolated",
 			node:     "box",
@@ -175,7 +193,12 @@ func TestCertDomains(t *testing.T) {
 
 			assert.Equal(t, tt.want, node.CertDomains(cfg))
 
-			tn, err := node.TailNode(0, func(NodeID) []netip.Prefix { return nil }, cfg, nil)
+			tn, err := node.TailNode(
+				0,
+				func(NodeID) []netip.Prefix { return nil },
+				cfg,
+				nil,
+			)
 			require.NoError(t, err)
 			assert.Equal(t, len(tt.want) > 0, tn.HasCap(nodecap.HTTPS))
 		})
