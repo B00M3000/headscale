@@ -480,6 +480,8 @@ const (
 	ScopeOauthKeysRead                Scope = "oauth_keys:read"
 	ScopePolicyFile                   Scope = "policy_file"
 	ScopePolicyFileRead               Scope = "policy_file:read"
+	ScopeServices                     Scope = "services"
+	ScopeServicesRead                 Scope = "services:read"
 	ScopeUsers                        Scope = "users"
 	ScopeUsersRead                    Scope = "users:read"
 )
@@ -518,6 +520,10 @@ func (e Scope) Valid() bool {
 	case ScopePolicyFile:
 		return true
 	case ScopePolicyFileRead:
+		return true
+	case ScopeServices:
+		return true
+	case ScopeServicesRead:
 		return true
 	case ScopeUsers:
 		return true

@@ -36,7 +36,7 @@ var (
 
 var (
 	errPortNotTCP         = errors.New("has a port that is not TCP")
-	errDisplayNameTooLong = errors.New("has a display name over the limit")
+	errDisplayNameTooLong = errors.New("has a display name longer than 64 characters")
 	errTextHasNUL         = errors.New("has a NUL character in its text")
 )
 

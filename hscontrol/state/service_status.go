@@ -87,6 +87,9 @@ type serviceOffer struct {
 	svc  *tailcfg.VIPService
 }
 
+// ServicesEnabled reports whether services.enabled is set.
+func (s *State) ServicesEnabled() bool { return s.serviceStore != nil }
+
 // ServicesStatus returns every Service, and every Service that a machine
 // offers and nobody defined, each by name. Both are empty with Services off.
 func (s *State) ServicesStatus() ([]ServiceStatus, []ServiceStatus) {

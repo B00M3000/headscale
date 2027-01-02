@@ -84,7 +84,11 @@ func TestServicesStatus(t *testing.T) {
 	// What nobody created comes apart.
 	_, undefined := l.ServicesStatus()
 	require.Len(t, undefined, 1)
-	assert.Equal(t, tailcfg.ServiceName("svc:db"), undefined[0].Name)
+	assert.Equal(
+		t,
+		tailcfg.ServiceName("svc:db"),
+		undefined[0].Name,
+	)
 	assert.Equal(
 		t,
 		[]string{

@@ -1327,6 +1327,8 @@ components:
         - feature_settings:read
         - users
         - users:read
+        - services
+        - services:read
       type: string
     SetNodeApprovalBody:
       additionalProperties: false

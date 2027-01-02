@@ -23,7 +23,9 @@ import (
 
 	"github.com/juanfont/headscale/hscontrol/servertest"
 	"github.com/juanfont/headscale/hscontrol/types/testcapture"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	tsclient "tailscale.com/client/tailscale/v2"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/netmap"
@@ -186,9 +188,9 @@ func (n *nameReplay) applyStep(t *testing.T, step testcapture.Step) map[int]apiA
 	return answers
 }
 
-// service replays the steps about Tailscale Services on State, as the API for
-// them is not there yet, and reports whether a was one. The viewer's own DNS
-// answers follow from the records it was sent, which checks compares.
+// service replays the steps about Tailscale Services, and reports whether a was
+// one. The viewer's own DNS answers follow from the records it was sent, which
+// checks compares.
 func (n *nameReplay) service(
 	t *testing.T,
 	stepName string,
@@ -207,45 +209,65 @@ func (n *nameReplay) service(
 		return apiAnswer{}, false
 	}
 
-	name, one := strings.CutPrefix(a.Path, "/tailnet/-/vip-services/")
-	if !one {
-		return apiAnswer{}, true
+	status, body := n.call(t, a.Method, "/api/v2"+a.Path, a.Body)
+
+	n.learnVIPs(t, a.Response, n.saasVIPs)
+	n.learnVIPs(t, body, n.hsVIPs)
+	assert.Equal(
+		t,
+		n.renderServiceAnswer(a.Response, n.saasVIPs),
+		n.renderServiceAnswer(body, n.hsVIPs),
+		"%s: %s %s",
+		stepName,
+		a.Method,
+		a.Path,
+	)
+
+	return apiAnswer{status, body}, true
+}
+
+// learnVIPs adds the addresses of the Service that body describes, if it does,
+// to vips.
+func (n *nameReplay) learnVIPs(
+	t *testing.T,
+	body []byte,
+	vips map[netip.Addr]string,
+) {
+	t.Helper()
+
+	var svc *tsclient.Service
+	require.NoError(t, json.Unmarshal(body, &svc))
+
+	if svc == nil {
+		return
 	}
 
-	switch a.Method {
-	case http.MethodPut:
-		var saas tailcfg.VIPService
-		require.NoError(t, json.Unmarshal(a.Body, &saas), "%s: %s", stepName, a.Path)
+	for _, addr := range svc.Addrs {
+		ip := netip.MustParseAddr(addr)
+		vips[ip] = vipAlias(svc.Name, ip)
+	}
+}
 
-		svc, err := n.srv.State().CreateService(saas.Name, saas.Ports)
-		if err != nil {
-			return apiAnswer{http.StatusConflict, []byte(err.Error())}, true
-		}
-
-		var answer struct {
-			Addrs []netip.Addr `json:"addrs"`
-		}
-		require.NoError(
-			t,
-			json.Unmarshal(a.Response, &answer),
-			"%s: %s",
-			stepName,
-			a.Path,
-		)
-		require.Len(t, answer.Addrs, len(svc.IPs()))
-
-		for i, ip := range svc.IPs() {
-			require.Equal(t, answer.Addrs[i].Is4(), ip.Is4())
-
-			n.saasVIPs[answer.Addrs[i]] = vipAlias(name, ip)
-			n.hsVIPs[ip] = vipAlias(name, ip)
-		}
-	case http.MethodDelete:
-		err := n.srv.State().DeleteService(tailcfg.ServiceName(name))
-		require.NoError(t, err, "%s: %s", stepName, a.Path)
+// renderServiceAnswer is body with the addresses of Services by alias, and,
+// of an error, its message alone: Headscale adds the status and who has the
+// name.
+func (n *nameReplay) renderServiceAnswer(
+	body []byte,
+	vips map[netip.Addr]string,
+) string {
+	var failed struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &failed) == nil && failed.Message != "" {
+		return failed.Message
 	}
 
-	return apiAnswer{status: http.StatusOK}, true
+	text := canonicalJSON(string(body))
+	for ip, name := range vips {
+		text = strings.ReplaceAll(text, `"`+ip.String()+`"`, `"`+name+`"`)
+	}
+
+	return text
 }
 
 // vipAlias is what both sides' address of a Service is compared as.
