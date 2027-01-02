@@ -129,6 +129,19 @@ func TestCertDomains(t *testing.T) {
 			hosts: []string{"lab", "web"},
 			want:  []string{"box." + base, "web." + base},
 		},
+		{
+			// dns.base_domain may end in a dot.
+			name:  "extra records with a dot after the base domain",
+			node:  "box",
+			base:  base + ".",
+			hosts: []string{"lab", "printer", "web"},
+			want:  []string{"box." + base + ".", "web." + base + "."},
+		},
+		{
+			name: "own name is an extra record, with a dot after the base domain",
+			node: "printer",
+			base: base + ".",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &Config{}

@@ -1327,6 +1327,9 @@ func (c *Config) HasExtraRecord(name string) bool {
 // a subdomain of it. Case is ignored, as in TLS name matching; name is
 // lowercase.
 func (c *Config) extraRecordAt(name string, orBelow bool) bool {
+	// dns.base_domain may end in a dot, and then name does.
+	name = strings.TrimSuffix(name, ".")
+
 	records := c.DNSConfig.ExtraRecords
 	if c.dns != nil {
 		c.dns.mu.RLock()

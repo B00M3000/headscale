@@ -460,8 +460,9 @@ What was decided:
 - S6: an expired machine is still sent its own name, as before this step, while every challenge
   of it is refused. The names of Services are gone at once.
 - S6: a challenge that is published stays when the approval is withdrawn, for up to 10 minutes
-  and the propagation timeout. The machine can finish the order it began. `docs/ref/services.md`
-  says so.
+  and the propagation timeout. The machine can finish the order it began. Let's Encrypt also
+  remembers a proof for up to 30 days for the same account, and asks for no challenge in that
+  time. Headscale can change neither, and `docs/ref/services.md` says so.
 
 What to know for the next steps:
 

@@ -133,14 +133,18 @@ have to offer the Service. While a node or an [extra DNS record](dns.md#setting-
 Service, or an extra DNS record is below it, nobody gets one.
 
 Withdrawing the approval, deleting the Service, removing the tag and expiry take effect at once: Headscale refuses the
-next request, and a connected host stops using the name. Two things outlast that:
+next request, and a connected host stops using the name. Three things outlast that:
 
 - **A certificate that was issued stays valid until it expires**, which is up to 90 days with Let's Encrypt. Headscale
   cannot revoke it. The host still has the key, so anybody who can send the traffic of the Service to it is not warned.
   Within the tailnet the name leads to the nodes that Headscale chooses.
 - **A challenge that was just published** stays in the DNS for up to 10 minutes, plus
   [`dns.challenge.propagation_timeout`](configuration-options.md#dns.challenge.propagation_timeout). The host can finish
-  an order that it began before, and cannot begin another.
+  an order that it began before.
+- **Let's Encrypt remembers that a host proved the name**, and asks that host for no challenge [for up to 30
+  days](https://letsencrypt.org/docs/faq/), which it plans to shorten. The Tailscale client orders no certificate for a
+  name it may not have, but somebody who controls the host can, with the key of its Let's Encrypt account, and Headscale
+  is not asked. If you withdraw a host because you do not trust it, delete the Service and create it under another name.
 
 ### Limits
 
