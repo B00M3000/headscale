@@ -167,6 +167,26 @@ func TestChallengesHoldsForUnansweredValue(t *testing.T) {
 	})
 }
 
+// TestChallengesGoneClientIsUnanswered: a client that is gone was not answered,
+// also when nothing held its value back.
+func TestChallengesGoneClientIsUnanswered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestChallenges(&dnstest.Provider{})
+		defer c.Close(t.Context())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for range 50 {
+			require.ErrorIs(
+				t,
+				c.Present(ctx, testOwner, serviceName, "value-1"),
+				context.Canceled,
+			)
+		}
+	})
+}
+
 // TestChallengesHoldsForValueAboutToBeShown: of two hosts that order at once,
 // the second is held although the first has no answer yet, and not the first.
 func TestChallengesHoldsForValueAboutToBeShown(t *testing.T) {

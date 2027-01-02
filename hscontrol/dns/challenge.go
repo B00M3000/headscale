@@ -162,9 +162,11 @@ func (c *Challenges) PresentFor(
 	if err == nil {
 		select {
 		case <-ctx.Done():
-			err = ctx.Err()
 		case <-time.After(time.Until(c.hold(k))):
 		}
+
+		// Both can be ready, and a client that is gone got no answer.
+		err = ctx.Err()
 	}
 
 	c.mu.Lock()
