@@ -804,10 +804,17 @@ func TestServiceViewFollowsAccess(t *testing.T) {
 // TestServiceAccessOfASubnet: a subnet router acts for the machines behind it,
 // as it does for peers.
 func TestServiceAccessOfASubnet(t *testing.T) {
+	// 10.1.0.0/24 of site 7, by 4via6.
+	const site = "fd7a:115c:a1e0:b1a:0:7:a01:0/120"
+
 	l := newServiceLab(t)
 	l.setPolicy(
 		webApprover,
-		`"acls": [{"action": "accept", "src": ["10.1.0.0/24"], "dst": ["svc:web:443"]}]`,
+		`"acls": [{
+			"action": "accept",
+			"src": ["10.1.0.0/24", "100.64.0.200", "`+site+`"],
+			"dst": ["svc:web:443"]
+		}]`,
 	)
 	l.create("svc:web")
 
@@ -816,18 +823,32 @@ func TestServiceAccessOfASubnet(t *testing.T) {
 
 	router := l.join("router")
 	lan := []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}
+	tailnet := netip.MustParsePrefix("100.64.0.0/10")
 	l.nodeStore.UpdateNode(router.ID(), func(n *types.Node) {
-		n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: lan}
+		n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{
+			lan[0], tailnet, netip.MustParsePrefix(site),
+		}}
 	})
 
 	node, _ := l.GetNodeByID(router.ID())
 	require.Empty(t, l.ServicesFor(node))
 
-	_, _, err := l.SetApprovedRoutes(router.ID(), lan)
-	require.NoError(t, err)
+	for _, tt := range []struct {
+		route netip.Prefix
+		sees  bool
+	}{
+		{route: netip.MustParsePrefix(site), sees: true},
+		// It covers a source, and stands for none of the nodes.
+		{route: tailnet},
+		{route: lan[0], sees: true},
+	} {
+		_, _, err := l.SetApprovedRoutes(router.ID(), []netip.Prefix{tt.route})
+		require.NoError(t, err)
 
-	node, _ = l.GetNodeByID(router.ID())
-	require.Len(t, l.ServicesFor(node), 1)
+		node, _ = l.GetNodeByID(router.ID())
+		require.Equal(t, tt.sees, len(l.ServicesFor(node)) == 1, "%s", tt.route)
+	}
+
 	require.Equal(
 		t,
 		[]types.NodeID{host.ID()},

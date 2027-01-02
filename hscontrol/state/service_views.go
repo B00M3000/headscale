@@ -7,6 +7,8 @@ import (
 
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
+	"go4.org/netipx"
+	"tailscale.com/net/tsaddr"
 )
 
 // What each node is told of Services: those it serves, and those the policy
@@ -55,7 +57,9 @@ func onlyIPv6(addrs []netip.Addr) []netip.Addr {
 // visibleServices returns those of served that node serves or may reach. A
 // rule gives access to a Service when it has the node, or a subnet it routes,
 // as a source and an address of the Service as a destination, as for a peer:
-// whatever the port, and also for a capability alone.
+// whatever the port, and also for a capability alone. A route in the range of
+// the nodes brings no source: behind it there are none of the nodes' addresses,
+// though it covers them.
 func (s *State) visibleServices(
 	node types.NodeView,
 	served []ServedService,
@@ -79,7 +83,7 @@ func (s *State) visibleServices(
 		matchers = nil
 	}
 
-	ips, routes := node.IPs(), types.RouteRanges(node.SubnetRoutes())
+	ips, routes := node.IPs(), s.rangesBehind(node)
 
 	for i := range matchers {
 		if hidden == 0 {
@@ -121,6 +125,40 @@ func (s *State) visibleServices(
 	}
 
 	return out
+}
+
+// rangesBehind returns the addresses that node routes for machines that are no
+// nodes: its subnet routes without the range of the nodes, except for 4via6.
+func (s *State) rangesBehind(node types.NodeView) []netipx.IPRange {
+	routes := node.SubnetRoutes()
+	if len(routes) == 0 {
+		return nil
+	}
+
+	var b netipx.IPSetBuilder
+
+	for _, r := range routes {
+		b.AddPrefix(r)
+	}
+
+	for _, p := range []*netip.Prefix{s.cfg.Prefixes.V4, s.cfg.Prefixes.V6} {
+		if p != nil {
+			b.RemovePrefix(*p)
+		}
+	}
+
+	for _, r := range routes {
+		if tsaddr.IsViaPrefix(r) {
+			b.AddPrefix(r)
+		}
+	}
+
+	ranges, err := b.IPSet()
+	if err != nil {
+		return nil
+	}
+
+	return ranges.Ranges()
 }
 
 // FormerServiceHosts returns the nodes that the node id may hold with an

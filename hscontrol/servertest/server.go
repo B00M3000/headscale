@@ -454,6 +454,7 @@ func (s *TestServer) MemNet() *memnet.Network {
 // node, as a reload of dns.extra_records_path does.
 func (s *TestServer) SetExtraRecords(records []tailcfg.DNSRecord) {
 	s.cfg.SetExtraRecords(records)
+	s.st.WarnNodesHoldingExtraRecords()
 	s.App.Change(change.ExtraRecords())
 }
 

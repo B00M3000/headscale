@@ -627,8 +627,8 @@ func TestSetServices(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestServicePeerFilters: nobody has an address of a Service yet, so no
-// node's own packet filter has a rule for it.
+// TestServicePeerFilters: while no machine serves a Service, no node's own
+// packet filter has a rule for it.
 func TestServicePeerFilters(t *testing.T) {
 	pm := serviceManager(
 		t,

@@ -5,6 +5,7 @@ package servertest_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -33,10 +34,11 @@ import (
 
 const (
 	realDomain = "ts.example.com"
+	realCap    = "example.com/cap/x"
 
 	// realMembers is what every policy here has beside its rules.
 	realMembers = `
-		"tagOwners": {"tag:web": []},
+		"tagOwners": {"tag:web": [], "tag:other": []},
 		"autoApprovers": {"services": {"svc:grafana": ["tag:web"]}},`
 	realAllowAll = `{` + realMembers + `
 		"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]
@@ -252,6 +254,22 @@ func (n *realNet) read(from *tsnet.Server, addr string) (string, error) {
 	return string(b), err
 }
 
+// route makes the machine a router for the prefixes, approved for all.
+func (n *realNet) route(ts *tsnet.Server, prefixes ...netip.Prefix) {
+	n.Helper()
+	n.prefs(ts, &ipn.MaskedPrefs{
+		Prefs: ipn.Prefs{AdvertiseRoutes: prefixes}, AdvertiseRoutesSet: true,
+	})
+
+	_, c, err := n.srv.State().SetApprovedRoutes(n.id(ts), prefixes)
+	require.NoError(n, err)
+	n.srv.App.Change(c)
+	n.eventually(func(c *assert.CollectT) {
+		node, _ := n.srv.State().GetNodeByID(n.id(ts))
+		assert.NotEmpty(c, node.SubnetRoutes())
+	}, "it announces its routes")
+}
+
 func (n *realNet) eventually(check func(c *assert.CollectT), msg string) {
 	n.Helper()
 	require.EventuallyWithT(n, check, 45*time.Second, 50*time.Millisecond, msg)
@@ -418,6 +436,97 @@ func TestServiceRealClients(t *testing.T) {
 		wg.Wait()
 		n.requireNothing(n.bob)
 	})
+}
+
+// TestServiceRealPolicies: a Service works beside autogroup:self, via and an
+// app capability, and on a host with routes of its own; those stay closed to
+// a machine with access to the Service only.
+func TestServiceRealPolicies(t *testing.T) {
+	t.Parallel()
+
+	const grafana = `
+		{"src": ["alice@"], "dst": ["svc:grafana"], "ip": ["tcp:80", "tcp:5432"]}`
+
+	lan := netip.MustParsePrefix("10.77.0.0/24")
+
+	for name, tt := range map[string]struct {
+		grants string
+		routes bool
+		caps   string
+	}{
+		"routes": {caps: `null`, grants: grafana, routes: true},
+		"autogroup:self": {caps: `null`, grants: grafana + `,
+			{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}`},
+		"via": {caps: `null`, routes: true, grants: grafana + `,
+			{"src": ["bob@"], "dst": ["` + lan.String() + `"], "via": ["tag:web"], "ip": ["*"]}`},
+		"capability": {caps: `[{"role": "admin"}]`, grants: grafana + `,
+			{"src": ["alice@"], "dst": ["svc:grafana"], "app": {"` + realCap + `": [{"role": "admin"}]}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			n := newRealNet(t, `{`+realMembers+`"grants": [`+tt.grants+`]}`)
+			if tt.routes {
+				n.route(n.host, lan)
+			}
+
+			n.requireReaches(n.alice)
+			n.requireNothing(n.bob)
+
+			// What an app behind the Service asks its tailscaled. The header
+			// Tailscale-App-Capabilities that serve adds has only what alice
+			// may do on the machine itself.
+			lc, err := n.host.LocalClient()
+			require.NoError(t, err)
+
+			v4, _ := n.alice.TailscaleIPs()
+			who, err := lc.WhoIsForService(t.Context(), v4.String(), "svc:grafana")
+			require.NoError(t, err)
+
+			values, err := json.Marshal(who.CapMap[realCap])
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.caps, string(values))
+
+			if !tt.routes {
+				return
+			}
+
+			for _, p := range n.netmapOf(n.alice).Peers {
+				assert.NotContains(t, p.AllowedIPs().AsSlice(), lan)
+			}
+
+			_, err = n.read(n.alice, "10.77.0.1:80")
+			require.Error(t, err)
+		})
+	}
+}
+
+// TestServiceRealRouterCannotTakeIt: a router approved for every address of
+// the tailnet and for those of the Service gets none of its traffic, also
+// from a machine that accepts routes.
+func TestServiceRealRouterCannotTakeIt(t *testing.T) {
+	t.Parallel()
+
+	n := newRealNet(t, realAllowAll)
+	n.route(
+		n.bob,
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+		netip.PrefixFrom(*n.svc.IPv4, 32),
+		netip.PrefixFrom(*n.svc.IPv6, 128),
+	)
+	n.prefs(n.alice, &ipn.MaskedPrefs{
+		Prefs: ipn.Prefs{RouteAll: true}, RouteAllSet: true,
+	})
+	n.eventually(func(c *assert.CollectT) {
+		var routes []netip.Prefix
+		for _, p := range n.netmapOf(n.alice).Peers {
+			routes = append(routes, p.AllowedIPs().AsSlice()...)
+		}
+
+		assert.Contains(c, routes, netip.MustParsePrefix("100.64.0.0/10"))
+	}, "the range goes to the router")
+	n.requireReaches(n.alice)
 }
 
 // TestServiceRealClientLosesHost: what a machine with access sees as its host
