@@ -751,6 +751,9 @@ type stepReplay struct {
 	// interactive, when set, picks the joins and logins replayed as a login
 	// approved by the key's user instead of with the key.
 	interactive func(step testcapture.Step, a testcapture.Action) bool
+
+	// joinOptions, when set, adds options to each client that joins.
+	joinOptions func(alias string) []servertest.ClientOption
 }
 
 func newStepReplay(
@@ -1008,6 +1011,10 @@ func (r *stepReplay) join(
 	}
 
 	opts = append(opts, servertest.WithHostinfo(hi.Clone()))
+
+	if r.joinOptions != nil {
+		opts = append(opts, r.joinOptions(a.Node)...)
+	}
 
 	if approve != nil {
 		opts = append(opts, servertest.WithInteractiveLogin(approve))

@@ -129,12 +129,7 @@ func (m *mapper) serviceMoves(
 	nodeID types.NodeID,
 	changed []types.NodeID,
 ) (all, dropped []types.NodeID) {
-	node, ok := m.state.GetNodeByID(nodeID)
-	if !ok || len(changed) == 0 {
-		return changed, nil
-	}
-
-	former := m.state.FormerServiceHosts(node, changed)
+	former := m.state.FormerServiceHosts(nodeID, changed)
 	if len(former) == 0 {
 		return changed, nil
 	}

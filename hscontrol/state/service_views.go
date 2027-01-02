@@ -123,12 +123,21 @@ func (s *State) visibleServices(
 	return out
 }
 
-// FormerServiceHosts returns the nodes that node may hold with an address
-// that one of peers has now; see [ServedService.FormerHosts].
+// FormerServiceHosts returns the nodes that the node id may hold with an
+// address that one of peers has now; see [ServedService.FormerHosts].
 func (s *State) FormerServiceHosts(
-	node types.NodeView,
+	id types.NodeID,
 	peers []types.NodeID,
 ) []types.NodeID {
+	if len(peers) == 0 || len(s.nodeStore.Snapshot().services) == 0 {
+		return nil
+	}
+
+	node, ok := s.nodeStore.GetNode(id)
+	if !ok {
+		return nil
+	}
+
 	var former []types.NodeID
 
 	for _, svc := range s.ServicesFor(node) {
@@ -136,9 +145,9 @@ func (s *State) FormerServiceHosts(
 			continue
 		}
 
-		for _, id := range svc.FormerHosts {
-			if id != node.ID() && !slices.Contains(peers, id) {
-				former = append(former, id)
+		for _, host := range svc.FormerHosts {
+			if host != id && !slices.Contains(peers, host) {
+				former = append(former, host)
 			}
 		}
 	}
