@@ -275,6 +275,74 @@ configuration and attributes. At least the following node attributes are current
 }
 ```
 
+## Tailscale Services
+
+!!! warning "Traffic does not reach Services yet"
+
+    Headscale does not support [Tailscale Services](https://tailscale.com/docs/features/tailscale-services) yet. The
+    policy already understands them, but nodes are not told about a Service, and no node can connect to one.
+
+`svc:<name>` stands for the addresses of a Service, such as `svc:grafana`. Upper and lower case are the same. It opens
+the given ports on these addresses only, and nothing else on the nodes that host the Service.
+
+```json title="policy.json"
+{
+  "tagOwners": {
+    "tag:monitoring": ["alice@"]
+  },
+  "grants": [
+    {
+      "src": ["autogroup:member"],
+      "dst": ["svc:grafana"],
+      "ip": ["tcp:443"]
+    }
+  ],
+  "autoApprovers": {
+    "services": {
+      "svc:grafana": ["tag:monitoring"]
+    }
+  },
+  "tests": [
+    {
+      "src": "alice@",
+      "accept": ["svc:grafana:443"]
+    }
+  ]
+}
+```
+
+- A Service can be the destination of an ACL, a grant without `via`, or a policy test. Headscale refuses it everywhere
+  else, and the error names the entry and its place.
+- A Service that does not exist has no addresses, so a rule for it opens nothing. The same is true of every Service while
+  `services.enabled` is off. Rules follow a Service that is created or deleted right away, without a reload.
+- A policy test that names a Service which does not exist fails, in `accept` and in `deny`. Headscale then refuses to
+  store the policy, and a reload keeps the policy in force. At startup, a failed test is only logged.
+  `headscale check policy` does not know your Services and assumes that each one the policy names exists.
+
+### Automatically approve hosts of a Service
+
+A node needs an approval to host a Service. `autoApprovers.services` lists who is approved without an administrator. An
+approver is a tag, a user, a group, `autogroup:member` or `autogroup:tagged`. Only tagged nodes can host a Service, so in
+practice only a tag or `autogroup:tagged` approves a node.
+
+Headscale approves a node once it offers the Service, the Service exists and the policy lists one of its tags, in any
+order. A node that is expired or waits for device approval is not approved.
+
+What ends an approval follows the rules for [automatically approved
+routes](routes.md#automatically-approve-routes-of-a-subnet-router):
+
+- **The node stops offering the Service:** it loses an automatic approval. An approval by an administrator stays. A node
+  that is offline, or that Headscale is waiting for an answer from, has not stopped offering. Neither has one that
+  drains the Service.
+- **The approver is removed from the policy:** nodes that are already approved stay approved. Withdraw the approval to
+  end it.
+- **An administrator withdraws an approval:** it stays withdrawn while the node offers the Service, also after a restart
+  of Headscale, even though the policy still lists the approver. Once the node has stopped offering the Service and offers
+  it again, it is approved again. To keep it out, remove the approver or the tag.
+
+Programs that use `tsnet` stop offering their Services when they start and offer them again shortly after. Each start of
+such a program ends a withdrawal.
+
 ## Network-wide policy options
 
 The following options are applied for the entire tailnet. Consider [node attributes](#node-attributes) for a more

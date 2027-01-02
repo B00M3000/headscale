@@ -77,8 +77,9 @@ var checkPolicy = command.New(command.Spec[checkFileIn, command.Text]{
 The tests run against stand-in users and nodes built from the policy
 itself, one for each user and tag it names, not against your tailnet. A
 host alias or an IP address matches no stand-in, so an SSH test that names
-one is always denied. To test a policy against the users and nodes of a
-running server, use policy set --dry-run.
+one is always denied. Every Service the policy names is assumed to exist.
+To test a policy against the users, nodes and Services of a running server,
+use policy set --dry-run.
 
 The file - reads the policy from stdin, as in
 "generate-policy.sh | headscale check policy -".

@@ -99,6 +99,8 @@ type PolicyManager struct {
 	nodes views.Slice[types.NodeView]
 	// nodesByID indexes nodes; see [PolicyManager.cacheableLocked].
 	nodesByID map[types.NodeID]types.NodeView
+	// services is every Service that exists, see [PolicyManager.SetServices].
+	services Services
 
 	// resolvedPol is pol with its tags indexed and its groups resolved
 	// against users and nodes, see [Policy.withNodesByTag] and
@@ -254,6 +256,12 @@ func (pol *Policy) walkUsernames(fn func(*Username) bool) {
 		check(aa)
 	}
 
+	for _, approvers := range pol.AutoApprovers.Services {
+		for _, aa := range approvers {
+			check(aa)
+		}
+	}
+
 	for _, acl := range pol.ACLs {
 		for _, src := range acl.Sources {
 			check(src)
@@ -319,6 +327,7 @@ func NewPolicyManager(
 	b []byte,
 	users []types.User,
 	nodes views.Slice[types.NodeView],
+	opts ...Option,
 ) (*PolicyManager, error) {
 	policy, err := unmarshalPolicy(b)
 	if err != nil {
@@ -338,6 +347,10 @@ func NewPolicyManager(
 		sshPolicyMap:       xsync.NewMap[types.NodeID, *tailcfg.SSHPolicy](),
 		filterRulesMap:     xsync.NewMap[types.NodeID, []tailcfg.FilterRule](),
 		matchersForNodeMap: xsync.NewMap[types.NodeID, []matcher.Match](),
+	}
+
+	for _, opt := range opts {
+		opt(&pm)
 	}
 
 	_, err = pm.updateLocked()
@@ -378,7 +391,9 @@ func (pm *PolicyManager) updateLocked() (bool, error) {
 	// One tag index and one resolution of every group serve this whole
 	// compile; each step below would otherwise resolve them again for
 	// every rule naming them.
-	pol := pm.pol.withNodesByTag(pm.nodes).withResolvedGroups(pm.users, pm.nodes)
+	pol := pm.pol.withServices(pm.services).
+		withNodesByTag(pm.nodes).
+		withResolvedGroups(pm.users, pm.nodes)
 
 	// Compile all grants once. Both global and per-node filter
 	// rules are derived from these compiled grants.
@@ -822,7 +837,7 @@ func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 	}
 
 	pm.mu.RLock()
-	users, nodes := pm.users, pm.nodes
+	users, nodes, services := pm.users, pm.nodes, pm.services
 	pm.mu.RUnlock()
 
 	err = validateUserReferences(pol, users)
@@ -834,8 +849,10 @@ func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 		}
 	}
 
+	withServices := pol.withServices(services)
+
 	// Before the tests, which compile the policy too.
-	err = pol.withNodesByTag(nodes).
+	err = withServices.withNodesByTag(nodes).
 		withResolvedGroups(users, nodes).
 		checkResolvedDstPorts(users, nodes)
 	if err != nil {
@@ -860,8 +877,8 @@ func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 	// see both classes in a single response instead of having to
 	// fix-and-retry to discover the second one.
 	testErr := multierr.New(
-		evaluateTests(pol, users, nodes),
-		evaluateSSHTests(pol, users, nodes),
+		evaluateTests(withServices, users, nodes),
+		evaluateSSHTests(withServices, users, nodes),
 	)
 	if testErr != nil {
 		return false, testErr
@@ -879,6 +896,7 @@ func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 		Int("tagOwners.count", len(pol.TagOwners)).
 		Int("nodeAttrs.count", len(pol.NodeAttrs)).
 		Int("autoApprovers.routes.count", len(pol.AutoApprovers.Routes)).
+		Int("autoApprovers.services.count", len(pol.AutoApprovers.Services)).
 		Int("tests.count", len(pol.Tests)).
 		Msg("Policy parsed successfully")
 
@@ -915,8 +933,9 @@ func PreparePolicy(
 	b []byte,
 	users types.Users,
 	nodes views.Slice[types.NodeView],
+	opts ...Option,
 ) (*PreparedPolicy, error) {
-	pm, err := NewPolicyManager(nil, users, nodes)
+	pm, err := NewPolicyManager(nil, users, nodes, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating policy manager: %w", err)
 	}

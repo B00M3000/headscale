@@ -129,6 +129,10 @@ func (s *State) publishApproval(ids []types.NodeID, approved bool) {
 	}
 
 	s.nodeStore.UpdateNodes(updates)
+
+	if approved {
+		s.autoApproveServices(ids...)
+	}
 }
 
 // publishAdmitted publishes the approval a login gave the other profiles of

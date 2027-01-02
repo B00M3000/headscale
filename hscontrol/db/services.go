@@ -4,15 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 
 	"github.com/glebarez/sqlite"
 	"github.com/go-gormigrate/gormigrate/v2"
+	"github.com/juanfont/headscale/hscontrol/db/sqliteconfig"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // servicesSchema holds the tables of [ServicesDB] on PostgreSQL.
@@ -140,6 +143,55 @@ func createServicesSchema(db *gorm.DB) error {
 	return nil
 }
 
+// ReadServices returns the Services stored beside main, which [OpenAsIs]
+// opened, and writes nothing. There are none when Services are off or were
+// never on.
+func ReadServices(cfg *types.Config, main *HSDatabase) ([]types.Service, error) {
+	if !cfg.Services.Enabled {
+		return nil, nil
+	}
+
+	d := &ServicesDB{db: main.DB}
+
+	if cfg.Database.IsSQLite() {
+		path := cfg.ServicesSQLitePath()
+
+		_, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+
+		u, err := sqliteconfig.ReadOnly(path).ToURL()
+		if err != nil {
+			return nil, fmt.Errorf("building sqlite connection URL: %w", err)
+		}
+
+		d.db, err = gorm.Open(
+			sqlite.Open(u),
+			&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("opening the database of Services: %w", err)
+		}
+		defer d.Close()
+	}
+
+	var services []types.Service
+
+	err := d.tx(func(tx *gorm.DB) error {
+		if !tx.Migrator().HasTable(&types.Service{}) {
+			return nil
+		}
+
+		return tx.Order("id").Find(&services).Error
+	})
+	if err != nil {
+		return nil, fmt.Errorf("loading Services: %w", err)
+	}
+
+	return services, nil
+}
+
 // servicesMigrations is every migration of the database of Services, in order.
 // The rules of AGENTS.md hold here too: append, never edit, explicit DDL.
 func servicesMigrations() []*gormigrate.Migration {
@@ -172,6 +224,23 @@ func servicesMigrations() []*gormigrate.Migration {
 )`,
 				} {
 					err := tx.Exec(ddl).Error
+					if err != nil {
+						return err
+					}
+				}
+
+				return nil
+			},
+		},
+		{
+			// Every approval so far is an admin's.
+			ID: "202701021300-service-auto-approvals",
+			Migrate: func(tx *gorm.DB) error {
+				for _, column := range []string{"auto", "withdrawn"} {
+					err := tx.Exec(
+						"ALTER TABLE service_approvals ADD COLUMN " + column +
+							" boolean NOT NULL DEFAULT false",
+					).Error
 					if err != nil {
 						return err
 					}
@@ -288,15 +357,16 @@ func (d *ServicesDB) Delete(id uint64) error {
 	})
 }
 
-// Approve stores an approval, over one the node had for the Service.
-func (d *ServicesDB) Approve(approval *types.ServiceApproval) error {
+// SaveApproval stores what was decided about a node and a Service, over what
+// was decided before.
+func (d *ServicesDB) SaveApproval(approval *types.ServiceApproval) error {
 	return d.tx(func(tx *gorm.DB) error {
 		return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(approval).Error
 	})
 }
 
-// Withdraw removes the approval of a node for a Service.
-func (d *ServicesDB) Withdraw(serviceID uint64, node types.NodeID) error {
+// DeleteApproval removes what was decided about a node and a Service.
+func (d *ServicesDB) DeleteApproval(serviceID uint64, node types.NodeID) error {
 	return d.tx(func(tx *gorm.DB) error {
 		return tx.
 			Where("service_id = ? AND node_id = ?", serviceID, node).

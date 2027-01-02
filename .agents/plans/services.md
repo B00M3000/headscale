@@ -4,9 +4,8 @@ Read [README.md](README.md) first for the order, the status and the working rule
 
 Code references are to this repository at `ecb3f7a0b`. Tailscale client references (`ts:`)
 are to `tailscale/tailscale` at `b3c6c8175` (1.107.0). Search for the symbol if a file has
-moved. Everything here was read, not run, except what is marked "S0:", "S1:" or "S2:". S0 was
-run in the prototype, see "Result of S0" in [README.md](README.md). S1 and S2 are built, with
-tests.
+moved. Everything here was read, not run, except what is marked "S0:" to "S3:". S0 was run in the
+prototype, see "Result of S0" in [README.md](README.md). S1 to S3 are built, with tests.
 
 ## What a Service is
 
@@ -43,6 +42,10 @@ S0: both halves are true. Upstream `v0.30.0-beta.1` refused a database with one 
 - `dns.challenge.provider` with `name: embedded` ("unknown DNS provider"). Without another
   provider, `dns.certificates` has to go as well, so **going back also ends HTTPS certificates
   for machines**.
+
+S3: the policy comes before both. Upstream refuses a policy that names a Service, and with
+such a policy stored it does not start. Remove `autoApprovers.services` and every `svc:` from
+the policy first, in tests too, while this fork still runs.
 
 Rules for the second file:
 
@@ -167,7 +170,7 @@ Done. The code is in `hscontrol/state/services.go`, and the setting is `services
 How it works:
 
 - `State.NodeServices(id)` returns a machine's last checked list and the hash it belongs to.
-  Nothing calls it yet.
+  S3 uses it through `serviceLists.offered`.
 - A machine is asked once its stream is up and its first changes are sent
   (`serveLongPoll` in `hscontrol/poll.go`), and when its `ServicesHash` changes
   (`UpdateNodeFromMapRequest`). A map request that opens a stream asks only once the stream is
@@ -194,8 +197,8 @@ What to know for the next steps:
   refused as duplicates, but a single `svc:Web` is kept as it came. S2 and S6 need lower case.
 - S1: the list says what a machine claims, nothing more. Untagged and expired machines are
   asked too. S4 has to check both.
-- S1: nothing tells the rest of the server that a list changed. S4 has to add that, in
-  `serviceLists.askOnce`, and in `request` and `forget` for a list that goes away.
+- S3: `serviceLists.settled` runs when a machine answered its newest list or reported no
+  Services. It settles the approvals. S4 can tell the other machines from there too.
 - S1: `services` is now a top-level key, so the style test of the configuration docs needed an
   exception for the NixOS options `services.headscale.*`.
 - This is small, general, and a good piece to offer upstream if the owner wants that.
@@ -209,7 +212,7 @@ is the schema `headscale_services`.
 How it works:
 
 - `State` has `CreateService`, `GetService`, `ListServices`, `UpdateService` (ports only),
-  `DeleteService`, `ApproveServiceHost` and `WithdrawServiceHost`. Nothing calls them yet.
+  `DeleteService`, `ApproveServiceHost` and `WithdrawServiceHost`. No API calls them yet.
   Reads come from memory.
 - A name is reserved inside the `NodeStore`'s writer goroutine (`NodeStore.inWriter`), and
   addresses come from the machines' allocator. Those are the two places where machines get
@@ -244,8 +247,8 @@ What to know for the next steps:
   admin gave the name to the Service. Deleting that Service allows it again, but does not tell
   the machine. S5 can queue a self refresh there.
 - S2: no function returns a `change.Change` yet. S4 has to add that to the writes.
-- S2: an approval does not store whether it was automatic. S3 and S5 need that for
-  `approved:auto`, so add a column in a new migration.
+- S3: an approval now stores whether it was automatic (`Service.AutoHosts`). S5 needs that for
+  `approved:auto`.
 - S2: the API shape also has a comment, tags and annotations, which are not stored. Ports are
   checked for form only, so S5 has to refuse what is not TCP.
 - S2: a Service cannot be renamed, and Tailscale's Go client has no call for it either.
@@ -256,12 +259,50 @@ What to know for the next steps:
 
 ### S3. Policy
 
-- `parseAlias` and `AutoApproverPolicy` (`hscontrol/policy/v2/types.go`) know nothing about
-  Services, and a policy with `autoApprovers.services` fails to load today.
-- Allow `svc:` as a destination in ACLs, grants and policy tests, and in `autoApprovers`.
-  Refuse it everywhere else. An unknown Service resolves to nothing and is not an error.
-- Attach the Services to the compiled policy the way `withNodesByTag` does.
-- Offer no approval by a Service's own tags in the first version.
+Done. The code is in `hscontrol/policy/v2/services.go` (the syntax, and who may host) and
+`hscontrol/state/service_policy.go` (the approvals, and telling the policy about Services).
+What an admin has to know is in `docs/ref/policy.md`.
+
+How it works:
+
+- `svc:` is an alias of its own type, `Service`. It is a destination of ACLs, of grants without
+  `via` and of policy tests, and is refused everywhere else. A new place that reads aliases has
+  to refuse it too: see `validateServices` and the places in `TestServiceRefused`.
+- The policy manager holds the addresses of every Service. `serviceStore.updatePolicy` hands
+  them over after each create, delete and change of addresses. Only a policy that names a
+  Service whose addresses changed is compiled again.
+- A Service without addresses is left out of a rule, and a rule with no other destination
+  disappears. An empty destination would have meant "everything" further on.
+- `NodeCanHostService` answers for the policy alone. `autoApproveServices` also checks that the
+  machine is tagged, not expired and approved as a device. It looks at what is so now, so it may
+  run after any change. It runs after an answer of the machine, a new Service, a new policy, and
+  a change of tags, expiry or device approval.
+- An approval has the columns `auto` and `withdrawn`. A withdrawal is stored, because offers
+  are only in memory: after a restart each one looks new, and would be approved again.
+- When a machine stops offering a Service, its automatic approval and its withdrawal are
+  removed. That is known only from a report of no Services, or from the newest list.
+
+What to know for the next steps:
+
+- S3: **a rule that changes with a Service reaches no client yet.** The compiled rules are right
+  at once, but no function returns a `change.Change`. S4 has to send one.
+- S3: an approval stays when the machine loses its tag, expires or loses its device approval. S4
+  and S6 have to check all three for each use, as S2 says.
+- S3: an automatic approval stays when its approver leaves the policy, as for routes.
+- S3: a user, a group and `autogroup:member` are accepted as approvers, as Tailscale does, but
+  match nobody, because only tagged machines can host.
+- S3: `tsnet` clears its Services at each start, so the approval goes and comes back, and a
+  withdrawal ends. `tailscaled` keeps them. S4 should expect the short gap.
+- S3: a client that reconnects may replace its first stream at once. The request for its list
+  is then lost, and the next one goes out after the 10 seconds of the first. The list from
+  before the reconnect stays, but a change made in these seconds is seen late. S4 could end a
+  request when the stream it went to closes.
+- S3: a drained Service is still on the list, so its host keeps the approval.
+- S3: if the policy cannot be compiled with a change of Services, the old rules stay, and the
+  addresses of a deleted Service are not given to anyone else.
+- S3: a policy test about a missing Service fails when an admin saves the policy, and is only
+  logged at startup. `headscale check policy` assumes that each Service named exists.
+- S3: approval by a Service's own tags (`tag:` as a key) is refused.
 
 ### S4. One host, over HTTP and TCP
 

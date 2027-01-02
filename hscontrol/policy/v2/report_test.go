@@ -576,12 +576,13 @@ func TestExplainPlacesEverySpelling(t *testing.T) {
 		"ssh/*/src/*":    `"ssh":[{"action":"accept","dst":["autogroup:self"],"users":["root"],"src":[«"TOKEN"]}]`,
 		"ssh/*/dst/*":    `"ssh":[{"action":"accept","src":["autogroup:member"],"users":["root"],"dst":[«"TOKEN"]}]`,
 		// A user in an SSH destination needs itself as the source, named after.
-		"user ssh/*/dst/*":         `"ssh":[{"action":"accept","users":["root"],"dst":[«"TOKEN"],"src":["TOKEN"]}]`,
-		"nodeAttrs/*/target/*":     `"nodeAttrs":[{"target":[«"TOKEN"]}]`,
-		"autoApprovers/routes/*/*": `"autoApprovers":{"routes":{"10.0.0.0/8":[«"TOKEN"]}}`,
-		"autoApprovers/exitNode/*": `"autoApprovers":{"exitNode":[«"TOKEN"]}`,
-		"tagOwners/*/*":            `"tagOwners":{"tag:a":[«"TOKEN"]}`,
-		"groups/*/*":               `"groups":{"group:ops":[«"TOKEN"]}`,
+		"user ssh/*/dst/*":           `"ssh":[{"action":"accept","users":["root"],"dst":[«"TOKEN"],"src":["TOKEN"]}]`,
+		"nodeAttrs/*/target/*":       `"nodeAttrs":[{"target":[«"TOKEN"]}]`,
+		"autoApprovers/routes/*/*":   `"autoApprovers":{"routes":{"10.0.0.0/8":[«"TOKEN"]}}`,
+		"autoApprovers/exitNode/*":   `"autoApprovers":{"exitNode":[«"TOKEN"]}`,
+		"autoApprovers/services/*/*": `"autoApprovers":{"services":{"svc:web":[«"TOKEN"]}}`,
+		"tagOwners/*/*":              `"tagOwners":{"tag:a":[«"TOKEN"]}`,
+		"groups/*/*":                 `"groups":{"group:ops":[«"TOKEN"]}`,
 		"tests/*": `"acls":[{"action":"accept","src":["bob@"],"dst":["*:22"]}],
 "tests":[«{"src":"bob@","accept":["bob@:80"]},
 «{"src":"bob@","accept":["bob@:81"]}]`,
@@ -787,6 +788,11 @@ func TestExplainPlacesDuplicateKeys(t *testing.T) {
 		"autoApprovers/routes": {
 			`{"autoApprovers":{"routes":{%s}}}`,
 			"",
+			`[]`,
+		},
+		"autoApprovers/services": {
+			`{"autoApprovers":{"services":{%s}}}`,
+			"svc:",
 			`[]`,
 		},
 		"derpMap/HomeParams/RegionScore": {

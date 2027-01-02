@@ -109,6 +109,10 @@ type serviceLists struct {
 	connected func(types.NodeID) bool
 	fetch     func(context.Context, types.NodeID) (ServiceList, error)
 
+	// settled is called, without mu, when a node answered its newest list, or
+	// reported that it offers nothing.
+	settled func(types.NodeID)
+
 	// slots holds one entry for each request in flight.
 	slots chan struct{}
 	wg    sync.WaitGroup
@@ -132,10 +136,48 @@ func newServiceLists(
 
 	return &serviceLists{
 		reported: reported,
+		settled:  func(types.NodeID) {},
 		slots:    make(chan struct{}, maxServiceAsks),
 		lists:    make(map[types.NodeID]ServiceList),
 		asking:   make(map[types.NodeID]chan struct{}),
 	}
+}
+
+// onSettled sets settled, once, before start.
+func (l *serviceLists) onSettled(settled func(types.NodeID)) {
+	if l != nil {
+		l.settled = settled
+	}
+}
+
+// offered returns the Services the node offers by its newest report, in lower
+// case, each with whether it is active: a host that drains a Service still
+// lists it. ok is false when that is not known, as before the node answered.
+// A node that is offline offers what it last did.
+func (l *serviceLists) offered(id types.NodeID) (map[tailcfg.ServiceName]bool, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	hash, ok := l.reported(id)
+	if !ok {
+		return nil, false
+	}
+
+	if hash == "" {
+		return nil, true
+	}
+
+	list, ok := l.lists[id]
+	if !ok || list.Hash != hash {
+		return nil, false
+	}
+
+	offered := make(map[tailcfg.ServiceName]bool, len(list.Services))
+	for _, svc := range list.Services {
+		offered[tailcfg.ServiceName(strings.ToLower(string(svc.Name)))] = svc.Active
+	}
+
+	return offered, true
 }
 
 func (l *serviceLists) start(
@@ -206,10 +248,16 @@ func (l *serviceLists) request(id types.NodeID) {
 		return
 	}
 
+	hash, ok := l.reported(id)
+	if ok && hash == "" {
+		defer l.settled(id)
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	hash, ok := l.reported(id)
+	// Again, under mu: a report that came meanwhile has its own request.
+	hash, ok = l.reported(id)
 	if !ok || hash == "" {
 		delete(l.lists, id)
 
@@ -245,7 +293,13 @@ func (l *serviceLists) ask(
 ) {
 	for try := 1; ; try++ {
 		err := l.askOnce(ctx, id)
-		if err == nil || l.giveUp(id, try, again, err) {
+		if err == nil {
+			l.settled(id)
+
+			return
+		}
+
+		if l.giveUp(id, try, again, err) {
 			return
 		}
 
@@ -328,7 +382,7 @@ func (l *serviceLists) giveUp(
 }
 
 // servicesHash returns the newest [tailcfg.Hostinfo.ServicesHash] of the node,
-// and false if there is no such node.
+// and false if there is none: no such node, or one that reported nothing yet.
 func (s *NodeStore) servicesHash(id types.NodeID) (string, bool) {
 	node, ok := s.GetNode(id)
 	if !ok || !node.Valid() {
@@ -339,7 +393,8 @@ func (s *NodeStore) servicesHash(id types.NodeID) (string, bool) {
 		return hi.ServicesHash(), true
 	}
 
-	return "", true
+	// It has not reported anything.
+	return "", false
 }
 
 // parseServiceList reads the node's raw answer to "GET /vip-services". A list
