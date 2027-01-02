@@ -5,9 +5,10 @@ This is the shared plan for two forks that are built together:
 - **Headscale:** `B00M3000/headscale`, upstream `juanfont/headscale` (this repository)
 - **Headplane:** `B00M3000/headplane`, upstream `tale/headplane`
 
-Last updated 2026-12-31. **Nothing in this plan has been built yet.** It comes from
-reading source and documentation; no code was compiled or run for it. Treat every
-technical claim as "read in the source", and test it before you rely on it.
+Last updated 2027-01-02. In Headplane, H1 to H4 are built and merged. In Headscale, **only
+a throwaway prototype of Services exists** (S0, below); nothing of it is on `main`. Beyond
+what S0 tested, the Headscale plan comes from reading source and documentation: treat such
+a claim as "read in the source", and test it before you rely on it.
 
 ## The goal
 
@@ -40,16 +41,16 @@ changes only these notes.
 
 Headplane, usable on its own:
 
-- [ ] H1. Mark the repository as a fork, turn off upstream-only workflows
-- [ ] H2. Support Headscale 0.30
-- [ ] H3. Connectors list and detail pages
-- [ ] H4. Routes map (first version the owner can use)
+- [x] H1. Mark the repository as a fork, turn off upstream-only workflows
+- [x] H2. Support Headscale 0.30
+- [x] H3. Connectors list and detail pages
+- [x] H4. Routes map (first version the owner can use)
 - [ ] H5. Whole-tailnet map
 - [ ] H6. "Add connector" wizard
 
 Headscale:
 
-- [ ] S0. Throwaway prototype. **If it fails, stop and ask the owner.**
+- [x] S0. Throwaway prototype. All four checks passed, see "Result of S0" below.
 - [ ] S1. Ask machines for their service list
 - [ ] S2. Storage, IPs and names
 - [ ] S3. Policy
@@ -66,9 +67,41 @@ Headscale:
 2. Beside those: S0, then S1 to S5, while H5 and H6 continue.
 3. Domain move, then S6, S7, S8.
 
-**Next up:** H1 and H2. S0 can start at the same time. The owner has **not approved any step
-yet**, so ask first, and ask again after S0 before starting S1. Once they approve a step,
-pushing a branch and opening a pull request in the fork is part of it. Merging is not.
+**Next up:** the owner decides on S1. Approved so far: H1 to H4 and S0, all done. **No other
+step is approved**, so ask before starting one. Once they approve a step, pushing a branch
+and opening a pull request in the fork is part of it. Merging is not.
+
+## Result of S0
+
+Seen on 2027-01-02 at commit [`a087419b`][s0] of the branch `prototype/s0-services`, which is
+never merged. Clients were 1.107.0.
+
+[s0]: https://github.com/B00M3000/headscale/commit/a087419b937211ec94373b0e14d5ab4765094729
+
+| Check                                                                               | Result | How it was seen                                                                                                                                                                                                          |
+| ----------------------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1. A second machine reaches the Service by name, over HTTPS, with accept-routes off | Yes    | `RouteAll` was false, MagicDNS gave the VIPs, and the certificate was for the Service's name only and verified. Over IPv4 and IPv6. Also with the real `tailscaled` and `tailscale serve --service=svc:web` as the host. |
+| 2. The certificate request for the Service's name reaches `/machine/set-dns`        | Yes    | One request, from the host, for `_acme-challenge.web.<base_domain>`. The embedded DNS server answered it. The same request from another machine got 403.                                                                 |
+| 3. It works when the only grant is to the VIPs, and that grant opens nothing else   | Yes    | Refused: another port on the VIP, the same and another port on the host's own address, and a machine outside the grant. Each of them opened under allow-all.                                                             |
+| 4. Upstream `v0.30.0-beta.1` opens the used database once the fork's lines are gone | Yes    | Machines and users were still there, both machines reconnected, and the schema was identical before and after.                                                                                                           |
+
+Run it again from that branch. The tests for checks 1 to 3 passed 5 times in a row:
+
+```bash
+go test ./hscontrol/servertest -run 'TestS0' -count=5 -v
+UPSTREAM_SRC=<checkout of upstream's v0.30.0-beta.1> s0/lab.sh   # check 4, real clients
+```
+
+What it changes for the next steps is in [services.md](services.md), marked "S0:". In short:
+
+- Approving a host must also send it its DNS config again, or HTTPS never starts working.
+- The first HTTPS request can wait for more than 30 seconds.
+- Going back to upstream means removing two blocks from `config.yaml`, and it turns off
+  machine certificates too.
+
+S0 did not test: fetching lists from machines, policies with `autogroup:self` or `via`, hosts
+that are also subnet routers, app capabilities, several hosts, draining, PostgreSQL, a public
+certificate authority, or older clients.
 
 ## Questions still open for the owner
 

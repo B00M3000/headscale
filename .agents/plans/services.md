@@ -4,7 +4,8 @@ Read [README.md](README.md) first for the order, the status and the working rule
 
 Code references are to this repository at `ecb3f7a0b`. Tailscale client references (`ts:`)
 are to `tailscale/tailscale` at `b3c6c8175` (1.107.0). Search for the symbol if a file has
-moved. Everything here was read, not run.
+moved. Everything here was read, not run, except what is marked "S0:". That was run in the
+prototype, see "Result of S0" in [README.md](README.md).
 
 ## What a Service is
 
@@ -29,8 +30,19 @@ work.
 
 On SQLite, `hscontrol/db/db.go` validates the main database against `schema.sql` at every
 start (`squibble.Validate`). Extra tables there would stop upstream Headscale from opening
-the file. A second file should leave the main one untouched, so the owner could return to
-upstream by removing the fork's lines from `config.yaml`. **S0 must prove this.**
+the file. A second file leaves the main one untouched, so the owner can return to
+upstream by removing the fork's lines from `config.yaml`.
+
+S0: both halves are true. Upstream `v0.30.0-beta.1` refused a database with one extra table
+("invalid schema"), and opened the one the prototype had used with `services.sqlite` beside it.
+"The fork's lines" are two blocks, and upstream refuses to start while either is there:
+
+- the settings of Services ("unknown configuration key")
+- `dns.challenge.provider` with `name: embedded` ("unknown DNS provider"). Without another
+  provider, `dns.certificates` has to go as well, so **going back also ends HTTPS certificates
+  for machines**.
+
+Rules for the second file:
 
 - On PostgreSQL, put the tables in their own schema.
 - Foreign keys cannot cross the two files. Delete a host's rows when its node is deleted,
@@ -101,18 +113,20 @@ including tests.
 On a scratch branch, never merged. Record the result of each check in a small pull request
 that updates [README.md](README.md).
 
+Done on 2027-01-02, every check passed. The results are in [README.md](README.md).
+
 **In memory:** two `tsnet` machines against `servertest`, and one hard-coded Service.
 
-- [ ] A second machine reaches the Service **by name, over HTTPS, with `--accept-routes`
+- [x] A second machine reaches the Service **by name, over HTTPS, with `--accept-routes`
       off**.
-- [ ] The certificate request for the Service's name reaches `/machine/set-dns`.
-- [ ] It works with a policy whose only grant has the VIP's addresses as its destination, and
+- [x] The certificate request for the Service's name reaches `/machine/set-dns`.
+- [x] It works with a policy whose only grant has the VIP's addresses as its destination, and
       that grant opens nothing else on the host. `svc:` does not parse until S3. Expect to
       patch the destination checks listed in S4 for this.
 
 **On disk, separately:**
 
-- [ ] A database used by the prototype, with a second file beside it, still opens in a build
+- [x] A database used by the prototype, with a second file beside it, still opens in a build
       of upstream `v0.30.0-beta.1` once the fork's lines are gone from `config.yaml`. Use that
       version: Headscale refuses to go back a minor version, and `hscontrol/db` is the same
       in both.
@@ -130,10 +144,17 @@ Where to start:
 - Hard-code `service-host`, `AllowedIPs`, `PrimaryRoutes`, `ExtraRecords`, the filter rule,
   `CertDomains`, and the Service's name in `validateSetDNS`.
 
-The client's source suggests the first check will pass: a single address in Tailscale's
-range is always routable (`ts:net/routemanager/routemanager.go`).
-Tailscale's own test turns accept-routes on and uses addresses outside its range, so it does
-not prove it. **If any of these fails, stop and ask the owner.**
+A single address in Tailscale's range is always routable
+(`ts:net/routemanager/routemanager.go`), which is why accept-routes can stay off. Tailscale's
+own test turns it on and uses addresses outside its range.
+
+For later tests with `tsnet`:
+
+- `servertest` has no relay, so the first contact between two machines takes about 10 seconds,
+  also to a machine's own address. It is not the Service.
+- A `tsnet` machine without a route to an address falls back to its `SystemDial`. Refuse
+  Tailscale's range there, or a test can reach a real tailnet the computer is on.
+- Set `TS_DEBUG_ACME_DNS_SETTLE=0`, or each certificate takes 30 seconds.
 
 ### S1. Ask machines for their service list
 
@@ -184,13 +205,23 @@ not prove it. **If any of these fails, stop and ask the owner.**
   `ReduceFilterRules`, `destReachesNode` and `reduceCapGrantRule`
   (`hscontrol/policy/policyutil/reduce.go`), `BuildPeerMap` (`hscontrol/policy/v2/policy.go`),
   `CanAccess` and `HasPolicyChange` (`hscontrol/types/node.go`).
+  - S0: with a restricted grant, the Service is unreachable without the change in
+    `ReduceFilterRules`, and also without the one in `BuildPeerMap`. Adding the VIPs to the
+    node addresses at the top of `ReduceFilterRules` covers its fast path and, by
+    reading, the slower one for hosts with routes. `reduceCapGrantRule` reads the addresses
+    itself, and S0 left it alone.
+  - S0 did not run `CanAccess` for a VIP. Only policies with `autogroup:self` or `via` use it
+    for the peer list, so S4 needs a test with one of those.
 - `ReduceFilterRules` has a fast path for nodes without routes and a slower one for nodes
   with routes. Test hosts of both kinds.
 - **Test with a restricted policy as well as allow-all.** A `*` destination already lets
   VIP traffic through, so an allow-all test passes while restricted policies are broken.
 - A moved VIP needs the whole peer sent again. `tailcfg.PeerChange` has no `AllowedIPs`.
-- A policy change does not refresh DNS today. Name the trigger that does, and test a grant
-  being added and removed.
+- A policy change does not refresh DNS today, and **neither does approving a host**. The trigger
+  to use is the self refresh that `DrainSelfRefreshes` (`hscontrol/state/state.go`) sends as a
+  `change.SelfUpdate`, which carries the DNS config. Queue one for each viewer that gains or
+  loses access, and for each host that gains or loses approval. Test a grant being added and
+  removed.
 - Show the name and the `services/` capability only to viewers with access. That is this
   fork's choice; the recording does not show what Tailscale does.
 - Switch `hscontrol/servertest/names_compat_test.go` from faked extra records to the real
@@ -211,6 +242,12 @@ not prove it. **If any of these fails, stop and ask the owner.**
 - `generateDNSConfig` (`hscontrol/mapper/mapper.go`) sends only the machine's own name in
   `CertDomains`. Append the Services it is approved to host. **Keep its own name first**,
   because `tsnet` reads entry 0 as its own name.
+- S0: the usual order is `tailscale serve --service=…` first and approval after. The VIP then
+  reached the host at once, but the new `CertDomains` did not, and every visitor got a TLS error
+  (see S4). With DNS sent at approval it worked, without running `serve` again. Test this
+  order.
+- S0: after it publishes a challenge, the 1.107 client waits 30 seconds before it asks for the
+  certificate. Visitors wait, or time out, until it has one. Say so in the documentation.
 - `validateSetDNS` (`hscontrol/noise.go`) accepts only the machine's own name. Accept a
   Service's name only while the machine is tagged, not expired, approved as a device
   (`Approved()`) **and approved to host that Service**. Apply the other checks of
