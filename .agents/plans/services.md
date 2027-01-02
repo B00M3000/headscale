@@ -472,9 +472,10 @@ What to know for the next steps:
   towards the 5 for one name in 7 days.
 - S6: two hosts may have a challenge for the same name at once, and both values are in the DNS.
   `Challenges.hold` (`hscontrol/dns/challenge.go`) holds a new value back until no resolver of the
-  CA can have the name cached without it. Only values that a client was told to use before the new
-  one was served count, so the holds of several hosts do not add up, and none is longer than 65
-  seconds. Clients before 1.107 do not wait the 30 seconds, so one could meet what the CA cached
+  CA can have the name cached without it. Only a lookup from before the new value was served
+  matters, so the holds of several hosts do not add up, and none is longer than 65 seconds. A
+  value whose client was cut off counts for as long as it is in the DNS: when that client tries
+  again, it finds the value there and asks the CA without asking Headscale. Clients before 1.107 do not wait the 30 seconds, so one could meet what the CA cached
   at the end of a newer client's wait. The hold covers that, for values of another machine only.
 - S6: acme-dns keeps two values for a name, so of three hosts that order within 10 minutes the
   third is refused. For S7, its standby hosts should not all order at once there.

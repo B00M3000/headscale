@@ -60,6 +60,8 @@ type Challenges struct {
 	// name. Issuance is rare, so one lock for every name is enough.
 	mu     sync.Mutex
 	values map[challengeKey]*challengeValue
+	// published counts the values ever published, for their order.
+	published uint64
 	// waiting counts each node's Present calls waiting for propagation, so
 	// duplicate requests cannot pile up DNS queries.
 	waiting map[uint64]int
@@ -81,9 +83,14 @@ type challengeValue struct {
 	// already fired, blocked on the lock behind that use, must not delete
 	// the value.
 	expires time.Time
-	// shownAt is when Present last returned this value as published. It is
-	// zero for a value no client was told to use, which no CA looks up.
+	// shownAt is when Present last returned this value as published.
 	shownAt time.Time
+	// unanswered is set unless the last Present for this value succeeded. A
+	// client that was cut off finds its value in the DNS when it tries
+	// again, and then asks the CA without another Present.
+	unanswered bool
+	// seq orders the values by when they were published.
+	seq uint64
 	// heldUntil is when every cache without this value has expired, see
 	// [Challenges.hold]. It is zero until the nameservers serve the value.
 	heldUntil time.Time
@@ -172,9 +179,13 @@ func (c *Challenges) PresentFor(
 	// at once would let a client that cancels requests in a loop make
 	// headscale call the provider without bound. A success restarts the
 	// lifetime, which is the CA's window to validate.
-	if v, ok := c.values[k]; ok && err == nil {
-		v.shownAt = time.Now()
-		v.expires = v.shownAt.Add(c.lifetime)
+	if v, ok := c.values[k]; ok {
+		v.unanswered = err != nil
+
+		if err == nil {
+			v.shownAt = time.Now()
+			v.expires = v.shownAt.Add(c.lifetime)
+		}
 	}
 
 	return err
@@ -205,6 +216,7 @@ func (c *Challenges) append(ctx context.Context, by Owner, k challengeKey) error
 
 	if ok {
 		v.owner = owner
+		v.unanswered = true
 		v.expires = time.Now().Add(c.lifetime)
 		c.waiting[owner]++
 
@@ -235,11 +247,14 @@ func (c *Challenges) append(ctx context.Context, by Owner, k challengeKey) error
 		stored = got[0]
 	}
 
+	c.published++
 	c.values[k] = &challengeValue{
-		owner:   owner,
-		record:  stored,
-		expires: time.Now().Add(c.lifetime),
-		timer:   time.AfterFunc(c.lifetime, func() { c.expire(detached, k) }),
+		owner:      owner,
+		record:     stored,
+		unanswered: true,
+		seq:        c.published,
+		expires:    time.Now().Add(c.lifetime),
+		timer:      time.AfterFunc(c.lifetime, func() { c.expire(detached, k) }),
 	}
 	c.waiting[owner]++
 
@@ -266,11 +281,12 @@ func (c *Challenges) count(owner uint64) int {
 // Service, or one left by the node that had the name before, may have cached
 // the set without k, so k is held back until that cache has expired.
 //
-// Only a lookup from before k was served can have missed it. So only values
-// shown until now count, k is never held for longer than a cache lives, and
-// what comes later changes nothing: the answer is settled once, and a resend
-// gets the same. Another name, such as the node's name before a rename, is
-// cached on its own.
+// Only a lookup from before k was served can have missed it. So k is never held
+// for longer than a cache lives, however many values there are, and what comes
+// later changes nothing: the answer is settled once, and a resend gets the
+// same. Of several values published at once, the first is not held for the
+// others. Another name, such as the node's name before a rename, is cached on
+// its own.
 func (c *Challenges) hold(k challengeKey) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -289,10 +305,11 @@ func (c *Challenges) hold(k challengeKey) time.Time {
 	v.heldUntil = now
 
 	for other, o := range c.values {
-		if other.fqdn != k.fqdn || other == k || o.shownAt.IsZero() {
+		if other.fqdn != k.fqdn || other == k {
 			continue
 		}
 
+		// The CA's last lookup for the other value that can have missed k.
 		looked := o.shownAt.Add(caLookupDelay)
 		if o.owner != v.owner {
 			// The other node's client may wait before its lookup and this
@@ -300,7 +317,8 @@ func (c *Challenges) hold(k challengeKey) time.Time {
 			looked = looked.Add(clientSettle)
 		}
 
-		if served := now.Add(caLookupDelay); looked.After(served) {
+		served := now.Add(caLookupDelay)
+		if looked.After(served) || (o.unanswered && o.seq < v.seq) {
 			looked = served
 		}
 

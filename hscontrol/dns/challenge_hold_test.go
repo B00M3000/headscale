@@ -142,6 +142,61 @@ func TestChallengesResentValueStillHolds(t *testing.T) {
 	}
 }
 
+// TestChallengesHoldsForUnansweredValue: a client that was cut off finds its
+// value in the DNS later and asks the CA without another request, so its value
+// counts like one that was shown just now.
+func TestChallengesHoldsForUnansweredValue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestChallenges(&dnstest.Provider{})
+		defer c.Close(t.Context())
+
+		present(t, c, testOwner, "value-1")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		require.ErrorIs(
+			t,
+			c.Present(ctx, testOwner+1, serviceName, "value-2"),
+			context.DeadlineExceeded,
+		)
+
+		// Long after value-1 was last looked up.
+		time.Sleep(5 * time.Minute) //nolint:forbidigo // synctest fake clock
+		assert.Equal(t, maxHold, present(t, c, testOwner+2, "value-3"))
+	})
+}
+
+// TestChallengesHoldsForValueAboutToBeShown: of two hosts that order at once,
+// the second is held although the first has no answer yet, and not the first.
+func TestChallengesHoldsForValueAboutToBeShown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestChallenges(&dnstest.Provider{})
+		defer c.Close(t.Context())
+
+		c.wait = func(_ context.Context, _, value string) error {
+			if value == "first" {
+				time.Sleep(time.Second) //nolint:forbidigo // synctest fake clock
+			}
+
+			return nil
+		}
+
+		first := make(chan time.Duration)
+
+		go func() { first <- present(t, c, testOwner, "first") }()
+
+		synctest.Wait()
+
+		second := make(chan time.Duration)
+
+		go func() { second <- present(t, c, testOwner+1, "second") }()
+
+		assert.Equal(t, time.Second, <-first)
+		assert.Equal(t, maxHold, <-second)
+	})
+}
+
 // TestChallengesHoldsForOlderClients: a client from 1.107 on waits before it
 // asks the CA. An older client does not, so it can meet what the CA cached for
 // the other at the end of that wait, however late it orders.
