@@ -296,8 +296,9 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	API APIConfig `koanf:"api"`
 
 	// Services is support for Tailscale Services, `tailscale serve --service`.
-	// It is not finished: a Service works over HTTP and TCP, and nothing but
-	// the code can create one yet.
+	// It is not finished: no other host takes over from one that goes offline.
+	// HTTPS needs `dns.certificates`. See [Tailscale
+	// Services](https://headscale.net/stable/ref/services/).
 	Services ServicesConfig `koanf:"services"`
 
 	// Tuning holds performance settings that rarely need changing.

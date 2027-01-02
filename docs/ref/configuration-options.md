@@ -3468,7 +3468,7 @@ At least 1s. The server estimates the sliding count from the current window and 
 
 ## `services` { #services data-toc-label="services" }
 
-Support for Tailscale Services, `tailscale serve --service`. It is not finished: a Service works over HTTP and TCP, and nothing but the code can create one yet.
+Support for Tailscale Services, `tailscale serve --service`. It is not finished: no other host takes over from one that goes offline. HTTPS needs [`dns.certificates`](#dns.certificates). See [Tailscale Services](services.md).
 
 ??? example "All `services` keys and defaults"
 

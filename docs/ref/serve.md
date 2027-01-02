@@ -9,6 +9,7 @@ on Headscale.
 | `tailscale serve --http=<port>`               | [MagicDNS](dns.md)                                                            |
 | `tailscale serve --https=<port>` (or neither) | MagicDNS and node certificates, see below                                     |
 | `tailscale cert`                              | MagicDNS and node certificates, see below                                     |
+| `tailscale serve --service=svc:<name>`        | The same for each, and a [Tailscale Service](services.md)                     |
 | `tailscale funnel`                            | Not supported, see [#1040](https://github.com/juanfont/headscale/issues/1040) |
 
 ## How a node gets its certificate
@@ -23,7 +24,8 @@ works, which looks up a public DNS record:
    provider](dns.md#dns-01-challenge-provider).
 1. Let's Encrypt looks the record up and issues the certificate. Headscale removes the record later.
 
-A node can only publish the challenge of its own name. The private keys stay on the node.
+A node can only publish the challenge of its own name, and of the [Tailscale Services](services.md#https) it is approved
+to host. The private keys stay on the node.
 
 ## Set up node certificates
 

@@ -319,7 +319,8 @@ its own registration:
 
 !!! warning "Limitations"
 
-    - A node without a registration gets no certificate.
+    - A node without a registration gets no certificate. The name of a [Tailscale Service](services.md#https) needs its
+      own, and so does each of its hosts.
     - A single account (`username`, `password`, `subdomain` and `server_url` instead of `config`) only serves
       Headscale's own certificate. Headscale refuses to start if it is used together with `dns.certificates.enabled`.
 

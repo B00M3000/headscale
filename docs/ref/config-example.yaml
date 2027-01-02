@@ -593,8 +593,9 @@ api:
     window: 10s
 
 # Support for Tailscale Services, `tailscale serve --service`. It is not
-# finished: a Service works over HTTP and TCP, and nothing but the code can
-# create one yet.
+# finished: no other host takes over from one that goes offline. HTTPS needs
+# `dns.certificates`. See [Tailscale
+# Services](https://headscale.net/stable/ref/services/).
 services:
 
   # Makes headscale ask each node which Services it offers, when it connects and
