@@ -4933,7 +4933,7 @@ paths:
         - unauthorized
         - unhealthy
     patch:
-      description: Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+      description: Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
       operationId: updateNode
       parameters:
         - description: "The revision of the node, as its ETag: \"<revision>\". The write is refused with precondition_failed when the node changed; leave it out to write whatever it holds."

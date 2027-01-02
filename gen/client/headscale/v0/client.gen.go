@@ -2214,7 +2214,7 @@ type ClientInterface interface {
 
 	// UpdateNodeWithBody Change the name or the expiry of a node
 	//
-	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 	//
 	// Takes any type of body and a specified content type.
 	//
@@ -2223,7 +2223,7 @@ type ClientInterface interface {
 
 	// UpdateNode Change the name or the expiry of a node
 	//
-	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -2232,7 +2232,7 @@ type ClientInterface interface {
 
 	// UpdateNodeWithApplicationMergePatchPlusJSONBody Change the name or the expiry of a node
 	//
-	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 	//
 	// Takes a body of the `application/merge-patch+json` content type.
 	//
@@ -2940,7 +2940,7 @@ func (c *Client) GetNode(ctx context.Context, id string, reqEditors ...RequestEd
 
 // UpdateNodeWithBody Change the name or the expiry of a node
 //
-// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 //
 // Takes any type of body and a specified content type.
 //
@@ -2959,7 +2959,7 @@ func (c *Client) UpdateNodeWithBody(ctx context.Context, id string, params *Upda
 
 // UpdateNode Change the name or the expiry of a node
 //
-// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 //
 // Takes a body of the `application/json` content type.
 //
@@ -2978,7 +2978,7 @@ func (c *Client) UpdateNode(ctx context.Context, id string, params *UpdateNodePa
 
 // UpdateNodeWithApplicationMergePatchPlusJSONBody Change the name or the expiry of a node
 //
-// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 //
 // Takes a body of the `application/merge-patch+json` content type.
 //
@@ -6137,7 +6137,7 @@ type ClientWithResponsesInterface interface {
 
 	// UpdateNodeWithBodyWithResponse Change the name or the expiry of a node
 	//
-	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -6146,7 +6146,7 @@ type ClientWithResponsesInterface interface {
 
 	// UpdateNodeWithResponse Change the name or the expiry of a node
 	//
-	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -6155,7 +6155,7 @@ type ClientWithResponsesInterface interface {
 
 	// UpdateNodeWithApplicationMergePatchPlusJSONBodyWithResponse Change the name or the expiry of a node
 	//
-	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+	// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 	//
 	// Takes a body of the `application/merge-patch+json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -14966,7 +14966,7 @@ func (c *ClientWithResponses) GetNodeWithResponse(ctx context.Context, id string
 
 // UpdateNodeWithBodyWithResponse Change the name or the expiry of a node
 //
-// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -14982,7 +14982,7 @@ func (c *ClientWithResponses) UpdateNodeWithBodyWithResponse(ctx context.Context
 
 // UpdateNodeWithResponse Change the name or the expiry of a node
 //
-// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //
@@ -14998,7 +14998,7 @@ func (c *ClientWithResponses) UpdateNodeWithResponse(ctx context.Context, id str
 
 // UpdateNodeWithApplicationMergePatchPlusJSONBodyWithResponse Change the name or the expiry of a node
 //
-// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.
+// Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.
 //
 // Takes a body of the `application/merge-patch+json` content type, and returns a wrapper object for the known response body format(s).
 //

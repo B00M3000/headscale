@@ -182,8 +182,7 @@ func (e *ProblemError) text() string {
 			return s
 		}
 
-		// Of the names of v0, only that of a Service can belong to what
-		// is no object.
+		// What has a name and is no object is a record.
 		if name, _ := p.Details["name"].(string); name != "" {
 			return "the name " + strconv.Quote(name) +
 				" belongs to a DNS record (dns.extra_records)."

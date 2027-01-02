@@ -381,8 +381,11 @@ With -o json the command prints the Service after the change.`,
 	Run: func(c command.Ctx, in servicesSetIn) (clientv0.Service, error) {
 		// A list flag would refuse "", which removes them all.
 		ports := []string{}
+
 		if text, _ := in.Ports.Get(); text != "" {
-			ports = strings.Split(text, ",")
+			for port := range strings.SplitSeq(text, ",") {
+				ports = append(ports, strings.TrimSpace(port))
+			}
 		}
 
 		return clientv0.Got(

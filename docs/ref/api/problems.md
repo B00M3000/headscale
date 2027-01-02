@@ -104,7 +104,7 @@ registration.
 
 - **Status:** 409
 - **Title:** The name is taken
-- **When:** The name belongs to another node, user or Service; `object` is that one, or `null` when an extra DNS record has the name of a Service. The name of a local user is also taken when it equals the email or the provider identifier of another user, without regard to case.
+- **When:** The name belongs to another node, user or Service; `object` is that one, or `null` when an extra DNS record has the name. The name of a local user is also taken when it equals the email or the provider identifier of another user, without regard to case.
 - **`details`:**
     - `name`: the name that is taken, as the request sent it; `object` names the holder as messages do, which for a user can be its email
 

@@ -243,6 +243,42 @@ No node offers it. On a node with a tag, run:
 		check:  servicePorts("grafana", "tcp:80", "tcp:443"),
 	},
 	{
+		name:   "set with a space, as create takes it",
+		args:   `services set grafana --ports "tcp:80, tcp:443"`,
+		stdout: "Service svc:grafana ports: tcp:80, tcp:443.\n",
+		check:  servicePorts("grafana", "tcp:80", "tcp:443"),
+	},
+	{
+		name:   "a node cannot take the name of a Service",
+		args:   "nodes set builder --name grafana",
+		stderr: "Error: the name \"grafana\" belongs to Service svc:grafana.\n",
+		code:   1,
+	},
+	{
+		name: "a node cannot take the name of a record",
+		setup: func(tb testing.TB, f *fixture) {
+			tb.Helper()
+			f.srv.SetExtraRecords([]tailcfg.DNSRecord{
+				{Name: "wiki.example.com", Value: "192.0.2.1"},
+			})
+		},
+		args:   "nodes set builder --name wiki",
+		stderr: "Error: the name \"wiki\" belongs to a DNS record (dns.extra_records).\n",
+		code:   1,
+	},
+	{
+		name: "create over the name of a record",
+		setup: func(tb testing.TB, f *fixture) {
+			tb.Helper()
+			f.srv.SetExtraRecords([]tailcfg.DNSRecord{
+				{Name: "wiki.example.com", Value: "192.0.2.1"},
+			})
+		},
+		args:   "services create wiki",
+		stderr: "Error: the name \"svc:wiki\" belongs to a DNS record (dns.extra_records).\n",
+		code:   1,
+	},
+	{
 		name:   "set no ports",
 		args:   `services set grafana --ports ""`,
 		stdout: "Service svc:grafana has no ports now.\n",
