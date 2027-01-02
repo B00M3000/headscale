@@ -1,6 +1,7 @@
 package servertest_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,7 +15,10 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
+	"tailscale.com/types/logger"
 )
 
 // servicesAnswerTimeout is well below the 10 seconds a request waits for its
@@ -406,4 +410,87 @@ func TestServicesSilentNode(t *testing.T) {
 	})
 
 	require.Less(t, time.Since(done), 5*time.Second, "shutdown waited for the answer")
+}
+
+// TestServicesRealClient reads the list from tailscaled's own code: the hash
+// it reports, and the answer it gives to the request.
+func TestServicesRealClient(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t, servertest.WithServices())
+	user := srv.CreateUser(t, "services")
+	ts := &tsnet.Server{
+		Dir:        t.TempDir(),
+		Hostname:   "real",
+		ControlURL: srv.URL,
+		AuthKey:    srv.CreatePreAuthKey(t, types.UserID(user.ID)),
+		SystemDial: srv.MemNet().Dial,
+		Logf:       logger.Discard,
+	}
+	t.Cleanup(func() { ts.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	status, err := ts.Up(ctx)
+	require.NoError(t, err)
+
+	lc, err := ts.LocalClient()
+	require.NoError(t, err)
+
+	node, ok := srv.State().GetNodeByNodeKey(status.Self.PublicKey)
+	require.True(t, ok)
+
+	id := node.ID()
+
+	requireList := func(want ...*tailcfg.VIPService) {
+		t.Helper()
+
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			list, _ := srv.State().NodeServices(id)
+			assert.ElementsMatch(c, want, list.Services)
+		}, servicesAnswerTimeout, 10*time.Millisecond)
+	}
+
+	// `tailscale serve --service=svc:web 8080` makes these two changes.
+	require.NoError(t, lc.SetServeConfig(ctx, &ipn.ServeConfig{
+		Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+			"svc:web": {
+				TCP: map[uint16]*ipn.TCPPortHandler{80: {TCPForward: "127.0.0.1:8080"}},
+			},
+		},
+	}))
+
+	advertise := func(services ...string) {
+		t.Helper()
+
+		_, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+			Prefs:                ipn.Prefs{AdvertiseServices: services},
+			AdvertiseServicesSet: true,
+		})
+		require.NoError(t, err)
+	}
+	web := &tailcfg.VIPService{
+		Name: "svc:web",
+		Ports: []tailcfg.ProtoPortRange{
+			{Proto: 6, Ports: tailcfg.PortRange{First: 80, Last: 80}},
+		},
+		Active: true,
+	}
+
+	advertise("svc:web")
+	requireList(web)
+
+	// `tailscale serve drain svc:web` keeps it, inactive.
+	advertise()
+
+	web.Active = false
+	requireList(web)
+
+	// `tailscale serve clear svc:web` removes it.
+	require.NoError(t, lc.SetServeConfig(ctx, &ipn.ServeConfig{}))
+	requireList()
+
+	_, ok = srv.State().NodeServices(id)
+	require.False(t, ok)
 }
