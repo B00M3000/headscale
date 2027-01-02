@@ -203,6 +203,7 @@ func TestServiceListsChangeInFlight(t *testing.T) {
 		release := make(chan struct{})
 		f.answer = func(_ context.Context, id types.NodeID) (ServiceList, error) {
 			hash, _ := f.reported(id)
+
 			<-release
 
 			return listOf(hash), nil
@@ -444,6 +445,7 @@ func serviceJSON(t *testing.T, n, p int) string {
 		svc := &tailcfg.VIPService{
 			Name: tailcfg.ServiceName(fmt.Sprintf("svc:s%d", i)),
 		}
+
 		for j := range p {
 			port := uint16(j + 1) //nolint:gosec // small
 			svc.Ports = append(svc.Ports, tailcfg.ProtoPortRange{
@@ -476,9 +478,11 @@ func TestParseServiceList(t *testing.T) {
 	}{
 		{
 			name: "as the client answers",
-			raw: one(`{"Name":"svc:web","Ports":["tcp:443","tcp:8000-8001"],"Active":true},` +
-				`{"Name":"svc:new","Ports":null,"Active":true},` +
-				`{"Name":"svc:tun","Ports":["*"],"Active":false}`),
+			raw: one(
+				`{"Name":"svc:web","Ports":["tcp:443","tcp:8000-8001"],"Active":true},
+				{"Name":"svc:new","Ports":null,"Active":true},
+				{"Name":"svc:tun","Ports":["*"],"Active":false}`,
+			),
 			want: []*tailcfg.VIPService{
 				{
 					Name: "svc:web",
@@ -488,19 +492,39 @@ func TestParseServiceList(t *testing.T) {
 					},
 					Active: true,
 				},
-				{Name: "svc:new", Active: true},
+				{
+					Name:   "svc:new",
+					Active: true,
+				},
 				{
 					Name:  "svc:tun",
 					Ports: []tailcfg.ProtoPortRange{{Ports: tailcfg.PortRangeAny}},
 				},
 			},
 		},
-		{name: "none", raw: ok + `{"ServicesHash":"a"}`},
-		{name: "most services", raw: ok + serviceJSON(t, maxNodeServices, 0)},
-		{name: "most ports", raw: ok + serviceJSON(t, 1, maxServicePorts)},
+		{
+			name: "none",
+			raw:  ok + `{"ServicesHash":"a"}`,
+		},
+		{
+			name: "most services",
+			raw:  ok + serviceJSON(t, maxNodeServices, 0),
+		},
+		{
+			name: "most ports",
+			raw:  ok + serviceJSON(t, 1, maxServicePorts),
+		},
 
-		{name: "no answer", raw: "", wantErr: ErrC2NBadAnswer},
-		{name: "not HTTP", raw: "\x00\xff\r\n\r\n", wantErr: ErrC2NBadAnswer},
+		{
+			name:    "no answer",
+			raw:     "",
+			wantErr: ErrC2NBadAnswer,
+		},
+		{
+			name:    "not HTTP",
+			raw:     "\x00\xff\r\n\r\n",
+			wantErr: ErrC2NBadAnswer,
+		},
 		{
 			name:    "error status",
 			raw:     "HTTP/1.1 404 Not Found\r\n\r\n" + `{"ServicesHash":"a"}`,
@@ -511,9 +535,21 @@ func TestParseServiceList(t *testing.T) {
 			raw:     "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n" + `{"ServicesHash":"a"}`,
 			wantErr: ErrC2NBadAnswer,
 		},
-		{name: "no JSON", raw: ok, wantErr: ErrC2NBadAnswer},
-		{name: "broken JSON", raw: ok + `{"VIPServices":[{`, wantErr: ErrC2NBadAnswer},
-		{name: "wrong type", raw: ok + `{"VIPServices":{}}`, wantErr: ErrC2NBadAnswer},
+		{
+			name:    "no JSON",
+			raw:     ok,
+			wantErr: ErrC2NBadAnswer,
+		},
+		{
+			name:    "broken JSON",
+			raw:     ok + `{"VIPServices":[{`,
+			wantErr: ErrC2NBadAnswer,
+		},
+		{
+			name:    "wrong type",
+			raw:     ok + `{"VIPServices":{}}`,
+			wantErr: ErrC2NBadAnswer,
+		},
 		{
 			name:    "broken port",
 			raw:     one(`{"Name":"svc:web","Ports":["tcp:http"]}`),
@@ -525,14 +561,26 @@ func TestParseServiceList(t *testing.T) {
 			wantErr: ErrC2NBadAnswer,
 		},
 
-		{name: "null service", raw: one(`null`), wantErr: errServicesInvalid},
+		{
+			name:    "null service",
+			raw:     one(`null`),
+			wantErr: errServicesInvalid,
+		},
 		{
 			name:    "null port",
 			raw:     one(`{"Name":"svc:web","Ports":[null]}`),
 			wantErr: errServicesInvalid,
 		},
-		{name: "no name", raw: one(`{"Active":true}`), wantErr: errServicesInvalid},
-		{name: "no prefix", raw: one(`{"Name":"web"}`), wantErr: errServicesInvalid},
+		{
+			name:    "no name",
+			raw:     one(`{"Active":true}`),
+			wantErr: errServicesInvalid,
+		},
+		{
+			name:    "no prefix",
+			raw:     one(`{"Name":"web"}`),
+			wantErr: errServicesInvalid,
+		},
 		{
 			name:    "two labels",
 			raw:     one(`{"Name":"svc:web.example"}`),

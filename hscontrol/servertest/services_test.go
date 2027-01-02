@@ -107,10 +107,11 @@ func newServiceHost(
 	t *testing.T,
 	srv *servertest.TestServer,
 	user *types.User,
-	name string,
 	services ...string,
 ) (*serviceHost, *servertest.TestClient, types.NodeID) {
 	t.Helper()
+
+	const name = "host"
 
 	h := &serviceHost{}
 	hash := h.offer(services...)
@@ -146,7 +147,7 @@ func requireServices(
 		list, ok := srv.State().NodeServices(id)
 		assert.True(c, ok)
 
-		var got []string
+		got := make([]string, 0, len(list.Services))
 		for _, svc := range list.Services {
 			got = append(got, svc.Name.WithoutPrefix())
 		}
@@ -176,7 +177,7 @@ func TestServicesAskedOnConnectAndChange(t *testing.T) {
 
 	srv := servertest.NewServer(t, servertest.WithServices())
 	user := srv.CreateUser(t, "services")
-	h, c, id := newServiceHost(t, srv, user, "host", "web")
+	h, c, id := newServiceHost(t, srv, user, "web")
 
 	requireServices(t, srv, id, "web")
 	quietFor(t, h, 1)
@@ -209,7 +210,7 @@ func TestServicesOffByDefault(t *testing.T) {
 
 	srv := servertest.NewServer(t)
 	user := srv.CreateUser(t, "services")
-	h, c, id := newServiceHost(t, srv, user, "host", "web")
+	h, c, id := newServiceHost(t, srv, user, "web")
 
 	reportServices(t, c, h.offer("web", "db"))
 	c.Reconnect(t)
@@ -225,7 +226,7 @@ func TestServicesOfDeletedNode(t *testing.T) {
 
 	srv := servertest.NewServer(t, servertest.WithServices())
 	user := srv.CreateUser(t, "services")
-	_, _, id := newServiceHost(t, srv, user, "host", "web")
+	_, _, id := newServiceHost(t, srv, user, "web")
 	requireServices(t, srv, id, "web")
 
 	node, ok := srv.State().GetNodeByID(id)
@@ -252,8 +253,12 @@ func TestServicesBadAnswers(t *testing.T) {
 
 	for name, answer := range map[string]http.HandlerFunc{
 		"error status": http.NotFound,
-		"broken JSON":  write(`{"VIPServices":[`),
-		"wrong hash":   write(`{"ServicesHash":"other"}`),
+		"broken JSON": write(
+			`{"VIPServices":[`,
+		),
+		"wrong hash": write(
+			`{"ServicesHash":"other"}`,
+		),
 		"invalid name": write(
 			`{"VIPServices":[{"Name":"web"}],"ServicesHash":"web+db"}`,
 		),
@@ -266,7 +271,7 @@ func TestServicesBadAnswers(t *testing.T) {
 
 			srv := servertest.NewServer(t, servertest.WithServices())
 			user := srv.CreateUser(t, "services")
-			h, c, id := newServiceHost(t, srv, user, "host", "web")
+			h, c, id := newServiceHost(t, srv, user, "web")
 			requireServices(t, srv, id, "web")
 
 			h.setAnswer(answer)
@@ -354,6 +359,8 @@ func TestServicesManyNodes(t *testing.T) {
 
 // TestServicesSilentNode: a node that never answers does not hold up its own
 // stream, other nodes, or the shutdown.
+//
+//nolint:tparallel // the subtest has to end before the test goes on
 func TestServicesSilentNode(t *testing.T) {
 	t.Parallel()
 
@@ -390,7 +397,7 @@ func TestServicesSilentNode(t *testing.T) {
 			10*time.Millisecond,
 		)
 
-		_, _, id := newServiceHost(t, srv, user, "host", "db")
+		_, _, id := newServiceHost(t, srv, user, "db")
 		requireServices(t, srv, id, "db")
 		c.WaitForPeers(t, 1, servicesAnswerTimeout)
 		require.Equal(t, 1, silent.seenCalls(), "the request is still in flight")

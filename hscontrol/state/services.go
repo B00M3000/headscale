@@ -196,6 +196,9 @@ func (l *serviceLists) forget(ids ...types.NodeID) {
 	}
 }
 
+// request is [State.RequestNodeServices].
+//
+//nolint:contextcheck // the goroutine outlives the map request that starts it
 func (l *serviceLists) request(id types.NodeID) {
 	if l == nil {
 		return
