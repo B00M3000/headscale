@@ -30,7 +30,7 @@ const (
 	// plain order. It also bounds how many records one node can make
 	// headscale write. The limit is per node, not per name: a node renames
 	// itself by changing its hostname, and every new name would come with
-	// fresh slots.
+	// fresh slots. Only Services add to it, see [Owner].
 	maxChallengesPerNode = 4
 	providerTimeout      = 30 * time.Second
 	// caLookupDelay is how long after Present returns the CA may still
@@ -102,13 +102,34 @@ func NewChallenges(
 	}
 }
 
-// Present publishes value as a TXT record at name for the node owner and
-// returns once the zone's nameservers serve it. Values are added next to
-// existing ones, never replacing them, and publishing a value again is a
-// no-op.
+// Owner is a node that publishes challenges.
+type Owner struct {
+	ID uint64
+	// Services is how many Services the node may host now. Each needs a
+	// certificate of its own and adds one to what the node may have pending.
+	// An admin decides that number, not the node.
+	Services int
+}
+
+func (o Owner) limit() int { return maxChallengesPerNode + max(o.Services, 0) }
+
+// Present is [Challenges.PresentFor] for the node owner, which hosts no
+// Service.
 func (c *Challenges) Present(
 	ctx context.Context,
 	owner uint64,
+	name, value string,
+) error {
+	return c.PresentFor(ctx, Owner{ID: owner}, name, value)
+}
+
+// PresentFor publishes value as a TXT record at name for the node owner and
+// returns once the zone's nameservers serve it. Values are added next to
+// existing ones, never replacing them, and publishing a value again is a
+// no-op.
+func (c *Challenges) PresentFor(
+	ctx context.Context,
+	owner Owner,
 	name, value string,
 ) error {
 	if value == "" {
@@ -134,9 +155,9 @@ func (c *Challenges) Present(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.waiting[owner]--
-	if c.waiting[owner] == 0 {
-		delete(c.waiting, owner)
+	c.waiting[owner.ID]--
+	if c.waiting[owner.ID] == 0 {
+		delete(c.waiting, owner.ID)
 	}
 
 	// A failed wait keeps the value until its lifetime ends: deleting it
@@ -150,9 +171,11 @@ func (c *Challenges) Present(
 	return err
 }
 
-// append publishes k for owner unless it already is, and counts the caller
+// append publishes k for by unless it already is, and counts the caller
 // as waiting.
-func (c *Challenges) append(ctx context.Context, owner uint64, k challengeKey) error {
+func (c *Challenges) append(ctx context.Context, by Owner, k challengeKey) error {
+	owner := by.ID
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -160,14 +183,14 @@ func (c *Challenges) append(ctx context.Context, owner uint64, k challengeKey) e
 		return ErrChallengesClosed
 	}
 
-	if c.waiting[owner] >= maxChallengesPerNode {
+	if c.waiting[owner] >= by.limit() {
 		return ErrTooManyChallenges
 	}
 
 	// A node that resends a value another node published, on a name it has
 	// taken over, keeps that value alive, so the value moves to its count.
 	v, ok := c.values[k]
-	if (!ok || v.owner != owner) && c.count(owner) >= maxChallengesPerNode {
+	if (!ok || v.owner != owner) && c.count(owner) >= by.limit() {
 		return ErrTooManyChallenges
 	}
 

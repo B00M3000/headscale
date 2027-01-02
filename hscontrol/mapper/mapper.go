@@ -129,9 +129,7 @@ func generateDNSConfig(
 		}
 	}
 
-	if domain, ok := node.CertDomain(cfg); ok {
-		dnsConfig.CertDomains = []string{domain}
-	}
+	dnsConfig.CertDomains = node.CertDomains(cfg)
 
 	// An exit node refuses to proxy these names. Without this, where its OS
 	// resolver reaches MagicDNS, a client allowed only to use the exit node can

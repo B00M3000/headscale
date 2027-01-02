@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -978,14 +979,19 @@ func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	name, err := validateSetDNS(setDNS, nv, ns.headscale.cfg)
+	domains := nv.CertDomains(ns.headscale.cfg)
+
+	name, err := validateSetDNS(setDNS, nv, domains)
 	if err != nil {
 		httpError(writer, err)
 
 		return
 	}
 
-	err = challenges.Present(req.Context(), nv.ID().Uint64(), name, setDNS.Value)
+	// The first domain is the node's own; each other one is a Service.
+	owner := dns.Owner{ID: nv.ID().Uint64(), Services: len(domains) - 1}
+
+	err = challenges.PresentFor(req.Context(), owner, name, setDNS.Value)
 	if err != nil {
 		switch {
 		case errors.Is(err, dns.ErrTooManyChallenges):
@@ -1033,22 +1039,21 @@ func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Reque
 	}
 }
 
-// validateSetDNS lets a node publish only the challenge of its own
-// certificate name, and returns that name. The Noise endpoint accepts any
-// machine key and the client's LocalAPI forwards any name and value, so
-// this is what stops a node from writing arbitrary records into the
-// operator's zone.
+// validateSetDNS lets a node publish only the challenge of one of domains,
+// the names it may have a certificate for, and returns the record's name.
+// The Noise endpoint accepts any machine key and the client's LocalAPI
+// forwards any name and value, so this is what stops a node from writing
+// arbitrary records into the operator's zone.
 func validateSetDNS(
 	req tailcfg.SetDNSRequest,
 	nv types.NodeView,
-	cfg *types.Config,
+	domains []string,
 ) (string, error) {
 	if nv.IsExpired() {
 		return "", NewHTTPError(http.StatusForbidden, "node is expired", nil)
 	}
 
-	domain, ok := nv.CertDomain(cfg)
-	if !ok {
+	if len(domains) == 0 {
 		return "", NewHTTPError(http.StatusForbidden, "node has no certificate name", nil)
 	}
 
@@ -1062,11 +1067,11 @@ func validateSetDNS(
 
 	// The client sends the name built from CertDomains, so it matches
 	// exactly; folding case would let lookalike Unicode letters match.
-	name := types.ACMEChallengePrefix + domain
-	if req.Name != name {
+	domain, ok := strings.CutPrefix(req.Name, types.ACMEChallengePrefix)
+	if !ok || !slices.Contains(domains, domain) {
 		return "", NewHTTPError(
 			http.StatusForbidden,
-			"name is not the ACME challenge of this node's certificate",
+			"name is not the ACME challenge of a certificate this node may have",
 			nil,
 		)
 	}
@@ -1079,7 +1084,7 @@ func validateSetDNS(
 		)
 	}
 
-	return name, nil
+	return req.Name, nil
 }
 
 func regErr(err error) *tailcfg.RegisterResponse {

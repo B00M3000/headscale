@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	hsdns "github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/policy/matcher"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
@@ -1027,24 +1026,9 @@ func (nv NodeView) CertDomain(cfg *Config) (string, bool) {
 
 	domain := strings.TrimSuffix(fqdn, ".")
 
-	// Names from before renames were lowercased can differ from another
-	// node's name by case only, while the challenge record cannot.
-	if domain != strings.ToLower(domain) || len(ACMEChallengePrefix+domain) > 253 {
-		return "", false
-	}
-
-	// A node names itself through its hostname, so it must not get a
-	// certificate for a name the operator gave to a service. A wildcard
-	// order shares its challenge record with the bare name, so names
-	// below the node's are covered too.
-	if cfg.extraRecordAt(domain, true) || cfg.isServiceLabel(nv.GivenName()) {
-		return "", false
-	}
-
-	// A node may publish only its own name's challenge, which keeps it from
-	// other names' certificates only where the provider answers each name's
-	// challenge apart.
-	if iso, ok := cfg.DNSProvider().(hsdns.Isolator); ok && !iso.Isolates(domain) {
+	// A Service's name is not the node's own, also where the node has it from
+	// when Services were off.
+	if !cfg.certifiable(domain) || cfg.isServiceLabel(nv.GivenName()) {
 		return "", false
 	}
 
@@ -1623,7 +1607,7 @@ func (nv NodeView) TailNode(
 		capMap[nodecap.FileSharing] = []tailcfg.RawMessage{}
 	}
 
-	if _, ok := nv.CertDomain(cfg); ok {
+	if len(nv.CertDomains(cfg)) > 0 {
 		capMap[nodecap.HTTPS] = []tailcfg.RawMessage{}
 	}
 

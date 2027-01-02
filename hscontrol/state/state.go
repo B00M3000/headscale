@@ -246,6 +246,10 @@ type State struct {
 	serviceViews serviceViews
 	sendServices atomic.Pointer[func(...change.Change)]
 
+	// serviceCerts is which Services nodes were told they may get a
+	// certificate for.
+	serviceCerts serviceCerts
+
 	// subsystem keeping state
 	// db provides persistent storage and database operations
 	db *hsdb.HSDatabase
@@ -6138,6 +6142,8 @@ func (s *State) DrainSelfRefreshes() []change.Change {
 	ids = append(ids, s.selfRefresh...)
 	s.selfRefresh = nil
 	s.selfRefreshMu.Unlock()
+
+	ids = append(ids, s.drainServiceCerts()...)
 
 	slices.Sort(ids)
 	ids = slices.Compact(ids)

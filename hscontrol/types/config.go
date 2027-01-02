@@ -313,6 +313,9 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 
 	// serviceLabel is nil until [Config.SetServiceLabels].
 	serviceLabel func(string) bool
+
+	// hostableServices is nil until [Config.SetHostableServices].
+	hostableServices func(NodeView) []string
 }
 
 // NoiseConfig is the key of the Noise protocol clients connect over.
