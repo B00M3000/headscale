@@ -1041,7 +1041,7 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Makes headscale ask each node which Services it offers, when it connects and when they change, and open the database Services are stored in. Nothing uses either yet, so leave it off.
+        Makes headscale ask each node which Services it offers, when it connects and when they change, open the database Services are stored in, and tell nodes of the Services the policy lets them reach.
       '';
       example = true;
     };

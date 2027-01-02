@@ -10,21 +10,24 @@
 package servertest_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/juanfont/headscale/hscontrol/servertest"
 	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/netmap"
+	"tailscale.com/types/views"
 )
 
 // nameSkipReasons lists checks where headscale differs from SaaS, keyed
@@ -49,11 +52,12 @@ const nameViewer = "viewer"
 // restart, the holder's deletion, hostnames that sanitise to nothing, admin
 // renames that differ in case, hostname changes after a rename and the
 // longest hostnames a stock client sends; then a Tailscale Service holding
-// a label, replayed as the extra DNS record it publishes. After each step
+// a label, with a host that serves it. After each step
 // it compares, per device, its label in the v2 API, in the viewer's netmap
 // and in its own, and its hostname in the v2 API and the viewer's netmap;
 // the v2 name's domain; which devices exist; each captured node's extra
-// records; and each rename and delete answer.
+// records and what it is told of Services; and each answer to a rename, a
+// delete and a write to a Service.
 func TestNodeNameCompat(t *testing.T) {
 	t.Parallel()
 
@@ -71,11 +75,24 @@ func TestNodeNameCompat(t *testing.T) {
 		_, domain, _ := strings.Cut(strings.TrimSuffix(self.SelfNode.Name(), "."), ".")
 
 		n := &nameReplay{
-			stepReplay: newStepReplay(t, names, servertest.WithMagicDNS(domain)),
-			domain:     domain,
-			services:   map[string][]string{},
+			stepReplay: newStepReplay(
+				t,
+				names,
+				servertest.WithMagicDNS(domain),
+				servertest.WithServices(),
+				servertest.WithNodeStoreBatchTimeout(time.Millisecond),
+			),
+			domain:   domain,
+			offers:   map[string]*serviceHost{},
+			saasVIPs: map[netip.Addr]string{},
+			hsVIPs:   map[netip.Addr]string{},
 		}
 		n.readAPI = true
+		n.joinOptions = func(alias string) []servertest.ClientOption {
+			n.offers[alias] = &serviceHost{}
+
+			return []servertest.ClientOption{servertest.WithC2NHandler(n.offers[alias])}
+		}
 		evaluated := map[string]bool{}
 
 		for _, c := range []*testcapture.Capture{names, svc} {
@@ -95,8 +112,11 @@ type nameReplay struct {
 
 	domain string
 
-	// services holds each live Service's addresses by name.
-	services map[string][]string
+	// offers is what each client answers that it offers.
+	offers map[string]*serviceHost
+
+	// saasVIPs and hsVIPs name the addresses each side gave a Service.
+	saasVIPs, hsVIPs map[netip.Addr]string
 }
 
 func (n *nameReplay) replay(
@@ -145,7 +165,11 @@ func (n *nameReplay) applyStep(t *testing.T, step testcapture.Step) map[int]apiA
 	answers := map[int]apiAnswer{}
 
 	for i, a := range step.Actions {
-		if n.service(t, step.Name, a) {
+		if ans, ok := n.service(t, step.Name, a); ok {
+			if ans.status != 0 {
+				answers[i] = ans
+			}
+
 			continue
 		}
 
@@ -162,63 +186,218 @@ func (n *nameReplay) applyStep(t *testing.T, step testcapture.Step) map[int]apiA
 	return answers
 }
 
-// service replays what headscale has no Services for, and reports whether a
-// was such an action. A Service publishes its name as an extra DNS record,
-// so creating and deleting one sets the records. Serving it, the grants and
-// approvers that name it, and the client's own DNS answers have no headscale
-// side.
-func (n *nameReplay) service(t *testing.T, stepName string, a testcapture.Action) bool {
+// service replays the steps about Tailscale Services on State, as the API for
+// them is not there yet, and reports whether a was one. The viewer's own DNS
+// answers follow from the records it was sent, which checks compares.
+func (n *nameReplay) service(
+	t *testing.T,
+	stepName string,
+	a testcapture.Action,
+) (apiAnswer, bool) {
 	t.Helper()
 
 	switch {
-	case a.Kind == "dns_query",
-		a.Kind == "cli" && len(a.Args) > 0 && a.Args[0] == "serve",
-		a.Kind == "policy" && bytes.Contains(a.Body, []byte(`"svc:`)):
-		return true
+	case a.Kind == "dns_query":
+		return apiAnswer{}, true
+	case a.Kind == "cli" && len(a.Args) > 0 && a.Args[0] == "serve":
+		n.serve(t, a)
+
+		return apiAnswer{}, true
 	case a.Kind != "api" || !strings.HasPrefix(a.Path, "/tailnet/-/vip-services"):
-		return false
+		return apiAnswer{}, false
 	}
 
-	// A refused create has no address to publish.
-	name, one := strings.CutPrefix(a.Path, "/tailnet/-/vip-services/svc:")
-	if !one || a.Status != http.StatusOK {
-		return true
+	name, one := strings.CutPrefix(a.Path, "/tailnet/-/vip-services/")
+	if !one {
+		return apiAnswer{}, true
 	}
 
 	switch a.Method {
 	case http.MethodPut:
-		var body struct {
-			Addrs []string `json:"addrs"`
-		}
-		require.NoError(t, json.Unmarshal(a.Response, &body), "%s: %s", stepName, a.Path)
+		var saas tailcfg.VIPService
+		require.NoError(t, json.Unmarshal(a.Body, &saas), "%s: %s", stepName, a.Path)
 
-		n.services[name] = body.Addrs
+		svc, err := n.srv.State().CreateService(saas.Name, saas.Ports)
+		if err != nil {
+			return apiAnswer{http.StatusConflict, []byte(err.Error())}, true
+		}
+
+		var answer struct {
+			Addrs []netip.Addr `json:"addrs"`
+		}
+		require.NoError(
+			t,
+			json.Unmarshal(a.Response, &answer),
+			"%s: %s",
+			stepName,
+			a.Path,
+		)
+		require.Len(t, answer.Addrs, len(svc.IPs()))
+
+		for i, ip := range svc.IPs() {
+			require.Equal(t, answer.Addrs[i].Is4(), ip.Is4())
+
+			n.saasVIPs[answer.Addrs[i]] = vipAlias(name, ip)
+			n.hsVIPs[ip] = vipAlias(name, ip)
+		}
 	case http.MethodDelete:
-		delete(n.services, name)
-	default:
-		return true
+		err := n.srv.State().DeleteService(tailcfg.ServiceName(name))
+		require.NoError(t, err, "%s: %s", stepName, a.Path)
 	}
 
-	var records []tailcfg.DNSRecord
+	return apiAnswer{status: http.StatusOK}, true
+}
 
-	for _, name := range slices.Sorted(maps.Keys(n.services)) {
-		for _, addr := range n.services[name] {
-			records = append(
-				records,
-				tailcfg.DNSRecord{Name: name + "." + n.domain + ".", Value: addr},
+// vipAlias is what both sides' address of a Service is compared as.
+func vipAlias(service string, ip netip.Addr) string {
+	if ip.Is4() {
+		return service + "/v4"
+	}
+
+	return service + "/v6"
+}
+
+// serve is `tailscale serve --service=<svc> --http=<port> <target>`, which
+// also offers the Service, or `tailscale serve reset`.
+func (n *nameReplay) serve(t *testing.T, a testcapture.Action) {
+	t.Helper()
+
+	res := tailcfg.C2NVIPServicesResponse{}
+
+	if len(a.Args) > 1 && a.Args[1] != "reset" {
+		name, ok := strings.CutPrefix(a.Args[1], "--service=")
+		require.True(t, ok, "serve %q", a.Args)
+
+		port, ok := strings.CutPrefix(a.Args[2], "--http=")
+		require.True(t, ok, "serve %q", a.Args)
+
+		var ports tailcfg.ProtoPortRange
+		require.NoError(t, ports.UnmarshalText([]byte("tcp:"+port)))
+
+		res.ServicesHash = strings.Join(a.Args, " ")
+		res.VIPServices = []*tailcfg.VIPService{{
+			Name:   tailcfg.ServiceName(name),
+			Ports:  []tailcfg.ProtoPortRange{ports},
+			Active: true,
+		}}
+	}
+
+	host := n.offers[a.Node]
+	host.mu.Lock()
+	host.res = res
+	host.mu.Unlock()
+
+	n.hostinfo[a.Node].ServicesHash = res.ServicesHash
+	n.sendHostinfo(t.Context(), t, a.Node)
+}
+
+// canonicalJSON is s without its spaces and with its members in order.
+func canonicalJSON(s string) string {
+	var v any
+	if json.Unmarshal([]byte(s), &v) != nil {
+		return s
+	}
+
+	b, err := json.Marshal(v)
+	if err != nil {
+		return s
+	}
+
+	return string(b)
+}
+
+// renderServices is what nm tells of Services: the capabilities of its own
+// entry, and, for each entry that leads to one, its addresses in order and its
+// primary routes; then each filter rule to one. Nodes and Services are named
+// by alias, as both sides give them other addresses.
+func renderServices(
+	nm *netmap.NetworkMap,
+	vips map[netip.Addr]string,
+	alias func(tailcfg.NodeID) (string, bool),
+) string {
+	if nm == nil || !nm.SelfNode.Valid() {
+		return "no netmap"
+	}
+
+	var out []string
+
+	byAddr := make(map[string]string, len(vips))
+	pairs := make([]string, 0, 2*len(vips))
+
+	for ip, name := range vips {
+		byAddr[ip.String()] = name
+		pairs = append(pairs, ip.String(), name)
+	}
+
+	named := strings.NewReplacer(pairs...)
+
+	for name, values := range nm.SelfNode.CapMap().All() {
+		if name == nodecap.ServiceHost ||
+			strings.HasPrefix(string(name), string(nodecap.ServicesPrefix)) {
+			for _, v := range values.All() {
+				value := named.Replace(canonicalJSON(string(v)))
+				out = append(out, fmt.Sprintf("cap %s %s", name, value))
+			}
+		}
+	}
+
+	for _, n := range append([]tailcfg.NodeView{nm.SelfNode}, nm.Peers...) {
+		render := func(prefixes views.Slice[netip.Prefix]) ([]string, bool) {
+			var (
+				names []string
+				leads bool
+			)
+
+			for _, p := range prefixes.All() {
+				switch name, ok := vips[p.Addr()]; {
+				case ok && p.IsSingleIP():
+					names, leads = append(names, name), true
+				case views.SliceContains(n.Addresses(), p):
+					names = append(names, "own")
+				default:
+					names = append(names, p.String())
+				}
+			}
+
+			return names, leads
+		}
+
+		allowed, leads := render(n.AllowedIPs())
+		primary, _ := render(n.PrimaryRoutes())
+
+		if leads {
+			x, _ := alias(n.ID())
+			out = append(
+				out,
+				fmt.Sprintf("%s allowed %q primary %q", x, allowed, primary),
 			)
 		}
 	}
 
-	n.srv.SetExtraRecords(records)
+	for _, r := range nm.PacketFilterRules.All() {
+		for _, d := range r.DstPorts {
+			ip, _, _ := strings.Cut(d.IP, "/")
+			if name, ok := byAddr[ip]; ok {
+				out = append(out, fmt.Sprintf(
+					"filter %q to %s %d-%d proto %v",
+					slices.Sorted(slices.Values(r.SrcIPs)),
+					name,
+					d.Ports.First,
+					d.Ports.Last,
+					r.IPProto,
+				))
+			}
+		}
+	}
 
-	return true
+	return sortedStrings(out)
 }
 
 // checks compares, per device of the capture's topology in the step's device
 // list, its label and hostname; per step, the viewer's peers, the v2 name's
-// domain and which devices exist; per node SaaS captured, its extra records;
-// and per rename or delete, its status and, for a refusal, its message.
+// domain and which devices exist; per node SaaS captured, its extra records
+// and Services; and per rename, delete or write to a Service, its status and,
+// for a refusal, its message.
 func (n *nameReplay) checks(
 	t *testing.T,
 	step testcapture.Step,
@@ -345,15 +524,23 @@ func (n *nameReplay) checks(
 
 		checks = append(
 			checks,
-			stepCheck{x + "/records", renderRecords(saas), func() string {
-				return renderRecords(n.clients[x].Netmap())
+			stepCheck{x + "/records", renderRecords(saas, n.saasVIPs), func() string {
+				return renderRecords(n.clients[x].Netmap(), n.hsVIPs)
 			}},
+			stepCheck{
+				x + "/services",
+				renderServices(saas, n.saasVIPs, n.saasAlias),
+				func() string {
+					return renderServices(n.clients[x].Netmap(), n.hsVIPs, n.hsAlias)
+				},
+			},
 		)
 	}
 
 	for i, a := range step.Actions {
 		if a.Kind != "api" || a.Method == http.MethodGet ||
-			!strings.HasPrefix(a.Path, "/device/") {
+			!strings.HasPrefix(a.Path, "/device/") &&
+				!strings.HasPrefix(a.Path, "/tailnet/-/vip-services/") {
 			continue
 		}
 
@@ -470,15 +657,23 @@ func distinct(s []string) string {
 	return fmt.Sprint(slices.Compact(slices.Sorted(slices.Values(s))))
 }
 
-// renderRecords lists nm's extra DNS records.
-func renderRecords(nm *netmap.NetworkMap) string {
+// renderRecords lists nm's extra DNS records, an address of a Service by its
+// name in vips.
+func renderRecords(nm *netmap.NetworkMap, vips map[netip.Addr]string) string {
 	if nm == nil {
 		return "no netmap"
 	}
 
 	out := make([]string, 0, len(nm.DNS.ExtraRecords))
 	for _, r := range nm.DNS.ExtraRecords {
-		out = append(out, r.Name+" "+r.Type+" "+r.Value)
+		value := r.Value
+
+		ip, err := netip.ParseAddr(value)
+		if name, ok := vips[ip]; err == nil && ok {
+			value = name
+		}
+
+		out = append(out, r.Name+" "+r.Type+" "+value)
 	}
 
 	return sortedStrings(out)

@@ -1125,6 +1125,7 @@ func (pm *PolicyManager) BuildPeerMap(
 			}
 
 			ips, ri := n.IPs(), routeInfo[n.ID()]
+			dstIPs := n.WithHostedVIPs(ips)
 
 			for k := range pm.matchers {
 				m := &pm.matchers[k]
@@ -1138,7 +1139,7 @@ func (pm *PolicyManager) BuildPeerMap(
 					capSrc[i] = capSrc[i] || m.CapDestsIsTheInternet()
 				}
 
-				if matcherReachesDestination(m, ips, ri.subnet, ri.isExit) {
+				if matcherReachesDestination(m, dstIPs, ri.subnet, ri.isExit) {
 					if dstOf[i] == nil {
 						dstOf[i] = make([]uint64, words)
 					}
@@ -1448,7 +1449,10 @@ func (pm *PolicyManager) filterForNodeLocked(
 		unreduced = pm.filterRulesForNodeLocked(node)
 	}
 
-	reduced := policyutil.ReduceFilterRules(node, unreduced)
+	reduced := pm.withoutForeignVIPs(
+		node,
+		policyutil.ReduceFilterRules(node, unreduced),
+	)
 	if pm.cacheableLocked(node) {
 		pm.filterRulesMap.Store(node.ID(), reduced)
 	}
@@ -1611,6 +1615,7 @@ func (pm *PolicyManager) SetNodes(nodes views.Slice[types.NodeView]) (bool, erro
 	prevNodes, prevByID := pm.nodes, pm.nodesByID
 	pm.nodes = nodes
 	pm.nodesByID = nodeIDViewMap(nodes)
+	pm.invalidateHostCache(prevByID)
 
 	// When policy-affecting node properties change, we must recompile filters because:
 	// 1. User/group aliases (like "user1@") resolve to node IPs
@@ -1673,7 +1678,7 @@ func (pm *PolicyManager) NodesGeneration() uint64 {
 func (pm *PolicyManager) cacheableLocked(node types.NodeView) bool {
 	own, ok := pm.nodesByID[node.ID()]
 
-	return ok && !node.HasPolicyChange(own)
+	return ok && !node.HasPolicyChange(own) && node.SameHostedVIPs(own)
 }
 
 // nodeIDViewMap indexes a slice of node views by node ID. On duplicate IDs the

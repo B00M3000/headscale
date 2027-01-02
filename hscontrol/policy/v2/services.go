@@ -181,8 +181,8 @@ func WithServices(services Services) Option {
 
 // SetServices replaces the Services that exist, and reports whether that
 // changed what the policy compiles to. It compiles the policy again only if
-// it names a Service whose addresses differ. On an error the Services before
-// it stay. The caller must not change services afterwards.
+// it names a Service whose addresses differ, or a source covers one of them.
+// On an error the Services before it stay. The caller must not change services afterwards.
 func (pm *PolicyManager) SetServices(services Services) (bool, error) {
 	if pm == nil {
 		return false, nil
@@ -194,9 +194,7 @@ func (pm *PolicyManager) SetServices(services Services) (bool, error) {
 	prev := pm.services
 	pm.services = services
 
-	if !slices.ContainsFunc(pm.pol.namedServices(), func(n tailcfg.ServiceName) bool {
-		return !slices.Equal(prev[n], services[n])
-	}) {
+	if !pm.pol.servicesChangeRules(prev, services) {
 		return false, nil
 	}
 

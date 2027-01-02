@@ -296,7 +296,8 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	API APIConfig `koanf:"api"`
 
 	// Services is support for Tailscale Services, `tailscale serve --service`.
-	// It is not finished.
+	// It is not finished: a Service works over HTTP and TCP, and nothing but
+	// the code can create one yet.
 	Services ServicesConfig `koanf:"services"`
 
 	// Tuning holds performance settings that rarely need changing.
@@ -896,8 +897,8 @@ type TaildropConfig struct {
 // ServicesConfig controls Tailscale Services.
 type ServicesConfig struct {
 	// Enabled makes headscale ask each node which Services it offers, when
-	// it connects and when they change, and open the database Services are
-	// stored in. Nothing uses either yet, so leave it off.
+	// it connects and when they change, open the database Services are stored
+	// in, and tell nodes of the Services the policy lets them reach.
 	Enabled bool `koanf:"enabled"`
 
 	// SqlitePath is the file Services are stored in when `database.type` is

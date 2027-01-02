@@ -115,6 +115,16 @@ func (b *MapResponseBuilder) WithSelfNode() *MapResponseBuilder {
 		func(p netip.Prefix) bool { return !b.mapper.cfg.ServesRoute(p) },
 	)
 
+	if services := b.mapper.state.ServicesFor(nv); len(services) > 0 {
+		addServiceRoutes(tailnode, services, nv.ID())
+
+		err = addServiceCaps(tailnode.CapMap, services, nv.ID())
+		if err != nil {
+			b.addError(err)
+			return b
+		}
+	}
+
 	// As on Tailscale SaaS, only a node's own entry is authorised, and an
 	// expired node's stays so and unmarked; the client reads its expiry from
 	// the past KeyExpiry.
@@ -208,6 +218,12 @@ func (b *MapResponseBuilder) WithDNSConfig() *MapResponseBuilder {
 		b.mapper.cfg,
 		node,
 		b.mapper.state.NodeCapMap(node.ID()),
+	)
+
+	addServiceRecords(
+		b.resp.DNSConfig,
+		b.mapper.state.ServicesFor(node),
+		b.mapper.cfg.DNSConfig.BaseDomain,
 	)
 
 	return b
@@ -332,6 +348,9 @@ func (b *MapResponseBuilder) buildTailPeers(
 
 	_, ipv4Disabled := b.mapper.state.NodeCapMap(node.ID())[types.NodeAttrDisableIPv4]
 
+	// Read once, so that no two of these peers have one address.
+	services := b.mapper.state.ServicesFor(node)
+
 	// Build tail nodes with per-peer via-aware route function.
 	tailPeers := make([]*tailcfg.Node, 0, peers.Len())
 
@@ -394,6 +413,8 @@ func (b *MapResponseBuilder) buildTailPeers(
 				func(p netip.Prefix) bool { return p.Addr().Is4() },
 			)
 		}
+
+		addServiceRoutes(tn, services, peer.ID())
 
 		// As on Tailscale SaaS, a connected expired peer shows online, but
 		// without the endpoints and home DERP region that would reach it.

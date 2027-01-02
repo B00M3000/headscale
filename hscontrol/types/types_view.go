@@ -328,7 +328,14 @@ func (v NodeView) SessionStart() time.Time { return v.ж.SessionStart }
 // MapRequest, which clients read as "nothing new supported".
 // Runtime-only.
 func (v NodeView) CapVer() tailcfg.CapabilityVersion { return v.ж.CapVer }
-func (v NodeView) String() string                    { return v.ж.String() }
+
+// HostedVIPs are the addresses of the Tailscale Services the node
+// serves now. The [state.NodeStore]'s writer sets them with each
+// snapshot and overwrites what any other writer puts here. They are no
+// routes, and never an address the node sends from; see
+// [Node.DestinationIPs]. Runtime-only.
+func (v NodeView) HostedVIPs() views.Slice[netip.Addr] { return views.SliceOf(v.ж.HostedVIPs) }
+func (v NodeView) String() string                      { return v.ж.String() }
 
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _NodeViewNeedsRegeneration = Node(struct {
@@ -366,6 +373,7 @@ var _NodeViewNeedsRegeneration = Node(struct {
 	SessionEpoch       uint64
 	SessionStart       time.Time
 	CapVer             tailcfg.CapabilityVersion
+	HostedVIPs         []netip.Addr
 }{})
 
 // View returns a read-only view of PreAuthKey.

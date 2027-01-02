@@ -43,4 +43,5 @@ provides on overview of Headscale's feature and compatibility with the Tailscale
     - [ ] OIDC groups cannot be used in ACLs
 - [ ] [Funnel](https://tailscale.com/docs/features/tailscale-funnel) ([#1040](https://github.com/juanfont/headscale/issues/1040))
 - [x] [Serve](../ref/serve.md), with [HTTPS certificates for nodes](../ref/serve.md#set-up-node-certificates)
+- [ ] [Tailscale Services](../ref/services.md), not finished
 - [ ] [Network flow logs](https://tailscale.com/docs/features/logging/network-flow-logs) ([#1687](https://github.com/juanfont/headscale/issues/1687))

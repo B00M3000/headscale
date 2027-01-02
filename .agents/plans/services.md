@@ -4,8 +4,8 @@ Read [README.md](README.md) first for the order, the status and the working rule
 
 Code references are to this repository at `ecb3f7a0b`. Tailscale client references (`ts:`)
 are to `tailscale/tailscale` at `b3c6c8175` (1.107.0). Search for the symbol if a file has
-moved. Everything here was read, not run, except what is marked "S0:" to "S3:". S0 was run in the
-prototype, see "Result of S0" in [README.md](README.md). S1 to S3 are built, with tests.
+moved. Everything here was read, not run, except what is marked "S0:" to "S4:". S0 was run in the
+prototype, see "Result of S0" in [README.md](README.md). S1 to S4 are built, with tests.
 
 ## What a Service is
 
@@ -65,12 +65,14 @@ Rules for the second file:
   inside the node prefixes. It is applied at the end of `RoutesForPeer`
   (`hscontrol/state/state.go`) and to the machine's own `PrimaryRoutes` in `WithSelfNode`
   (`hscontrol/mapper/builder.go`). A VIP sent that way **disappears without an error**.
-- Do not loosen that check. It is what stops a subnet router approved for `100.64.0.0/10`
-  from taking over a VIP.
+- Do not loosen that check. It is what stops a router approved for the single address of a
+  VIP from taking it over. S4: a router approved for `100.64.0.0/10` is sent that range, as
+  before, and the host's /32 wins because it is more exact. While nobody hosts the Service its
+  name is gone, and the bare address leads to such a router, as any unused address does.
 - Subnet routes also count as a source in `CanAccess` (`hscontrol/types/node.go`), so a VIP
   stored there would widen what its host may reach.
 - Give VIPs their own field and their own election, add them after the `ServesRoute`
-  filter, and treat them **only as destinations**.
+  filter, and treat them **only as destinations**. S4: that field is `Node.HostedVIPs`.
 
 ### Match Tailscale's formats
 
@@ -306,32 +308,74 @@ What to know for the next steps:
 
 ### S4. One host, over HTTP and TCP
 
-- Refuse untagged hosts on the server. The client's own check protects nothing.
-- Every place that tests "is this node the destination" needs the hosted VIPs:
-  `ReduceFilterRules`, `destReachesNode` and `reduceCapGrantRule`
-  (`hscontrol/policy/policyutil/reduce.go`), `BuildPeerMap` (`hscontrol/policy/v2/policy.go`),
-  `CanAccess` and `HasPolicyChange` (`hscontrol/types/node.go`).
-  - S0: with a restricted grant, the Service is unreachable without the change in
-    `ReduceFilterRules`, and also without the one in `BuildPeerMap`. Adding the VIPs to the
-    node addresses at the top of `ReduceFilterRules` covers its fast path and, by
-    reading, the slower one for hosts with routes. `reduceCapGrantRule` reads the addresses
-    itself, and S0 left it alone.
-  - S0 did not run `CanAccess` for a VIP. Only policies with `autogroup:self` or `via` use it
-    for the peer list, so S4 needs a test with one of those.
-- `ReduceFilterRules` has a fast path for nodes without routes and a slower one for nodes
-  with routes. Test hosts of both kinds.
-- **Test with a restricted policy as well as allow-all.** A `*` destination already lets
-  VIP traffic through, so an allow-all test passes while restricted policies are broken.
-- A moved VIP needs the whole peer sent again. `tailcfg.PeerChange` has no `AllowedIPs`.
-- A policy change does not refresh DNS today, and **neither does approving a host**. The trigger
-  to use is the self refresh that `DrainSelfRefreshes` (`hscontrol/state/state.go`) sends as a
-  `change.SelfUpdate`, which carries the DNS config. Queue one for each viewer that gains or
-  loses access, and for each host that gains or loses approval. Test a grant being added and
-  removed.
-- Show the name and the `services/` capability only to viewers with access. That is this
-  fork's choice; the recording does not show what Tailscale does.
-- Switch `hscontrol/servertest/names_compat_test.go` from faked extra records to the real
-  thing, and compare with the recording. `servertest.WithC2NHandler` answers c2n in tests.
+Done. Who serves is in `hscontrol/state/service_hosts.go`, who is told what and when in
+`hscontrol/state/service_views.go`, the policy side in `hscontrol/policy/v2/service_vips.go`,
+and the wire format in `hscontrol/mapper/services.go`. What an admin has to know is in
+`docs/ref/services.md`.
+
+How it works:
+
+- The `NodeStore`'s writer chooses the host as the last step of every batch
+  (`serviceStore.place`). So each snapshot has one host for a Service at most, and the machine
+  that stops serving and the one that takes over are in the same snapshot.
+- `mayServe` is the one answer to "may this machine serve this Service now": approved for it,
+  tagged, not expired, approved as a device, and it offers the Service.
+- The machine that serves keeps the Service while it may serve. Otherwise one that does not
+  drain comes first, then the lowest ID. Being online does not count until S7.
+- The host gets the addresses in `Node.HostedVIPs`, which only the writer sets.
+  `Node.DestinationIPs` are its own addresses and these. Whatever asks "is this node the
+  destination" uses `DestinationIPs`, and whatever asks for a source uses `IPs`.
+- `State.ServicesFor(node)` is the one place that says which Services a machine may know of.
+  The capability, the routes and the DNS records all come from it.
+- `State.DrainSelfRefreshes` compares what each machine may see with what it was last told, and
+  sends a change to those for which it differs. So no write has to know who is concerned. A
+  write that can change it only has to go through the `NodeStore`, or to call `settleHosts` or
+  `servicesChanged`.
+
+What the plan had wrong or not at all:
+
+- S4: `HasPolicyChange` must **not** look at the VIPs. It would compile the policy again at each
+  change of a host. Dropping that host's own cached filter is enough (`invalidateHostCache`).
+- S4: `CanAccessRoutes` (`hscontrol/types/node.go`) asks for the destination too. Without the
+  VIPs there, a host is not sent the route back to a subnet that may use its Service.
+- S4: a range as a source, such as `100.64.0.0/24`, covers VIPs, so a host could have used it.
+  They are taken out when the policy is compiled (`withoutVIPSources`). `*` stays whole. Creating
+  or deleting a Service in such a range changes the filter of every machine the rule concerns.
+- S4: a router or exit node gets every rule its routes cover, and would have seen the addresses
+  of Services it has no access to. They are removed from its filter (`withoutForeignVIPs`).
+- S4: a router approved for the range of the nodes covers every source in it, and would have been
+  told of their Services. Its routes in that range do not count (`rangesBehind`).
+- S4: a client keeps a peer's old addresses until that peer is sent again. So the former host and
+  the new one go out in the same response (`mapper.serviceMoves`, `ServedService.FormerHosts`).
+- S4: `installLocked` keeps writes to Services waiting until the policy is stored or put back,
+  which can take seconds with a slow database. So `serviceLists.settled` never runs on the
+  goroutine that sends a machine its first map.
+
+What to know for the next steps:
+
+- S4: there is no change to send from the API of S5. Each write of a Service tells the machines
+  itself, through the function that `StartServiceLists` gets. A write of a **machine** still
+  returns a `change.Change`, as before.
+- S4: "serving" for S5 is `ServedService.Host` in the snapshot. Nothing exports the host of one
+  Service yet.
+- S4: for S6, `mayServe` is right for `validateSetDNS` except that it also asks for the offer.
+  The order "serve first, approve after" sends the DNS config at approval. Test it with
+  `CertDomains`.
+- S4: for S7, replace `pick`, and nothing else. The writer runs it at every change of a machine,
+  going offline included, so a choice that looks at `IsOnline` takes effect at once.
+  A machine that comes back has an empty list after a restart of Headscale only.
+- S4: after a restart no Service is served until a host has answered. If S7 wants the same host as
+  before, it has to store it.
+- S4: a draining host stays, as tested with a real client. Whether open connections survive a
+  handover was not tested.
+- S4: an app behind a Service gets its capabilities from `WhoIsForService`. The header that
+  `tailscale serve` adds has only those on the machine itself. That is how the client does it.
+- S4: the request for the list of a client that reconnects can still be lost for 10 seconds, see
+  S3. That only delays what the client changed in that time.
+- S4: in tests, `servertest.WithNodeStoreBatchTimeout(time.Millisecond)` takes seconds off each
+  write. Maps are in `TestClient.History`, which shows states that lasted for one response.
+- S4: not compared with the recording: what the client answers to `dns query`, and the API
+  calls, which the replay makes on `State` until S5.
 
 ### S5. API and CLI
 
@@ -399,6 +443,10 @@ Create, approve and drain, with a diagram: who may connect, the Service, its hos
   it expires, so document that.
 - Access to a Service does not open the rest of its host, and hosting one gives the host no
   new access.
+
+S4: the second and the last exist, and the third for the traffic. See
+`hscontrol/servertest/services_access_test.go`, `services_real_test.go` beside it, and
+`hscontrol/policy/v2/service_vips_test.go`.
 
 ## Limits to document
 

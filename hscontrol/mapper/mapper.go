@@ -399,6 +399,9 @@ func (m *mapper) buildFromChange(
 		peersChanged = append(slices.Clone(peersChanged), resend...)
 	}
 
+	peersChanged, dropped := m.serviceMoves(nodeID, peersChanged)
+	dropped = append(dropped, resp.PeersRemoved...)
+
 	if resp.SendAllPeers {
 		peers := m.state.ListPeers(nodeID)
 		builder.WithUserProfiles(peers)
@@ -414,8 +417,8 @@ func (m *mapper) buildFromChange(
 			}
 		}
 
-		if len(resp.PeersRemoved) > 0 {
-			builder.WithPeersRemoved(resp.PeersRemoved...)
+		if len(dropped) > 0 {
+			builder.WithPeersRemoved(dropped...)
 		}
 	}
 

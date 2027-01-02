@@ -615,6 +615,10 @@ func resolveSources(
 		}
 
 		if ips != nil {
+			ips = pol.withoutVIPSources(src, ips)
+		}
+
+		if ips != nil {
 			all = append(all, ips)
 		}
 	}

@@ -192,6 +192,7 @@ nav:
       - Policy: ref/policy.md
       - DNS: ref/dns.md
       - Serve and HTTPS certificates: ref/serve.md
+      - Tailscale Services: ref/services.md
       - DERP: ref/derp.md
       - API: ref/api.md
       - Command line: ref/cli.md

@@ -501,6 +501,9 @@ func (s *State) installLocked(
 	p *PreparedPolicy,
 	store func() (*PolicyDocument, error),
 ) (changed, derpChanged bool, err error) {
+	// No node is approved for a Service by a policy that may be put back.
+	defer s.serviceStore.lockWrites()()
+
 	prev := s.polMan.PolicyInForce()
 
 	var doc *PolicyDocument

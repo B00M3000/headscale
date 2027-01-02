@@ -3468,7 +3468,7 @@ At least 1s. The server estimates the sliding count from the current window and 
 
 ## `services` { #services data-toc-label="services" }
 
-Support for Tailscale Services, `tailscale serve --service`. It is not finished.
+Support for Tailscale Services, `tailscale serve --service`. It is not finished: a Service works over HTTP and TCP, and nothing but the code can create one yet.
 
 ??? example "All `services` keys and defaults"
 
@@ -3484,7 +3484,7 @@ Support for Tailscale Services, `tailscale serve --service`. It is not finished.
 - **Default:** `false`
 - **Env:** `HEADSCALE_SERVICES_ENABLED`
 
-Makes headscale ask each node which Services it offers, when it connects and when they change, and open the database Services are stored in. Nothing uses either yet, so leave it off.
+Makes headscale ask each node which Services it offers, when it connects and when they change, open the database Services are stored in, and tell nodes of the Services the policy lets them reach.
 
 === "YAML"
 

@@ -58,6 +58,45 @@ func (s Service) Clone() Service {
 	return c
 }
 
+// DestinationIPs are the addresses that reach the node itself: its own, and
+// those of the Services it serves. Every check of a rule's destination asks
+// for these, and every check of a source for [Node.IPs], so that serving a
+// Service gives a node no access.
+func (node *Node) DestinationIPs() []netip.Addr {
+	return node.withHostedVIPs(node.IPs())
+}
+
+// withHostedVIPs is [Node.DestinationIPs] for a caller that has ips, the
+// node's own addresses. Without Services it returns ips itself.
+func (node *Node) withHostedVIPs(ips []netip.Addr) []netip.Addr {
+	if len(node.HostedVIPs) == 0 {
+		return ips
+	}
+
+	return slices.Concat(ips, node.HostedVIPs)
+}
+
+// WithHostedVIPs is [NodeView.DestinationIPs] for a caller that has ips, the
+// node's own addresses. Without Services it returns ips itself.
+func (nv NodeView) WithHostedVIPs(ips []netip.Addr) []netip.Addr {
+	return nv.ж.withHostedVIPs(ips)
+}
+
+// DestinationIPs is [Node.DestinationIPs] for a node view.
+func (nv NodeView) DestinationIPs() []netip.Addr {
+	if !nv.Valid() {
+		return nil
+	}
+
+	return nv.ж.DestinationIPs()
+}
+
+// SameHostedVIPs reports whether nv and other serve the same Services, by
+// their addresses.
+func (nv NodeView) SameHostedVIPs(other NodeView) bool {
+	return sameSlice(nv.ж.HostedVIPs, other.ж.HostedVIPs)
+}
+
 // ServiceApproval is what was last decided about one machine hosting one
 // Service: it may, or, with Withdrawn set, an admin took that back.
 type ServiceApproval struct {

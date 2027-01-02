@@ -141,6 +141,13 @@ type NodeStore struct {
 	// reservedLabel reports labels held outside the NodeStore; nil reserves
 	// none. Set before Start: the writer reads it without a lock.
 	reservedLabel func(string) bool
+	// placeServices decides which node serves each Tailscale Service and
+	// sets [types.Node.HostedVIPs] on nodes; see [serviceStore.place]. nil
+	// without Services. Set before the first write, as reservedLabel is.
+	placeServices func(
+		prev []ServedService,
+		nodes map[types.NodeID]types.Node,
+	) []ServedService
 
 	// stopped is closed once by Stop to signal the writer goroutine to exit
 	// and to let in-flight writes return cleanly instead of panicking with
@@ -271,6 +278,12 @@ type Snapshot struct {
 	// router is available.
 	routes         map[netip.Prefix]types.NodeID
 	isPrimaryRoute map[types.NodeID]bool
+
+	// services are the Services that a node serves, by name.
+	services []ServedService
+	// viewGen changes whenever services or who reaches whom may have: what a
+	// node is told of Services depends on nothing else.
+	viewGen uint64
 
 	// index is built by the first list of this snapshot; see
 	// [NodeStore.Index]. It lives and dies with the snapshot.
@@ -915,6 +928,9 @@ func (s *NodeStore) applyBatch(batch []work) {
 		}
 	}
 
+	services, served := s.placeServicesIn(prev, nodes)
+	relationChanged = relationChanged || served
+
 	// A relation change recomputes adjacency; anything else reuses the
 	// previous peer IDs and re-elects routes only if an election input moved.
 	if relationChanged {
@@ -930,6 +946,12 @@ func (s *NodeStore) applyBatch(batch []work) {
 		!relationChanged,
 		!electionChanged,
 	)
+
+	newSnap.services, newSnap.viewGen = services, prev.viewGen
+	if relationChanged || !sameServices(prev.services, services) {
+		newSnap.viewGen++
+	}
+
 	s.data.Store(newSnap)
 
 	// Update node count gauge
