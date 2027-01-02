@@ -40,6 +40,15 @@ var (
 	errTextHasNUL         = errors.New("has a NUL character in its text")
 )
 
+// ServiceNameTakenError is [ErrServiceNameTaken] by a node.
+type ServiceNameTakenError struct {
+	error
+
+	Node types.NodeID
+}
+
+func (e *ServiceNameTakenError) Unwrap() error { return e.error }
+
 // logService is the log field of a Service's name.
 const logService = "service.name"
 
@@ -600,7 +609,10 @@ func (l *serviceStore) claim(label string) error {
 
 		for id, node := range nodes {
 			if strings.EqualFold(node.GivenName, label) {
-				taken = fmt.Errorf("%w: node %d has it", ErrServiceNameTaken, id)
+				taken = &ServiceNameTakenError{
+					error: fmt.Errorf("%w: node %d has it", ErrServiceNameTaken, id),
+					Node:  id,
+				}
 
 				return
 			}

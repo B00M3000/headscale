@@ -330,6 +330,23 @@ components:
       required:
         - scopes
       type: object
+    CreateServiceBody:
+      additionalProperties: false
+      properties:
+        name:
+          description: "svc: and a DNS label in lower case."
+          maxLength: 67
+          type: string
+        ports:
+          description: TCP ports, such as tcp:443 or tcp:8000-8010; [] when none is known yet.
+          items:
+            type: string
+          maxItems: 64
+          type: array
+      required:
+        - name
+        - ports
+      type: object
     CreateUserBody:
       additionalProperties: false
       properties:
@@ -1235,6 +1252,7 @@ components:
         - invalid_scope
         - method_not_allowed
         - name_taken
+        - no_free_address
         - not_found
         - owner_conflict
         - policy_invalid
@@ -1245,6 +1263,7 @@ components:
         - registration_refused
         - request_timeout
         - scope_requires_tags
+        - services_disabled
         - tags_not_permitted
         - tags_required
         - too_large
@@ -1259,7 +1278,7 @@ components:
     ProblemObject:
       properties:
         id:
-          description: The ID of the resource; always "" for an auth request, whose ID is a secret.
+          description: The ID of the resource; its name for a Service; always "" for an auth request, whose ID is a secret.
           type: string
         kind:
           anyOf:
@@ -1283,6 +1302,7 @@ components:
         - apiKey
         - oauthClient
         - authRequest
+        - service
       type: string
     RegisterAuthRequestBody:
       additionalProperties: false
@@ -1330,6 +1350,165 @@ components:
         - services
         - services:read
       type: string
+    Service:
+      properties:
+        addresses:
+          description: IPv4 first. They never change.
+          items:
+            type: string
+          type: array
+        comment:
+          type: string
+        created:
+          description: null when defined is false.
+          format: date-time
+          type:
+            - string
+            - "null"
+        defined:
+          description: "An admin created it. false: nodes offer a Service of this name and nobody created it, so only name and hosts say anything."
+          type: boolean
+        displayName:
+          description: As a client of the Tailscale-compatible API set it, as comment.
+          type: string
+        dnsName:
+          description: "The name without svc: and the base domain, without a trailing dot; \"\" when no base domain is set. It leads to the nameHolder while there is one."
+          type: string
+        hosts:
+          description: The nodes that are approved for the Service, those that offer it, and those whose approval an admin withdrew while they offered it, in ID order.
+          items:
+            $ref: "#/components/schemas/ServiceHost"
+          type: array
+        name:
+          description: It starts with svc:, in lower case.
+          type: string
+        nameHolder:
+          $ref: "#/components/schemas/ServiceNameHolder"
+          description: What has the DNS name instead of the Service, or null. Nothing serves the Service until the holder gives the name up.
+        ports:
+          description: TCP ports, such as tcp:443 or tcp:8000-8010, and do-not-validate when a client sent it. What a host listens on is in its own ports.
+          items:
+            type: string
+          type: array
+      required:
+        - name
+        - defined
+        - displayName
+        - comment
+        - addresses
+        - ports
+        - dnsName
+        - nameHolder
+        - hosts
+        - created
+      type: object
+    ServiceHost:
+      properties:
+        approval:
+          anyOf:
+            - $ref: "#/components/schemas/ServiceHostApproval"
+            - type: string
+          description: "Who let the node host the Service: nobody, autoApprovers.services of the policy, or an admin."
+          x-go-type: ServiceHostApproval
+        connectedToControl:
+          description: As on the node. A node that is not connected keeps the Service it serves.
+          type: boolean
+        id:
+          description: The ID of the node.
+          type: string
+        name:
+          description: The name of the node.
+          type: string
+        obstacles:
+          description: "Why the node cannot serve, approved or not; [] when nothing on the node keeps it from it: untagged, as only a node with a tag may host a Service; expired; deviceNotApproved."
+          items:
+            enum:
+              - untagged
+              - expired
+              - deviceNotApproved
+            type: string
+          type: array
+        offer:
+          anyOf:
+            - $ref: "#/components/schemas/ServiceHostOffer"
+            - type: string
+          description: "What the node last said of the Service: active; draining, which keeps its connections and wants no new ones; none; unknown, when it has not answered since the server started."
+          x-go-type: ServiceHostOffer
+        ports:
+          description: What the node says it listens on for the Service, such as tcp:443.
+          items:
+            type: string
+          type: array
+        serving:
+          description: The node has the addresses of the Service now. One node at a time serves a Service.
+          type: boolean
+        withdrawn:
+          description: An admin withdrew it. The policy does not approve it again until it stops offering the Service and offers it anew.
+          type: boolean
+      required:
+        - id
+        - name
+        - approval
+        - withdrawn
+        - connectedToControl
+        - offer
+        - ports
+        - obstacles
+        - serving
+      type: object
+    ServiceHostApproval:
+      description: "Who let the node host the Service: nobody, autoApprovers.services of the policy, or an admin."
+      enum:
+        - not-approved
+        - approved:auto
+        - approved:manual
+      type: string
+    ServiceHostOffer:
+      description: "What the node last said of the Service: active; draining, which keeps its connections and wants no new ones; none; unknown, when it has not answered since the server started."
+      enum:
+        - active
+        - draining
+        - none
+        - unknown
+      type: string
+    ServiceList:
+      properties:
+        nextPageToken:
+          description: Present when more rows can follow; send it back as pageToken. Missing on the last page.
+          type: string
+        services:
+          items:
+            $ref: "#/components/schemas/Service"
+          type: array
+      required:
+        - services
+      type: object
+    ServiceNameHolder:
+      properties:
+        id:
+          description: The ID of the node; "" for an extra DNS record.
+          type: string
+        kind:
+          anyOf:
+            - $ref: "#/components/schemas/ServiceNameHolderKind"
+            - type: string
+          description: A client must accept a value it does not know.
+          x-go-type: ServiceNameHolderKind
+        name:
+          type: string
+      required:
+        - kind
+        - id
+        - name
+      type:
+        - object
+        - "null"
+    ServiceNameHolderKind:
+      description: A client must accept a value it does not know.
+      enum:
+        - node
+        - dnsRecord
+      type: string
     SetNodeApprovalBody:
       additionalProperties: false
       properties:
@@ -1371,6 +1550,15 @@ components:
           type: string
       required:
         - policy
+      type: object
+    SetServiceApprovalBody:
+      additionalProperties: false
+      properties:
+        approved:
+          description: false withdraws an approval, also one by the policy, which then does not approve the node again while it offers the Service.
+          type: boolean
+      required:
+        - approved
       type: object
     Tag:
       properties:
@@ -1419,6 +1607,16 @@ components:
           description: A DNS label; "" resets it to the name made from the hostname.
           maxLength: 63
           type: string
+      type: object
+    UpdateServiceBody:
+      additionalProperties: false
+      properties:
+        ports:
+          description: Replaces every port; [] removes them all.
+          items:
+            type: string
+          maxItems: 64
+          type: array
       type: object
     UpdateUserBody:
       additionalProperties: false
@@ -7368,6 +7566,1230 @@ paths:
       x-problem-details:
         policy_invalid:
           $ref: "#/components/schemas/PolicyInvalidDetails"
+  /api/headscale/v0/services:
+    get:
+      description: By name. A page shows one moment. Empty while services.enabled is not set.
+      operationId: listServices
+      parameters:
+        - description: Rows on one page.
+          explode: false
+          in: query
+          name: pageSize
+          schema:
+            default: 25
+            description: Rows on one page.
+            format: int64
+            maximum: 1000
+            minimum: 1
+            type: integer
+        - description: nextPageToken of the page before, unchanged, with the same filters. Leave it out for the first page. A row there for the whole walk comes on exactly one page, in the order of the list; a row made or removed meanwhile may come or not.
+          explode: false
+          in: query
+          name: pageToken
+          schema:
+            description: nextPageToken of the page before, unchanged, with the same filters. Leave it out for the first page. A row there for the whole walk comes on exactly one page, in the order of the list; a row made or removed meanwhile may come or not.
+            type: string
+        - description: true lists the Services that nodes offer and nobody created, and no other.
+          explode: false
+          in: query
+          name: undefined
+          schema:
+            description: true lists the Services that nodes offer and nobody created, and no other.
+            type: boolean
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceList"
+          description: OK
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unauthorized: unauthorized"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Forbidden: forbidden"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unprocessable Entity: invalid_field, invalid_page_token"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Too Many Requests: rate_limited"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Internal Server Error: internal"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Service Unavailable: unhealthy"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+      security:
+        - bearer:
+            - services:read
+      summary: List Tailscale Services
+      tags:
+        - Services
+      x-problem-codes:
+        - forbidden
+        - internal
+        - invalid_field
+        - invalid_page_token
+        - rate_limited
+        - unauthorized
+        - unhealthy
+    post:
+      description: Gives it an address of each configured family, and its name, which no node can have then. Nothing serves it until a node with a tag offers it and is approved.
+      operationId: createService
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateServiceBody"
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+          description: Created
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+            Location:
+              required: true
+              schema:
+                type: string
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Bad Request: invalid_request"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unauthorized: unauthorized"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Forbidden: forbidden"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "408":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Request Timeout: request_timeout"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "409":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Conflict: name_taken, no_free_address, services_disabled"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "413":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Request Entity Too Large: too_large"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "415":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unsupported Media Type: unsupported_media_type"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unprocessable Entity: invalid_field"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Too Many Requests: rate_limited"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Internal Server Error: internal"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Service Unavailable: unhealthy"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+      security:
+        - bearer:
+            - services
+      summary: Create a Service
+      tags:
+        - Services
+      x-problem-codes:
+        - forbidden
+        - internal
+        - invalid_field
+        - invalid_request
+        - name_taken
+        - no_free_address
+        - rate_limited
+        - request_timeout
+        - services_disabled
+        - too_large
+        - unauthorized
+        - unhealthy
+        - unsupported_media_type
+  /api/headscale/v0/services/{name}:
+    delete:
+      description: Frees its name and its addresses and forgets its approvals. Connections through it end.
+      operationId: deleteService
+      parameters:
+        - description: The name of the Service, with svc:.
+          in: path
+          name: name
+          required: true
+          schema:
+            description: The name of the Service, with svc:.
+            type: string
+      responses:
+        "204":
+          description: No Content
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unauthorized: unauthorized"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Forbidden: forbidden"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Not Found: not_found"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "409":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Conflict: services_disabled"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unprocessable Entity: invalid_field"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Too Many Requests: rate_limited"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Internal Server Error: internal"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Service Unavailable: unhealthy"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+      security:
+        - bearer:
+            - services
+      summary: Delete a Service
+      tags:
+        - Services
+      x-problem-codes:
+        - forbidden
+        - internal
+        - invalid_field
+        - not_found
+        - rate_limited
+        - services_disabled
+        - unauthorized
+        - unhealthy
+    get:
+      description: One that nodes offer and nobody created is not_found.
+      operationId: getService
+      parameters:
+        - description: The name of the Service, with svc:.
+          in: path
+          name: name
+          required: true
+          schema:
+            description: The name of the Service, with svc:.
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+          description: OK
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unauthorized: unauthorized"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Forbidden: forbidden"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Not Found: not_found"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "409":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Conflict: services_disabled"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unprocessable Entity: invalid_field"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Too Many Requests: rate_limited"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Internal Server Error: internal"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Service Unavailable: unhealthy"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+      security:
+        - bearer:
+            - services:read
+      summary: Read one Service
+      tags:
+        - Services
+      x-problem-codes:
+        - forbidden
+        - internal
+        - invalid_field
+        - not_found
+        - rate_limited
+        - services_disabled
+        - unauthorized
+        - unhealthy
+    patch:
+      description: As JSON Merge Patch (RFC 7396). The name and the addresses of a Service never change.
+      operationId: updateService
+      parameters:
+        - description: The name of the Service, with svc:.
+          in: path
+          name: name
+          required: true
+          schema:
+            description: The name of the Service, with svc:.
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateServiceBody"
+          application/merge-patch+json:
+            schema:
+              $ref: "#/components/schemas/UpdateServiceBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+          description: OK
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Bad Request: invalid_request"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unauthorized: unauthorized"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Forbidden: forbidden"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Not Found: not_found"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "408":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Request Timeout: request_timeout"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "409":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Conflict: services_disabled"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "413":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Request Entity Too Large: too_large"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "415":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unsupported Media Type: unsupported_media_type"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unprocessable Entity: empty_patch, invalid_field"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Too Many Requests: rate_limited"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Internal Server Error: internal"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Service Unavailable: unhealthy"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+      security:
+        - bearer:
+            - services
+      summary: Change the ports of a Service
+      tags:
+        - Services
+      x-problem-codes:
+        - empty_patch
+        - forbidden
+        - internal
+        - invalid_field
+        - invalid_request
+        - not_found
+        - rate_limited
+        - request_timeout
+        - services_disabled
+        - too_large
+        - unauthorized
+        - unhealthy
+        - unsupported_media_type
+  /api/headscale/v0/services/{name}/hosts/{id}/approval:
+    put:
+      description: An approval is kept for a node that cannot serve yet; obstacles and offer of the host say what it lacks.
+      operationId: setServiceApproval
+      parameters:
+        - description: The name of the Service, with svc:.
+          in: path
+          name: name
+          required: true
+          schema:
+            description: The name of the Service, with svc:.
+            type: string
+        - description: The ID of the node.
+          in: path
+          name: id
+          required: true
+          schema:
+            description: The ID of the node.
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetServiceApprovalBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+          description: OK
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Bad Request: invalid_request"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unauthorized: unauthorized"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Forbidden: forbidden"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Not Found: not_found"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "408":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Request Timeout: request_timeout"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "409":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Conflict: services_disabled"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "413":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Request Entity Too Large: too_large"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "415":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unsupported Media Type: unsupported_media_type"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Unprocessable Entity: invalid_field"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Too Many Requests: rate_limited"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Internal Server Error: internal"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "Service Unavailable: unhealthy"
+          headers:
+            Headscale-Commit:
+              description: The short commit of the server, when the build knows it.
+              schema:
+                type: string
+            Headscale-Version:
+              description: The version of the server.
+              required: true
+              schema:
+                type: string
+      security:
+        - bearer:
+            - services
+      summary: Approve a node as a host of a Service, or withdraw it
+      tags:
+        - Services
+      x-problem-codes:
+        - forbidden
+        - internal
+        - invalid_field
+        - invalid_request
+        - not_found
+        - rate_limited
+        - request_timeout
+        - services_disabled
+        - too_large
+        - unauthorized
+        - unhealthy
+        - unsupported_media_type
   /api/headscale/v0/tags:
     get:
       description: Every tag in tagOwners of the policy and every tag on a node, by name, byte by byte.

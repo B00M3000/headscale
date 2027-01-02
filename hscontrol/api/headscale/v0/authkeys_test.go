@@ -1216,7 +1216,7 @@ func TestListAuthKeysEndsWithTheRequest(t *testing.T) {
 // the one database connection busy, a request that ended answers without
 // waiting for it. The next read that forgets its context fails here.
 func TestReadsTakeTheirContext(t *testing.T) {
-	b := newBackend(t)
+	b := newBackend(t, servicesOn)
 
 	_, _, err := b.State.UpdatePolicy([]byte(authKeysPolicy))
 	require.NoError(t, err)
@@ -1237,6 +1237,9 @@ func TestReadsTakeTheirContext(t *testing.T) {
 
 	pending, _ := pendingRegistration(t, b, "pending")
 
+	_, err = b.State.CreateService("svc:web", nil)
+	require.NoError(t, err)
+
 	ids := map[string]string{
 		Prefix + "/users/{id}":         strconv.FormatUint(uint64(alice.ID), 10),
 		Prefix + "/nodes/{id}":         node.ID().String(),
@@ -1244,6 +1247,7 @@ func TestReadsTakeTheirContext(t *testing.T) {
 		Prefix + "/api-keys/{id}":      strconv.FormatUint(apiKey.ID, 10),
 		Prefix + "/oauth-clients/{id}": client.ClientID,
 		Prefix + "/auth-requests/{id}": string(pending),
+		Prefix + "/services/{name}":    "svc:web",
 	}
 
 	// The tokens hold all, not all:read: the walk reads GET /config too.
@@ -1331,7 +1335,7 @@ func TestReadsTakeTheirContext(t *testing.T) {
 					r := httptest.NewRequestWithContext(
 						ctx,
 						http.MethodGet,
-						strings.Replace(path, "{id}", id, 1),
+						strings.NewReplacer("{id}", id, "{name}", id).Replace(path),
 						nil,
 					)
 					if c.auth != "" {

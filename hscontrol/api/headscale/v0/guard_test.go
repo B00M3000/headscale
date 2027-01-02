@@ -728,6 +728,12 @@ func a(err error) {
 // operation's declaration, so only a list of its own catches a wrong one.
 var scopes002 = map[string]string{
 	"getVersion":          "none",
+	"listServices":        "services:read",
+	"getService":          "services:read",
+	"createService":       "services",
+	"updateService":       "services",
+	"deleteService":       "services",
+	"setServiceApproval":  "services",
 	"getMe":               "any",
 	"getHealth":           "any",
 	"listUsers":           "users:read",

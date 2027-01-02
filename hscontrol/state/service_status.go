@@ -43,7 +43,7 @@ type ServiceObstacle string
 const (
 	ServiceHostUntagged    ServiceObstacle = "untagged"
 	ServiceHostExpired     ServiceObstacle = "expired"
-	ServiceHostNotApproved ServiceObstacle = "device-not-approved"
+	ServiceHostNotApproved ServiceObstacle = "deviceNotApproved"
 )
 
 // ServiceStatus is a Service with its machines. One that machines offer and

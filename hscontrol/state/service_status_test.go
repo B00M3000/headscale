@@ -160,7 +160,7 @@ func TestServicesStatus(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(
 		t,
-		"c: approved:manual unknown untagged device-not-approved",
+		"c: approved:manual unknown untagged deviceNotApproved",
 		l.seen()[1],
 	)
 }
