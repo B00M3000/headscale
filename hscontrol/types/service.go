@@ -30,7 +30,7 @@ type Service struct {
 }
 
 // IPs returns the addresses the Service has, IPv4 first.
-func (s *Service) IPs() []netip.Addr {
+func (s Service) IPs() []netip.Addr {
 	var ips []netip.Addr
 
 	for _, ip := range []*netip.Addr{s.IPv4, s.IPv6} {
@@ -43,8 +43,8 @@ func (s *Service) IPs() []netip.Addr {
 }
 
 // Clone returns a copy that shares no memory with s.
-func (s *Service) Clone() Service {
-	c := *s
+func (s Service) Clone() Service {
+	c := s
 	c.Ports = slices.Clone(s.Ports)
 
 	if s.IPv4 != nil {

@@ -414,7 +414,7 @@ func (l *serviceStore) create(
 
 	svc := types.Service{
 		Name:  tailcfg.ServiceName("svc:" + label),
-		Ports: slices.Clone(ports),
+		Ports: clonePorts(ports),
 	}
 
 	defer func() {
@@ -445,6 +445,11 @@ func (l *serviceStore) create(
 
 	// The name was free when it was claimed.
 	return Service{Service: svc.Clone()}, nil
+}
+
+// clonePorts is a copy that is never nil, which would be stored as NULL.
+func clonePorts(ports []tailcfg.ProtoPortRange) []tailcfg.ProtoPortRange {
+	return append([]tailcfg.ProtoPortRange{}, ports...)
 }
 
 // claim reserves label for a Service, in the NodeStore's writer, so that no
@@ -600,7 +605,7 @@ func (l *serviceStore) update(
 	}
 
 	updated := svc.Clone()
-	updated.Ports = slices.Clone(ports)
+	updated.Ports = clonePorts(ports)
 
 	err = l.db.Update(&updated)
 	if err != nil {
