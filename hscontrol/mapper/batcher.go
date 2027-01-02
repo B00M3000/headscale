@@ -142,6 +142,7 @@ func generateMapResponse(
 		resp, err = mapper.selfMapResponse(nodeID, version)
 	} else {
 		resp, err = mapper.buildFromChange(nodeID, version, &r)
+		removed = takeServiceRemovals(resp, r.PeersRemoved)
 	}
 
 	if err != nil {

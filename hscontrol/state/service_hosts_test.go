@@ -950,3 +950,41 @@ func TestNoApprovalByAPolicyThatIsPutBack(t *testing.T) {
 		})
 	}
 }
+
+// TestConnectingWaitsForNoServiceWrite: a policy that takes long to store
+// keeps writes to Services waiting, and not a node that connects meanwhile,
+// which asks for its first map right after.
+func TestConnectingWaitsForNoServiceWrite(t *testing.T) {
+	l, nodes := newHostLab(t, "host")
+	id := nodes[0].ID()
+	stop := l.StartServiceLists(
+		func(types.NodeID) bool { return true },
+		func(...change.Change) {},
+	)
+	t.Cleanup(stop)
+
+	l.nodeStore.UpdateNode(id, func(n *types.Node) {
+		n.Hostinfo = &tailcfg.Hostinfo{Hostname: "host"}
+	})
+
+	unlock := l.serviceStore.lockWrites()
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		l.RequestNodeServices(id)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the node waits")
+	}
+
+	require.Len(t, l.service("svc:web").Hosts, 1)
+	unlock()
+	require.Eventually(t, func() bool {
+		return len(l.service("svc:web").Hosts) == 0
+	}, 5*time.Second, time.Millisecond, "it offers nothing")
+}

@@ -144,3 +144,32 @@ func (m *mapper) serviceMoves(
 
 	return slices.Concat(changed, former), dropped
 }
+
+// takeServiceRemovals takes out of resp the peers that [mapper.serviceMoves]
+// drops, those not in asked, and returns them for a response of their own; see
+// [withRemovals].
+func takeServiceRemovals(
+	resp *tailcfg.MapResponse,
+	asked []types.NodeID,
+) []tailcfg.NodeID {
+	if resp == nil || len(resp.PeersRemoved) == len(asked) {
+		return nil
+	}
+
+	var taken, kept []tailcfg.NodeID
+
+	for _, id := range resp.PeersRemoved {
+		if slices.ContainsFunc(
+			asked,
+			func(a types.NodeID) bool { return a.NodeID() == id },
+		) {
+			kept = append(kept, id)
+		} else {
+			taken = append(taken, id)
+		}
+	}
+
+	resp.PeersRemoved = kept
+
+	return taken
+}

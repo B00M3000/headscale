@@ -111,8 +111,8 @@ type serviceLists struct {
 	connected func(types.NodeID) bool
 	fetch     func(context.Context, types.NodeID) (ServiceList, error)
 
-	// settled is called, without mu, when a node answered its newest list, or
-	// reported that it offers nothing.
+	// settled is called, on a goroutine of its own and without mu, when a node
+	// answered its newest list, or reported that it offers nothing.
 	settled func(types.NodeID)
 
 	// slots holds one entry for each request in flight.
@@ -250,23 +250,25 @@ func (l *serviceLists) request(id types.NodeID) {
 		return
 	}
 
-	hash, ok := l.reported(id)
-	if ok && hash == "" {
-		defer l.settled(id)
-	}
-
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Again, under mu: a report that came meanwhile has its own request.
-	hash, ok = l.reported(id)
+	running := l.ctx != nil && l.ctx.Err() == nil
+
+	hash, ok := l.reported(id)
 	if !ok || hash == "" {
 		delete(l.lists, id)
+
+		// Not here: settled waits for other writes, and the caller may be
+		// about to send the node its first map.
+		if ok && running {
+			l.wg.Go(func() { l.settled(id) })
+		}
 
 		return
 	}
 
-	if l.ctx == nil || l.ctx.Err() != nil {
+	if !running {
 		return
 	}
 

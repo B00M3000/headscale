@@ -63,6 +63,11 @@ func (l *serviceLab) report(node types.NodeView, names ...string) {
 
 	// As a new map stream does: the report may be the same as before.
 	l.RequestNodeServices(node.ID())
+
+	// The lab does not ask nodes, and so does not settle either.
+	if len(names) == 0 {
+		l.services.settled(node.ID())
+	}
 }
 
 // answer is the node answering what it offers; a name that starts with - is
