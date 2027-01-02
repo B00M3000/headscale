@@ -49,6 +49,10 @@ const (
 
 	Users     Scope = "users"
 	UsersRead Scope = "users:read"
+
+	// Services gates Tailscale Services and who hosts them.
+	Services     Scope = "services"
+	ServicesRead Scope = "services:read"
 )
 
 const readSuffix = ":read"
@@ -66,6 +70,7 @@ func Known() []Scope {
 		PolicyFile, PolicyFileRead,
 		FeatureSettings, FeatureSettingsRead,
 		Users, UsersRead,
+		Services, ServicesRead,
 	}
 }
 

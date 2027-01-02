@@ -1,6 +1,7 @@
 package types
 
 import (
+	"maps"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,8 @@ import (
 
 // Service is a Tailscale Service as an admin defined it. It is stored in the
 // database of Services, never in the main one.
+//
+//nolint:recvcheck // SetPorts needs a pointer; the rest read the value
 type Service struct {
 	ID uint64 `gorm:"primaryKey"`
 
@@ -24,6 +27,15 @@ type Service struct {
 	IPv6 *netip.Addr `gorm:"column:ipv6;serializer:text"`
 
 	Ports []tailcfg.ProtoPortRange `gorm:"serializer:json"`
+
+	// PortsUnchecked is [ServicePortsUnchecked] among the ports an admin gave.
+	PortsUnchecked bool
+
+	// DisplayName, Comment and Annotations are kept for the admin and the
+	// tools that set them. No machine is told of them.
+	DisplayName string
+	Comment     string
+	Annotations map[string]string `gorm:"serializer:json"`
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -46,6 +58,7 @@ func (s Service) IPs() []netip.Addr {
 func (s Service) Clone() Service {
 	c := s
 	c.Ports = slices.Clone(s.Ports)
+	c.Annotations = maps.Clone(s.Annotations)
 
 	if s.IPv4 != nil {
 		c.IPv4 = new(*s.IPv4)

@@ -17,6 +17,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"tailscale.com/net/tsaddr"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
 )
@@ -377,7 +378,7 @@ func registerNodeWrites(api huma.API, b Backend, tags []string) {
 		Method:       http.MethodPatch,
 		Path:         Prefix + "/nodes/{id}",
 		Summary:      "Change the name or the expiry of a node",
-		Description:  "Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node has is name_taken.",
+		Description:  "Changes the fields that are sent, as JSON Merge Patch (RFC 7396); both change, or neither. A name another node, a Service or an extra DNS record has is name_taken.",
 		Tags:         tags,
 		MaxBodyBytes: maxNodeBody,
 	}, needs(scope.DevicesCore), append(
@@ -864,10 +865,19 @@ func ifMatchTags(h string) ([]string, bool) {
 	}
 }
 
-// nameTaken is name_taken naming the node that has name.
+// nameTaken is name_taken naming the node or the Service that has name; no
+// object is an extra DNS record.
 func (b Backend) nameTaken(name string) error {
-	p := newProblem(CodeNameTaken, "Another node has this name; object names it.")
+	p := newProblem(
+		CodeNameTaken,
+		"Something else has this name: a node or a Service, as object, or an extra DNS record.",
+	)
 	p.Details["name"] = name
+
+	svc := tailcfg.ServiceName("svc:" + strings.ToLower(name))
+	if _, ok := b.State.ServiceStatus(svc); ok {
+		p.Object = new(serviceObject(svc.String()))
+	}
 
 	for _, nv := range b.State.ListNodes().All() {
 		if nv.GivenName() == strings.ToLower(name) {

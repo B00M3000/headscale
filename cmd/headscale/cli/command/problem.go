@@ -178,7 +178,7 @@ func (e *ProblemError) text() string {
 			return s
 		}
 	case clientv0.ProblemCodeNameTaken:
-		if s, ok := taken(p, "name"); ok {
+		if s, ok := nameTaken(p); ok {
 			return s
 		}
 	case clientv0.ProblemCodeEmailTaken:
@@ -274,9 +274,30 @@ func fixed(code clientv0.ProblemCode) string {
 		return "the file is too large for the server."
 	case clientv0.ProblemCodePolicySourceChanging:
 		return "the policy changed while the server read it; the policy in force stays. Reload again."
+	case clientv0.ProblemCodeServicesDisabled:
+		return "Tailscale Services are turned off.\nTo turn them on, set services.enabled to true in the config file of the server and restart it."
+	case clientv0.ProblemCodeNoFreeAddress:
+		return "no address is free for the Service in the prefixes of the config file of the server."
 	}
 
 	return ""
+}
+
+// nameTaken is the sentence of name_taken; false when the server did not say
+// which name.
+func nameTaken(p clientv0.Problem) (string, bool) {
+	if s, ok := taken(p, "name"); ok {
+		return s, true
+	}
+
+	name, _ := p.Details["name"].(string)
+	if name == "" {
+		return "", false
+	}
+
+	// What has a name and is no object is a record.
+	return "the name " + strconv.Quote(name) +
+		" belongs to a DNS record (dns.extra_records).", true
 }
 
 // policyInvalid is the sentence of policy_invalid: a line for each problem

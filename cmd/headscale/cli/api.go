@@ -265,7 +265,7 @@ type apiKeysCreateIn struct {
 }
 
 var apiKeysCreate = command.New(command.Spec[apiKeysCreateIn, clientv0.CreatedAPIKey]{
-	Name:  "create",
+	Name:  "create", //nolint:goconst // a command is named by its word
 	Short: "Create an API key",
 	Long: `Create an API key. Every API key may do everything that the API allows,
 with or without an owner: keep it as a password of the server.

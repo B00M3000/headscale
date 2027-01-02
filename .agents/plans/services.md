@@ -214,7 +214,7 @@ is the schema `headscale_services`.
 How it works:
 
 - `State` has `CreateService`, `GetService`, `ListServices`, `UpdateService` (ports only),
-  `DeleteService`, `ApproveServiceHost` and `WithdrawServiceHost`. No API calls them yet.
+  `DeleteService`, `ApproveServiceHost` and `WithdrawServiceHost`. S5 added the API.
   Reads come from memory.
 - A name is reserved inside the `NodeStore`'s writer goroutine (`NodeStore.inWriter`), and
   addresses come from the machines' allocator. Those are the two places where machines get
@@ -246,13 +246,13 @@ What to know for the next steps:
   approved one. It says nothing about tags, expiry or the device approval. S4 and S6 have to
   check those.
 - S2: a machine that has a Service's name gets no certificate (`CertDomain`), because an
-  admin gave the name to the Service. Deleting that Service allows it again, but does not tell
-  the machine. S5 can queue a self refresh there.
+  admin gave the name to the Service. Deleting that Service allows it again, and S5 tells the
+  machine.
 - S2: no function returns a `change.Change` yet. S4 has to add that to the writes.
 - S3: an approval now stores whether it was automatic (`Service.AutoHosts`). S5 needs that for
   `approved:auto`.
-- S2: the API shape also has a comment, tags and annotations, which are not stored. Ports are
-  checked for form only, so S5 has to refuse what is not TCP.
+- S2: the API shape also has a comment, tags and annotations. S5 stores all but the tags, and
+  refuses ports that are not TCP.
 - S2: a Service cannot be renamed, and Tailscale's Go client has no call for it either.
 - S2: a new machine is stored under the name it asked for before the name gets its suffix. A
   crash between the two leaves the Service without its name at the next start. It is logged,
@@ -356,8 +356,7 @@ What to know for the next steps:
 - S4: there is no change to send from the API of S5. Each write of a Service tells the machines
   itself, through the function that `StartServiceLists` gets. A write of a **machine** still
   returns a `change.Change`, as before.
-- S4: "serving" for S5 is `ServedService.Host` in the snapshot. Nothing exports the host of one
-  Service yet.
+- S4: who serves is `ServedService.Host` in the snapshot. S5 exports it in `ServicesStatus`.
 - S4: for S6, `mayServe` is right for `validateSetDNS` except that it also asks for the offer.
   The order "serve first, approve after" sends the DNS config at approval. Test it with
   `CertDomains`.
@@ -374,18 +373,57 @@ What to know for the next steps:
   S3. That only delays what the client changed in that time.
 - S4: in tests, `servertest.WithNodeStoreBatchTimeout(time.Millisecond)` takes seconds off each
   write. Maps are in `TestClient.History`, which shows states that lasted for one response.
-- S4: not compared with the recording: what the client answers to `dns query`, and the API
-  calls, which the replay makes on `State` until S5.
+- S4: not compared with the recording: what the client answers to `dns query`. S5 compares the
+  API calls.
 
 ### S5. API and CLI
 
-- Tailscale's API shape in `hscontrol/api/v2`, which also needs the scopes `services` and
-  `services:read` in `hscontrol/scope/scope.go`. Read "Adding an endpoint" in
-  `hscontrol/api/v2/README.md` first.
-- The CLI calls the v0 API, so add a small v0 resource for `headscale services`.
-- For each Service return the VIPs, ports and DNS name, and for each host the approval
-  level, online, active, serving and reported ports. S8 needs all of that in one call.
-- Approval levels are `not-approved`, `approved:auto` and `approved:manual`.
+Done. Tailscale's shape is in `hscontrol/api/v2/services.go`, Headscale's own resource in
+`hscontrol/api/headscale/v0/services.go`, and the commands in `cmd/headscale/cli/services.go`.
+Both APIs and the commands read `hscontrol/state/service_status.go`. How to use them is in
+`docs/ref/services.md` and `docs/ref/api.md`.
+
+What S8 gets from API v0:
+
+- `GET /services` has every Service with all its hosts, from one snapshot. A host has its
+  `approval`, `withdrawn`, `connectedToControl`, `offer`, `ports`, `serving` and `obstacles`. So
+  the page needs one request, and a machine that waits for approval is one with `not-approved`.
+- `?undefined=true` has what machines offer and nobody created, and no other.
+- `nameHolder` is the machine or DNS record that has the name. Nothing serves the Service then.
+- The writes answer with the whole Service. An approval of a machine that cannot serve is
+  stored, and its `obstacles` and `offer` say what it lacks.
+- With Services off the list is empty and everything else is `services_disabled`.
+
+What was decided about the fields of Tailscale's Service:
+
+| Field                                   | Headscale                                                         |
+| --------------------------------------- | ----------------------------------------------------------------- |
+| `displayName`, `comment`, `annotations` | stored and returned, and used for nothing else                    |
+| `ports`                                 | TCP only. `do-not-validate` is stored, and changes nothing        |
+| `addrs`                                 | may be sent back as they are. Any other address is refused        |
+| `tags`, `serviceType`, `config`         | refused with the reason, because they would suggest that it works |
+| a field nobody knows                    | refused                                                           |
+
+What to know for the next steps:
+
+- S5: `do-not-validate` tells Tailscale not to compare the ports of a host with those of the
+  Service. Headscale never compares them, so a host with other ports serves. If S7 or S8 wants a
+  warning, both lists are in the v0 answer.
+- S5: `configured` of a v2 device is `ready` only while the machine offers the Service and does
+  not drain it. Nothing recorded shows when Tailscale sends another value.
+- S5: Tailscale's documentation asks for `devices:core` beside `services` to approve a host.
+  Headscale asks for `services` alone.
+- S5: the replay in `names_compat_test.go` calls the v2 API now and every answer it compares
+  matches. Still different: addresses, which are replaced before they are compared; `status` and
+  `data` in the body of an error, which say what has the name; and what the client answers to
+  `dns query`, which is not replayed.
+- S5: huma ignores the path and query fields of an embedded struct whose type is not exported.
+- S5: a new command has to be named in several lists of tests, and in the recorded completions in
+  `cmd/headscale/cli/testdata/shells/want`. `run.sh` beside them needs Nix to write them.
+- S5: no Docker integration test runs `headscale services`. One needs its own job in
+  `.github/workflows/test-integration.yaml`. `TestServicesCommandLine` runs real clients instead.
+- S5: the subtests for `tscli` and OpenTofu of step 6 in `hscontrol/api/v2/README.md` are not
+  written, because neither tool was at hand.
 
 ### S6. Certificates
 

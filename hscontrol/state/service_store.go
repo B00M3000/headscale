@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	hsdb "github.com/juanfont/headscale/hscontrol/db"
 	"github.com/juanfont/headscale/hscontrol/policy"
@@ -16,6 +17,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog/log"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/util/set"
 )
@@ -31,6 +33,21 @@ var (
 	// ErrServiceHostInvalid is a node that cannot be approved as a host.
 	ErrServiceHostInvalid = errors.New("node cannot be identified by a machine key")
 )
+
+var (
+	errPortNotTCP         = errors.New("has a port that is not TCP")
+	errDisplayNameTooLong = errors.New("has a display name longer than 64 characters")
+	errTextHasNUL         = errors.New("has a NUL character in its text")
+)
+
+// ServiceNameTakenError is [ErrServiceNameTaken] by a node.
+type ServiceNameTakenError struct {
+	error
+
+	Node types.NodeID
+}
+
+func (e *ServiceNameTakenError) Unwrap() error { return e.error }
 
 // logService is the log field of a Service's name.
 const logService = "service.name"
@@ -54,15 +71,21 @@ type Service struct {
 	AutoHosts []types.NodeID
 }
 
-// CreateService defines a Service, with an address of each configured family
-// and its name reserved. Other errors than those of saving are
-// [ErrServicesDisabled], [ErrServiceInvalid], [ErrServiceExists],
-// [ErrServiceNameTaken] and [hsdb.ErrCouldNotAllocateIP].
+// CreateService is [State.DefineService] for a Service of a name and ports.
 func (s *State) CreateService(
 	name tailcfg.ServiceName,
 	ports []tailcfg.ProtoPortRange,
 ) (Service, error) {
-	svc, err := s.serviceStore.create(name, ports)
+	return s.DefineService(types.Service{Name: name, Ports: ports})
+}
+
+// DefineService defines a Service, with an address of each configured family
+// and its name reserved. The ID, addresses and times of def do not count.
+// Other errors than those of saving are [ErrServicesDisabled],
+// [ErrServiceInvalid], [ErrServiceExists], [ErrServiceNameTaken] and
+// [hsdb.ErrCouldNotAllocateIP].
+func (s *State) DefineService(def types.Service) (Service, error) {
+	svc, err := s.serviceStore.create(def)
 	if err != nil {
 		return Service{}, err
 	}
@@ -88,13 +111,26 @@ func (s *State) ListServices() []Service {
 	return s.serviceStore.list()
 }
 
-// UpdateService replaces the ports of a Service. Its name and addresses never
-// change.
+// UpdateService replaces the ports of a Service.
 func (s *State) UpdateService(
 	name tailcfg.ServiceName,
 	ports []tailcfg.ProtoPortRange,
 ) (Service, error) {
-	svc, err := s.serviceStore.update(name, ports)
+	return s.EditService(name, func(svc *types.Service) error {
+		svc.Ports, svc.PortsUnchecked = ports, false
+
+		return nil
+	})
+}
+
+// EditService changes a Service as edit does, which gets a copy of it. No
+// other write comes between, and an error of edit is returned and changes
+// nothing. The ID, name, addresses and times of a Service never change.
+func (s *State) EditService(
+	name tailcfg.ServiceName,
+	edit func(*types.Service) error,
+) (Service, error) {
+	svc, err := s.serviceStore.update(name, edit)
 	if err != nil {
 		return Service{}, err
 	}
@@ -107,11 +143,17 @@ func (s *State) UpdateService(
 // DeleteService removes a Service and its approvals, and frees its name and
 // addresses.
 func (s *State) DeleteService(name tailcfg.ServiceName) error {
-	svc, _ := s.serviceStore.get(name)
-
-	err := s.serviceStore.remove(name)
+	svc, holder, err := s.serviceStore.remove(name)
 	if err != nil {
 		return err
+	}
+
+	// A node with the name of a Service may not have a certificate for it.
+	// Now it may, and its own DNS config says so.
+	if holder != 0 {
+		s.selfRefreshMu.Lock()
+		s.selfRefresh = append(s.selfRefresh, holder)
+		s.selfRefreshMu.Unlock()
 	}
 
 	s.serviceAddressesChanged(svc.IPs())
@@ -451,20 +493,19 @@ func (l *serviceStore) serviceLabel(name tailcfg.ServiceName) (string, error) {
 	return label, nil
 }
 
-func (l *serviceStore) create(
-	name tailcfg.ServiceName,
-	ports []tailcfg.ProtoPortRange,
-) (_ Service, err error) {
+func (l *serviceStore) create(def types.Service) (_ Service, err error) {
 	if l == nil {
 		return Service{}, ErrServicesDisabled
 	}
+
+	name := def.Name
 
 	label, err := l.serviceLabel(name)
 	if err != nil {
 		return Service{}, err
 	}
 
-	err = validatePorts(ports)
+	err = validateDefinition(def)
 	if err != nil {
 		return Service{}, fmt.Errorf("%w: %s %w", ErrServiceInvalid, name, err)
 	}
@@ -477,10 +518,8 @@ func (l *serviceStore) create(
 		return Service{}, fmt.Errorf("%s: %w", name, err)
 	}
 
-	svc := types.Service{
-		Name:  tailcfg.ServiceName("svc:" + label),
-		Ports: clonePorts(ports),
-	}
+	svc := definition(def)
+	svc.Name = tailcfg.ServiceName("svc:" + label)
 
 	defer func() {
 		if err != nil {
@@ -511,9 +550,43 @@ func (l *serviceStore) create(
 	return Service{Service: svc.Clone()}, nil
 }
 
-// clonePorts is a copy that is never nil, which would be stored as NULL.
-func clonePorts(ports []tailcfg.ProtoPortRange) []tailcfg.ProtoPortRange {
-	return append([]tailcfg.ProtoPortRange{}, ports...)
+// definition is a copy of the fields of def that an admin sets. Its ports are
+// never nil, which would be stored as NULL.
+func definition(def types.Service) types.Service {
+	return types.Service{
+		Ports:          append([]tailcfg.ProtoPortRange{}, def.Ports...),
+		PortsUnchecked: def.PortsUnchecked,
+		DisplayName:    def.DisplayName,
+		Comment:        def.Comment,
+		Annotations:    maps.Clone(def.Annotations),
+	}
+}
+
+// validateDefinition checks the fields of def that an admin sets, but its
+// name.
+func validateDefinition(def types.Service) error {
+	err := validatePorts(def.Ports)
+	if err != nil {
+		return err
+	}
+
+	for _, p := range def.Ports {
+		if p.Proto != int(ipproto.TCP) {
+			return errPortNotTCP
+		}
+	}
+
+	if utf8.RuneCountInString(def.DisplayName) > types.MaxServiceDisplayName {
+		return errDisplayNameTooLong
+	}
+
+	// PostgreSQL stores no text with one. Annotations are stored as JSON,
+	// which escapes it.
+	if strings.ContainsRune(def.DisplayName+def.Comment, 0) {
+		return errTextHasNUL
+	}
+
+	return nil
 }
 
 // claim reserves label for a Service, in the NodeStore's writer, so that no
@@ -536,7 +609,10 @@ func (l *serviceStore) claim(label string) error {
 
 		for id, node := range nodes {
 			if strings.EqualFold(node.GivenName, label) {
-				taken = fmt.Errorf("%w: node %d has it", ErrServiceNameTaken, id)
+				taken = &ServiceNameTakenError{
+					error: fmt.Errorf("%w: node %d has it", ErrServiceNameTaken, id),
+					Node:  id,
+				}
 
 				return
 			}
@@ -662,15 +738,10 @@ func (l *serviceStore) describe(
 
 func (l *serviceStore) update(
 	name tailcfg.ServiceName,
-	ports []tailcfg.ProtoPortRange,
+	edit func(*types.Service) error,
 ) (Service, error) {
 	if l == nil {
 		return Service{}, ErrServicesDisabled
-	}
-
-	err := validatePorts(ports)
-	if err != nil {
-		return Service{}, fmt.Errorf("%w: %s %w", ErrServiceInvalid, name, err)
 	}
 
 	l.writeMu.Lock()
@@ -681,8 +752,22 @@ func (l *serviceStore) update(
 		return Service{}, err
 	}
 
-	updated := svc.Clone()
-	updated.Ports = clonePorts(ports)
+	edited := svc.Clone()
+
+	err = edit(&edited)
+	if err != nil {
+		return Service{}, err
+	}
+
+	err = validateDefinition(edited)
+	if err != nil {
+		return Service{}, fmt.Errorf("%w: %s %w", ErrServiceInvalid, svc.Name, err)
+	}
+
+	updated := definition(edited)
+	updated.ID, updated.Name = svc.ID, svc.Name
+	updated.IPv4, updated.IPv6 = svc.IPv4, svc.IPv6
+	updated.CreatedAt = svc.CreatedAt
 
 	err = l.db.Update(&updated)
 	if err != nil {
@@ -697,9 +782,13 @@ func (l *serviceStore) update(
 	return l.describe(svc, l.nodeNames()), nil
 }
 
-func (l *serviceStore) remove(name tailcfg.ServiceName) error {
+// remove returns the Service it removed, and the node that had its name
+// instead of it, or 0.
+func (l *serviceStore) remove(
+	name tailcfg.ServiceName,
+) (types.Service, types.NodeID, error) {
 	if l == nil {
-		return ErrServicesDisabled
+		return types.Service{}, 0, ErrServicesDisabled
 	}
 
 	l.writeMu.Lock()
@@ -707,15 +796,16 @@ func (l *serviceStore) remove(name tailcfg.ServiceName) error {
 
 	svc, err := l.find(name)
 	if err != nil {
-		return err
+		return types.Service{}, 0, err
 	}
 
 	err = l.db.Delete(svc.ID)
 	if err != nil {
-		return fmt.Errorf("deleting %s: %w", svc.Name, err)
+		return types.Service{}, 0, fmt.Errorf("deleting %s: %w", svc.Name, err)
 	}
 
-	l.release(svc.Name.WithoutPrefix())
+	label := svc.Name.WithoutPrefix()
+	l.release(label)
 
 	// Freed only once no rule and no host has them: the next node could get
 	// one.
@@ -726,7 +816,7 @@ func (l *serviceStore) remove(name tailcfg.ServiceName) error {
 		l.ipAlloc.FreeIPs(svc.IPs())
 	}
 
-	return nil
+	return svc.Service, l.nodeNames()[label], nil
 }
 
 func (l *serviceStore) approve(name tailcfg.ServiceName, id types.NodeID) error {

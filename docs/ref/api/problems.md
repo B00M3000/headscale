@@ -104,9 +104,16 @@ registration.
 
 - **Status:** 409
 - **Title:** The name is taken
-- **When:** The name belongs to another node or user; `object` is that one. The name of a local user is also taken when it equals the email or the provider identifier of another user, without regard to case.
+- **When:** The name belongs to another node, user or Service; `object` is that one, or `null` when an extra DNS record has the name. The name of a local user is also taken when it equals the email or the provider identifier of another user, without regard to case.
 - **`details`:**
     - `name`: the name that is taken, as the request sent it; `object` names the holder as messages do, which for a user can be its email
+
+## no_free_address { #no_free_address }
+
+- **Status:** 409
+- **Title:** No address is free
+- **When:** A new Service needs an address of each family of `prefixes`, and one has none left.
+- **`details`:** `{}`
 
 ## not_found { #not_found }
 
@@ -185,6 +192,13 @@ registration.
 - **When:** An OAuth client with a scope that makes tagged keys or nodes (`devices:core`, `auth_keys`), and no tags.
 - **`details`:**
     - `scopes`: every scope of the request that needs tags
+
+## services_disabled { #services_disabled }
+
+- **Status:** 409
+- **Title:** Services are turned off
+- **When:** A write to a Tailscale Service, or a read of one, while `services.enabled` is not set. Set it to true in the configuration of the server and restart it. The lists are empty then.
+- **`details`:** `{}`
 
 ## tags_not_permitted { #tags_not_permitted }
 

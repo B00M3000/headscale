@@ -128,6 +128,7 @@ func newAPI(router chi.Router, b Backend, config huma.Config) huma.API {
 	registerOAuthClients(api, b)
 	registerAuthRequests(api, b)
 	registerPolicy(api, b)
+	registerServices(api, b)
 
 	return api
 }

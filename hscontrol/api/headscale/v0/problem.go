@@ -57,6 +57,8 @@ const (
 	CodePreconditionFailed   Code = "precondition_failed"
 	CodeUnhealthy            Code = "unhealthy"
 	CodeRateLimited          Code = "rate_limited"
+	CodeServicesDisabled     Code = "services_disabled"
+	CodeNoFreeAddress        Code = "no_free_address"
 	CodeInternal             Code = "internal"
 )
 
@@ -143,7 +145,7 @@ var codes = map[Code]codeInfo{
 	CodeNameTaken: {
 		http.StatusConflict,
 		"The name is taken",
-		"The name belongs to another node or user; `object` is that one. The name of a local user is also taken when it equals the email or the provider identifier of another user, without regard to case.",
+		"The name belongs to another node, user or Service; `object` is that one, or `null` when an extra DNS record has the name. The name of a local user is also taken when it equals the email or the provider identifier of another user, without regard to case.",
 		[]string{
 			"`name`: the name that is taken, as the request sent it; `object` names the holder as messages do, which for a user can be its email",
 		},
@@ -277,6 +279,18 @@ var codes = map[Code]codeInfo{
 			"`reasons`: one entry for each failed check, `{code, message, details}`; the codes are under [Reasons of unhealthy](#reasons)",
 		},
 	},
+	CodeServicesDisabled: {
+		http.StatusConflict,
+		"Services are turned off",
+		"A write to a Tailscale Service, or a read of one, while `services.enabled` is not set. Set it to true in the configuration of the server and restart it. The lists are empty then.",
+		nil,
+	},
+	CodeNoFreeAddress: {
+		http.StatusConflict,
+		"No address is free",
+		"A new Service needs an address of each family of `prefixes`, and one has none left.",
+		nil,
+	},
 	CodeRateLimited: {
 		http.StatusTooManyRequests,
 		"Too many requests",
@@ -341,8 +355,8 @@ type Problem struct { //nolint:errname // the name of RFC 9457, and of the schem
 // ProblemObject names the resource a [Problem] is about.
 type ProblemObject struct {
 	_    struct{} `nullable:"true"`
-	Kind string   `enum:"node,user,authKey,apiKey,oauthClient,authRequest"                              json:"kind"`
-	ID   string   `doc:"The ID of the resource; always \"\" for an auth request, whose ID is a secret." json:"id"`
+	Kind string   `enum:"node,user,authKey,apiKey,oauthClient,authRequest,service"                                              json:"kind"`
+	ID   string   `doc:"The ID of the resource; its name for a Service; always \"\" for an auth request, whose ID is a secret." json:"id"`
 	Name string   `json:"name"`
 }
 

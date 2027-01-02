@@ -1,5 +1,5 @@
 LINE: headscale |
-LISTED: [headscale  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      users       (Manage users) / debug       (A health check and test tools)                               version     (Print the version) / generate    (Print a key, a config file or the pages made from the code)   / $ headscale ]
+LISTED: [headscale  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      services    (Manage Tailscale Services) / debug       (A health check and test tools)                               users       (Manage users) / generate    (Print a key, a config file or the pages made from the code)  version     (Print the version) / $ headscale ]
 FINAL: [headscale ]
 
 LINE: headscale ve|
@@ -87,7 +87,7 @@ LISTED: [headscale version -o json -- / --config  (Config file)     --help    (S
 FINAL: [headscale version -o json --]
 
 LINE: headscale -c -o |
-LISTED: [headscale -c -o  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      users       (Manage users) / debug       (A health check and test tools)                               version     (Print the version) / generate    (Print a key, a config file or the pages made from the code)   / $ headscale -c -o ]
+LISTED: [headscale -c -o  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      services    (Manage Tailscale Services) / debug       (A health check and test tools)                               users       (Manage users) / generate    (Print a key, a config file or the pages made from the code)  version     (Print the version) / $ headscale -c -o ]
 FINAL: [headscale -c -o ]
 
 LINE: headscale -c x ve|
@@ -95,7 +95,7 @@ LISTED: [headscale -c x version ]
 FINAL: [headscale -c x version ]
 
 LINE: headscale nodez |
-LISTED: [headscale nodez  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      users       (Manage users) / debug       (A health check and test tools)                               version     (Print the version) / generate    (Print a key, a config file or the pages made from the code)   / $ headscale nodez ]
+LISTED: [headscale nodez  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      services    (Manage Tailscale Services) / debug       (A health check and test tools)                               users       (Manage users) / generate    (Print a key, a config file or the pages made from the code)  version     (Print the version) / $ headscale nodez ]
 FINAL: [headscale nodez ]
 
 LINE: headscale versoin --|
@@ -143,7 +143,7 @@ LISTED: [headscale -h version ]
 FINAL: [headscale -h version ]
 
 LINE: headscale --version |
-LISTED: [headscale --version  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      users       (Manage users) / debug       (A health check and test tools)                               version     (Print the version) / generate    (Print a key, a config file or the pages made from the code)   / $ headscale --version ]
+LISTED: [headscale --version  / api         (Authentication towards the headscale API)                    nodes       (Manage nodes) / auth        (Authentication of nodes to headscale)                        policy      (Read, check and replace the policy) / check       (Check files offline: no server, no database, no prompt)      serve       (Run the control server) / completion  (Print the completion script of a shell)                      services    (Manage Tailscale Services) / debug       (A health check and test tools)                               users       (Manage users) / generate    (Print a key, a config file or the pages made from the code)  version     (Print the version) / $ headscale --version ]
 FINAL: [headscale --version ]
 
 LINE: headscale no|

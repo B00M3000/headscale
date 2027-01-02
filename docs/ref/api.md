@@ -72,6 +72,45 @@ Headscale server at `/api/headscale/v0/docs` for details.
         "https://headscale.example.com/api/headscale/v0/auth-requests/<AUTH_ID>/register"
     ```
 
+## Manage Services
+
+Both APIs manage [Tailscale Services](services.md). With `services.enabled` off, their lists are empty and every change is
+refused.
+
+- **`/api/headscale/v0/services`** is Headscale's own. It gives each Service with all its hosts, and for each host its
+  approval, what it offers and what it lacks. `?undefined=true` lists what nodes offer and nobody created.
+- **`/api/v2/tailnet/-/services`**, also as `/vip-services`, has the shape of Tailscale's API, so Tailscale's Go client and
+  tools built on it work. Tags, a service type and a `config` are refused, because Headscale would not act on them.
+
+An API key may do everything. An OAuth client needs the scope `services`, or `services:read` to only read:
+
+```shell
+headscale api oauth-clients create services
+```
+
+=== "Create a Service"
+
+    ```console
+    curl -H "Authorization: Bearer <API_KEY>" \
+        --json '{"name": "svc:grafana", "ports": ["tcp:80"]}' \
+        https://headscale.example.com/api/headscale/v0/services
+    ```
+
+=== "See its hosts"
+
+    ```console
+    curl -H "Authorization: Bearer <API_KEY>" \
+        https://headscale.example.com/api/headscale/v0/services/svc:grafana
+    ```
+
+=== "Approve a host"
+
+    ```console
+    curl -X PUT -H "Authorization: Bearer <API_KEY>" \
+        --json '{"approved": true}' \
+        https://headscale.example.com/api/headscale/v0/services/svc:grafana/hosts/<NODE_ID>/approval
+    ```
+
 ## Join nodes with an OAuth client
 
 Headscale also serves a subset of the Tailscale-compatible API at `/api/v2`, which

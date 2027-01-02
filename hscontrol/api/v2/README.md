@@ -32,8 +32,8 @@ headscale's own conventions. The headscale-native admin API is API v0, at
   token (`hskey-oauthtok-…`). See `authMiddleware`.
 - Each operation declares the Tailscale scope it requires (`auth_keys`,
   `oauth_keys`, `devices:core`, `devices:routes`,
-  `devices:posture_attributes`, `policy_file`, `feature_settings`, each with a
-  `:read` subset, plus `all`/`all:read`).
+  `devices:posture_attributes`, `policy_file`, `feature_settings`, `users`,
+  `services`, each with a `:read` subset, plus `all`/`all:read`).
   `requireScope` records it both for the middleware and in the generated
   OpenAPI, as an `x-required-scope` extension and a sentence in the operation
   description, so the scope shows up in the docs and spec. Enforcement: an
@@ -115,6 +115,21 @@ reason and the recording (`hscontrol/testdata/tailscale_api/probe-*`).
   `TestAPIv2DeviceOneExitPrefix`.
 - A key description over 50 characters is refused (422); Tailscale truncates it to 50. Tailscale refuses characters such as `.` `:` `@`; Headscale accepts all.
   `TestAPIv2KeyDescription`.
+
+- Services (`services.go`) answer under `/vip-services`, which Tailscale's
+  clients call, and `/services`, which its documentation names. The calls on
+  the devices of a Service need `services` alone; Tailscale documents
+  `devices:core` beside it. `TestServicesGoClient*`, `TestServicesAPIRawBodies`.
+  - Stored and returned: `displayName`, `comment`, `annotations`, `ports`, and
+    `do-not-validate` among the ports. Headscale never holds back a host for
+    its ports, so that value changes nothing.
+  - Refused with the reason (400): `tags`, because they would approve no host;
+    `serviceType` and `config`; a port that is not TCP; a new `name`, which
+    renames a Service on Tailscale; and `addrs` other than those the Service
+    has. Headscale assigns the addresses and they never change.
+  - A field of the body that no Tailscale client sends is refused (422), not
+    ignored.
+  - With `services.enabled` off, lists are empty and every write is 501.
 
 Known differences not yet removed are listed with a reason in
 `apiv2CompatSkipReasons` (`hscontrol/apiv2_compat_test.go`).

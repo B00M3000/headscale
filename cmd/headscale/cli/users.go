@@ -151,7 +151,7 @@ type usersCreateIn struct {
 }
 
 var usersCreate = command.New(command.Spec[usersCreateIn, clientv0.User]{
-	Name:  "create",
+	Name:  "create", //nolint:goconst // a command is named by its word
 	Short: "Create a local user",
 	Long: `Create a local user with a username.
 

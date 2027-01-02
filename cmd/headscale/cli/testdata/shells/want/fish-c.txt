@@ -8,6 +8,7 @@ LINE: headscale |
   nodes	Manage nodes
   policy	Read, check and replace the policy
   serve	Run the control server
+  services	Manage Tailscale Services
   users	Manage users
   version	Print the version
 LINE: headscale ve|
@@ -80,6 +81,7 @@ LINE: headscale -c -o |
   nodes	Manage nodes
   policy	Read, check and replace the policy
   serve	Run the control server
+  services	Manage Tailscale Services
   users	Manage users
   version	Print the version
 LINE: headscale -c x ve|
@@ -94,6 +96,7 @@ LINE: headscale nodez |
   nodes	Manage nodes
   policy	Read, check and replace the policy
   serve	Run the control server
+  services	Manage Tailscale Services
   users	Manage users
   version	Print the version
 LINE: headscale versoin --|
@@ -152,6 +155,7 @@ LINE: headscale --version |
   nodes	Manage nodes
   policy	Read, check and replace the policy
   serve	Run the control server
+  services	Manage Tailscale Services
   users	Manage users
   version	Print the version
 LINE: headscale no|

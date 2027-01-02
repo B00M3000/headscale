@@ -423,8 +423,8 @@ func hidden(r rune) bool {
 }
 
 // Entity names an entity as every message does: the kind, the ID, and in
-// brackets the name that tables show for it. kind is the kind of a problem
-// object of v0.
+// brackets the name that tables show for it. The ID of a Service is its
+// name. kind is the kind of a problem object of v0.
 func Entity(kind, id, name string) string {
 	words := map[string]string{ //nolint:gosec // kinds of entity, not credentials
 		"node":        "Node",
@@ -434,6 +434,7 @@ func Entity(kind, id, name string) string {
 		"oauthClient": "OAuth client",
 		"authRequest": "Auth request",
 		"oauthToken":  "OAuth access token",
+		"service":     "Service",
 	}
 
 	w, ok := words[kind]
@@ -443,7 +444,7 @@ func Entity(kind, id, name string) string {
 
 	id, name = Visible(id, ""), Visible(name, "")
 
-	if name == "" || kind == "oauthClient" {
+	if name == "" || kind == "oauthClient" || kind == "service" {
 		return w + " " + id
 	}
 

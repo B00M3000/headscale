@@ -56,6 +56,14 @@ headscale
 |   |\-\- create <name>               Create a local user
 |   |\-\- set <user>                  Change a local user
 |   \(ga\-\- delete <user>               Delete a user with its keys (alias: rm)
+|\-\- services                        Manage Tailscale Services
+|   |\-\- list                        List the Services (alias: ls)
+|   |\-\- get <service>               Show one Service with its hosts
+|   |\-\- create <name>               Create a Service
+|   |\-\- set <service>               Change the ports of a Service
+|   |\-\- approve <service> <node>    Let a node host a Service
+|   |\-\- withdraw <service> <node>   Take back the approval of a host
+|   \(ga\-\- delete <service>            Delete a Service (alias: rm)
 |\-\- auth                            Authentication of nodes to headscale
 |   |\-\- register <auth\-id> <user>   Register a node that waits to join
 |   |\-\- approve <auth\-id>           Let an SSH check pass
@@ -127,12 +135,12 @@ A short flag has one meaning in the whole CLI. Every other flag is long only.
 .SH ALIASES
 .TP
 .B ls
-list, on nodes list, nodes routes list, nodes tags list, users list, auth keys
-list, api keys list, api oauth\-clients list.
+list, on nodes list, nodes routes list, nodes tags list, users list, services
+list, auth keys list, api keys list, api oauth\-clients list.
 .TP
 .B rm
-delete, on nodes delete, users delete, auth keys delete, api keys delete, api
-oauth\-clients delete.
+delete, on nodes delete, users delete, services delete, auth keys delete, api
+keys delete, api oauth\-clients delete.
 .TP
 .B approve
 set, on nodes routes set.
@@ -1490,6 +1498,324 @@ headscale users delete alice \-\-with\-nodes \-\-force
 .TP
 \fB\-\-with\-nodes\fR
 Delete the nodes of the user too
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIstring\fR
+Output format: json (the API object)
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fIstring\fR
+Config file
+.TP
+\fB\-\-force\fR
+Do not ask
+.SS "headscale services list"
+List every Tailscale Service an admin created.
+.PP
+HOSTS are the nodes that offer the Service, approved or not, and those approved
+for it. HOSTS is truncated to fit your terminal. For all hosts of a Service, and
+what each of them lacks:
+.PP
+.RS 4
+.nf
+headscale services get grafana
+.fi
+.RE
+.PP
+\-\-undefined lists the Services that nodes offer and nobody created. They have
+no address and no name: services create makes one of them real.
+.PP
+The list is empty while services.enabled is not set in the configuration.
+.PP
+With \-o json the command prints an array of the Services as the API gives them.
+.PP
+.B Usage
+.RS 4
+.nf
+headscale services list [flags]
+.fi
+.RE
+.PP
+Aliases: ls
+.PP
+.B Examples
+.RS 4
+.nf
+headscale services list
+headscale services list \-\-undefined
+headscale services ls \-\-columns +dns\-name
+headscale services list \-\-filter hosts=builder \-o json
+.fi
+.RE
+.PP
+.B Flags
+.TP
+\fB\-\-undefined\fR
+The Services that nodes offer and nobody created, and no other
+.TP
+\fB\-\-columns\fR \fIstring\fR
+Column names, \(aq*\(aq for all, or +name and \-name to amend defaults
+.TP
+\fB\-\-list\-columns\fR
+List the columns, the API field behind each, and exit
+.TP
+\fB\-\-filter\fR \fIstring\fR
+Keep the rows that match, such as hosts=builder; may be repeated
+.TP
+\fB\-\-sort\fR \fIstring\fR
+Column to sort by; \-name sorts in reverse
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIstring\fR
+Output format: json (the API object)
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fIstring\fR
+Config file
+.PP
+.B Columns
+.TP
+.B name
+Name, with svc:. Field name, kind text, shown by default.
+.TP
+.B ip
+Tailnet IP addresses; they never change. Field addresses, kind list, shown by
+default.
+.TP
+.B ports
+TCP ports an admin noted for it. Field ports, kind list, shown by default.
+.TP
+.B hosts
+Nodes that offer it or are approved for it; services get says which serves.
+Field hosts, kind list, shown by default.
+.TP
+.B dns\-name
+Name in MagicDNS. Field dnsName, kind text, hidden by default.
+.TP
+.B name\-holder
+Node or DNS record that has its name; nothing serves it meanwhile. Field
+nameHolder.name, kind text, hidden by default.
+.TP
+.B display\-name
+Display name, as an API client set it. Field displayName, kind text, hidden by
+default.
+.TP
+.B comment
+Comment, as an API client set it. Field comment, kind text, hidden by default.
+.TP
+.B created
+When it was created. Field created, kind time, shown by default.
+.SS "headscale services get"
+Show one Service, with every column of services list, and its hosts.
+.PP
+A host is a node that offers the Service or is approved for it. APPROVAL is
+approved:manual by an admin, approved:auto by autoApprovers.services of the
+policy, or not\-approved. OFFER is active, draining (it keeps its connections
+and wants no new ones), none, or unknown until the node answers. One node at a
+time serves. Below the hosts stands what each that does not serve lacks.
+.PP
+With \-o json the command prints the Service as the API gives it.
+.PP
+.B Usage
+.RS 4
+.nf
+headscale services get <service> [flags]
+.fi
+.RE
+.PP
+<service> is the name of a Service, with or without svc:.
+.PP
+.B Examples
+.RS 4
+.nf
+headscale services get grafana
+headscale services get svc:grafana \-o json
+.fi
+.RE
+.PP
+.B Flags
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIstring\fR
+Output format: json (the API object)
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fIstring\fR
+Config file
+.SS "headscale services create"
+Create a Tailscale Service. It gets its own addresses, which never change, and
+its name, which no node can have then.
+.PP
+Nothing serves it yet. A node with a tag must offer it, with tailscale serve
+\-\-service, and be approved, with services approve or by autoApprovers.services
+of the policy. The policy says who may reach it.
+.PP
+\-\-ports tells people and tools which ports the Service has. It opens and
+closes none: a host serves the ports it was told to serve.
+.PP
+With \-o json the command prints the new Service.
+.PP
+.B Usage
+.RS 4
+.nf
+headscale services create <name> [flags]
+.fi
+.RE
+.PP
+<name> is a DNS label in lower case, with or without svc:.
+.PP
+.B Examples
+.RS 4
+.nf
+headscale services create grafana \-\-ports tcp:80,tcp:443
+headscale services create svc:metrics
+.fi
+.RE
+.PP
+.B Flags
+.TP
+\fB\-\-ports\fR \fIstring\fR
+The TCP ports it has, comma separated, such as tcp:80 or tcp:8000\-8010
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIstring\fR
+Output format: json (the API object)
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fIstring\fR
+Config file
+.SS "headscale services set"
+Replace the ports of a Service with the given list. A port left out is gone. The
+ports tell people and tools what the Service has; they open and close none.
+.PP
+The name and the addresses of a Service never change. For another name, create
+another Service.
+.PP
+With \-o json the command prints the Service after the change.
+.PP
+.B Usage
+.RS 4
+.nf
+headscale services set <service> [flags]
+.fi
+.RE
+.PP
+<service> is the name of a Service, with or without svc:.
+.PP
+.B Examples
+.RS 4
+.nf
+headscale services set grafana \-\-ports tcp:80,tcp:443
+headscale services set grafana \-\-ports ""
+.fi
+.RE
+.PP
+.B Flags
+.TP
+\fB\-\-ports\fR \fIstring\fR
+The new TCP ports, comma separated; they replace the old ones, and "" removes
+them all
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIstring\fR
+Output format: json (the API object)
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fIstring\fR
+Config file
+.SS "headscale services approve"
+Approve a node as a host of a Service. Of the approved nodes that offer the
+Service, one serves it.
+.PP
+An approval is kept for a node that cannot serve yet, such as one with no tag,
+and the command says what the node lacks. It stays until services withdraw, also
+when the node stops offering the Service. autoApprovers.services of the policy
+approves without this command.
+.PP
+With \-o json the command prints the Service after the change.
+.PP
+.B Usage
+.RS 4
+.nf
+headscale services approve <service> <node> [flags]
+.fi
+.RE
+.PP
+<service> is the name of a Service, with or without svc:.
+.PP
+<node> is an ID, a tailnet IP, a name or a hostname.
+.PP
+.B Examples
+.RS 4
+.nf
+headscale services approve grafana builder
+.fi
+.RE
+.PP
+.B Flags
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIstring\fR
+Output format: json (the API object)
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fIstring\fR
+Config file
+.SS "headscale services withdraw"
+Take back the approval of a node for a Service, also one the policy gave.
+Another approved node that offers the Service takes over; with none, nobody
+reaches it.
+.PP
+The policy does not approve the node again until it stops offering the Service
+and offers it anew. services approve does at any time. The command asks first;
+\-\-force does not ask.
+.PP
+With \-o json the command prints the Service after the change.
+.PP
+.B Usage
+.RS 4
+.nf
+headscale services withdraw <service> <node> [flags]
+.fi
+.RE
+.PP
+<service> is the name of a Service, with or without svc:.
+.PP
+<node> is an ID, a tailnet IP, a name or a hostname.
+.PP
+.B Examples
+.RS 4
+.nf
+headscale services withdraw grafana builder
+headscale services withdraw grafana 13 \-\-force
+.fi
+.RE
+.PP
+.B Flags
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIstring\fR
+Output format: json (the API object)
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fIstring\fR
+Config file
+.TP
+\fB\-\-force\fR
+Do not ask
+.SS "headscale services delete"
+Delete a Service with its approvals. Its name and its addresses are free again,
+and a new Service of the same name may get others. The command asks first;
+\-\-force does not ask.
+.PP
+With \-o json the command prints nothing; the exit code says it worked.
+.PP
+.B Usage
+.RS 4
+.nf
+headscale services delete <service> [flags]
+.fi
+.RE
+.PP
+<service> is the name of a Service, with or without svc:.
+.PP
+Aliases: rm
+.PP
+.B Examples
+.RS 4
+.nf
+headscale services delete grafana
+headscale services delete grafana \-\-force
+.fi
+.RE
+.PP
+.B Flags
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIstring\fR
 Output format: json (the API object)
