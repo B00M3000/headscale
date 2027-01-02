@@ -249,6 +249,25 @@ func servicesMigrations() []*gormigrate.Migration {
 				return nil
 			},
 		},
+		{
+			// What an admin or a tool notes about a Service.
+			ID: "202701021400-service-notes",
+			Migrate: func(tx *gorm.DB) error {
+				for _, column := range []string{
+					"ports_unchecked boolean NOT NULL DEFAULT false",
+					"display_name text NOT NULL DEFAULT ''",
+					"comment text NOT NULL DEFAULT ''",
+					"annotations text", // NULL is none
+				} {
+					err := tx.Exec("ALTER TABLE services ADD COLUMN " + column).Error
+					if err != nil {
+						return err
+					}
+				}
+
+				return nil
+			},
+		},
 	}
 }
 
@@ -329,13 +348,23 @@ func (d *ServicesDB) Create(svc *types.Service) error {
 	})
 }
 
-// Update stores the addresses and ports of Services that exist, all or none.
+// Update stores every field of Services that exist but their names, all or
+// none.
 func (d *ServicesDB) Update(services ...*types.Service) error {
 	return d.tx(func(tx *gorm.DB) error {
 		for _, svc := range services {
 			// Select: an address can become nil.
 			res := tx.Model(svc).
-				Select("ipv4", "ipv6", "ports", "updated_at").
+				Select(
+					"ipv4",
+					"ipv6",
+					"ports",
+					"ports_unchecked",
+					"display_name",
+					"comment",
+					"annotations",
+					"updated_at",
+				).
 				Updates(svc)
 			if res.Error != nil {
 				return res.Error

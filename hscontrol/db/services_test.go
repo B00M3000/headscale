@@ -127,6 +127,8 @@ func TestServicesDBBeforeAutoApprovals(t *testing.T) {
 		services, approvals, err := d.Load()
 		require.NoError(t, err)
 		require.Len(t, services, 1)
+		require.Empty(t, services[0].Annotations)
+		require.False(t, services[0].PortsUnchecked)
 
 		want := types.ServiceApproval{
 			ServiceID: services[0].ID, NodeID: 7, MachineKey: machine,
