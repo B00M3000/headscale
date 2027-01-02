@@ -13,8 +13,8 @@ import (
 
 // ReduceFilterRules takes a node and a set of global filter rules and removes all rules
 // and destinations that are not relevant to that particular node. Rules list
-// node addresses one by one, so a node keeps its own and those its routes
-// cover, as Tailscale sends them.
+// node addresses one by one, so a node keeps its own, those of the Services it
+// serves and those its routes cover, as Tailscale sends them.
 //
 // IMPORTANT: This function is designed for global filters only. Per-node filters
 // (from autogroup:self policies) are already node-specific and should not be passed
@@ -25,7 +25,7 @@ func ReduceFilterRules(
 	rules []tailcfg.FilterRule,
 ) []tailcfg.FilterRule {
 	ret := []tailcfg.FilterRule{}
-	nodeIPs := node.IPs()
+	nodeIPs := node.DestinationIPs()
 	subnetRoutes := node.SubnetRoutes()
 	exitRoutes := node.ExitRoutes()
 
@@ -125,7 +125,7 @@ func reduceCapGrantRule(
 ) *tailcfg.FilterRule {
 	var capGrants []tailcfg.CapGrant
 
-	nodeIPs := node.IPs()
+	nodeIPs := node.DestinationIPs()
 
 	for _, cg := range rule.CapGrant {
 		// Collect the node's IPs that fall within any of this

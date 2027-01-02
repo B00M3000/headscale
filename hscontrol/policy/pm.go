@@ -46,6 +46,9 @@ type PolicyManager interface {
 	// SetServices replaces the Services that exist, and reports whether the
 	// compiled policy changed; see [policyv2.PolicyManager.SetServices].
 	SetServices(services policyv2.Services) (bool, error)
+	// SourcesCover reports whether a source of the policy is a range that
+	// holds one of ips; see [policyv2.PolicyManager.SourcesCover].
+	SourcesCover(ips ...netip.Addr) bool
 	// NodesGeneration counts SetNodes calls that reported a change; see
 	// [policyv2.PolicyManager.NodesGeneration].
 	NodesGeneration() uint64

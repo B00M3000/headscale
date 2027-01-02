@@ -1,0 +1,274 @@
+package state
+
+import (
+	"net/netip"
+	"slices"
+	"sync"
+
+	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/types/change"
+)
+
+// What each node is told of Services: those it serves, and those the policy
+// lets it reach. Everything a node is sent about one derives from
+// [State.ServicesFor], so a name is never sent without access.
+
+// ServicesFor returns the Services node may know of, by name. Without
+// services.enabled, or while none is served, it costs nothing.
+func (s *State) ServicesFor(node types.NodeView) []ServedService {
+	served := s.nodeStore.Snapshot().services
+	if len(served) == 0 {
+		return nil
+	}
+
+	return s.visibleServices(node, s.withoutDisabledIPv4(served))
+}
+
+// withoutDisabledIPv4 returns served without the IPv4 address of Services
+// whose host has the node attribute disable-ipv4.
+func (s *State) withoutDisabledIPv4(served []ServedService) []ServedService {
+	out := make([]ServedService, 0, len(served))
+
+	for _, svc := range served {
+		if s.ipv4Disabled(svc.Host) {
+			svc.Addrs = onlyIPv6(svc.Addrs)
+		}
+
+		if len(svc.Addrs) > 0 {
+			out = append(out, svc)
+		}
+	}
+
+	return out
+}
+
+func (s *State) ipv4Disabled(id types.NodeID) bool {
+	_, disabled := s.polMan.NodeCapMap(id)[types.NodeAttrDisableIPv4]
+
+	return disabled
+}
+
+func onlyIPv6(addrs []netip.Addr) []netip.Addr {
+	return slices.DeleteFunc(slices.Clone(addrs), netip.Addr.Is4)
+}
+
+// visibleServices returns those of served that node serves or may reach. A
+// rule gives access to a Service when it has the node, or a subnet it routes,
+// as a source and an address of the Service as a destination, as for a peer:
+// whatever the port, and also for a capability alone.
+func (s *State) visibleServices(
+	node types.NodeView,
+	served []ServedService,
+) []ServedService {
+	if len(served) == 0 || !node.Approved() {
+		return nil
+	}
+
+	visible := make([]bool, len(served))
+	hidden := 0
+
+	for i, svc := range served {
+		visible[i] = svc.Host == node.ID()
+		if !visible[i] {
+			hidden++
+		}
+	}
+
+	matchers, err := s.polMan.MatchersForNode(node)
+	if err != nil {
+		matchers = nil
+	}
+
+	ips, routes := node.IPs(), types.RouteRanges(node.SubnetRoutes())
+
+	for i := range matchers {
+		if hidden == 0 {
+			break
+		}
+
+		m := &matchers[i]
+		if !m.SrcsContainsIPs(ips...) && !m.SrcsOverlapsRanges(routes) {
+			continue
+		}
+
+		for j, svc := range served {
+			if !visible[j] && m.DestsContainsIP(svc.Addrs...) {
+				visible[j] = true
+				hidden--
+			}
+		}
+	}
+
+	if hidden == len(served) {
+		return nil
+	}
+
+	noIPv4 := s.ipv4Disabled(node.ID())
+	out := make([]ServedService, 0, len(served)-hidden)
+
+	for i, svc := range served {
+		if !visible[i] {
+			continue
+		}
+
+		if noIPv4 {
+			svc.Addrs = onlyIPv6(svc.Addrs)
+		}
+
+		if len(svc.Addrs) > 0 {
+			out = append(out, svc)
+		}
+	}
+
+	return out
+}
+
+// FormerServiceHosts returns the nodes that node may hold with an address
+// that one of peers has now; see [ServedService.FormerHosts].
+func (s *State) FormerServiceHosts(
+	node types.NodeView,
+	peers []types.NodeID,
+) []types.NodeID {
+	var former []types.NodeID
+
+	for _, svc := range s.ServicesFor(node) {
+		if !slices.Contains(peers, svc.Host) {
+			continue
+		}
+
+		for _, id := range svc.FormerHosts {
+			if id != node.ID() && !slices.Contains(peers, id) {
+				former = append(former, id)
+			}
+		}
+	}
+
+	slices.Sort(former)
+
+	return slices.Compact(former)
+}
+
+// serviceViews remembers what each node was last told of Services, to tell
+// exactly those nodes that have to learn something new.
+type serviceViews struct {
+	mu sync.Mutex
+	// gen is the [Snapshot.viewGen] last was worked out from.
+	gen  uint64
+	last map[types.NodeID][]ServedService
+}
+
+// drainServiceViews returns the changes for every node whose Services differ
+// from those of the last call: another Service, address, port or host, or
+// access gained or lost. A snapshot in which nothing of that can have changed
+// costs one comparison.
+func (s *State) drainServiceViews() []change.Change {
+	if s.serviceStore == nil {
+		return nil
+	}
+
+	v := &s.serviceViews
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	// Read under mu, so an older snapshot never comes after a newer one.
+	snap := s.nodeStore.Snapshot()
+	if v.gen == snap.viewGen {
+		return nil
+	}
+
+	v.gen = snap.viewGen
+
+	if len(snap.services) == 0 && len(v.last) == 0 {
+		return nil
+	}
+
+	var changes []change.Change
+
+	served := s.withoutDisabledIPv4(snap.services)
+	last := make(map[types.NodeID][]ServedService)
+
+	for _, node := range snap.allNodes {
+		id := node.ID()
+
+		now := s.visibleServices(node, served)
+		if len(now) > 0 {
+			last[id] = now
+		}
+
+		changes = append(
+			changes,
+			serviceViewChange(id, snap.peersByNode[id], v.last[id], now)...,
+		)
+	}
+
+	v.last = last
+
+	return changes
+}
+
+// serviceViewChange is what brings the node id, which has peers, from the
+// Services prev to now. Each change renders from the state of then, so the
+// order in which two of them arrive does not matter.
+func serviceViewChange(
+	id types.NodeID,
+	peers []types.NodeID,
+	prev, now []ServedService,
+) []change.Change {
+	if slices.EqualFunc(prev, now, ServedService.sameView) {
+		return nil
+	}
+
+	self := change.Change{
+		Reason:      "services changed",
+		TargetNode:  id,
+		IncludeSelf: true,
+	}
+
+	// whole is a node whose filter or set of peers changes too.
+	whole := false
+
+	// moved takes in a Service that differs between the two in where it leads.
+	moved := func(hosts ...types.NodeID) {
+		self.IncludeDNS = true
+
+		for _, host := range hosts {
+			switch {
+			case host == id, !slices.Contains(peers, host):
+				whole = true
+			default:
+				self.PeersChanged = append(self.PeersChanged, host)
+			}
+		}
+	}
+
+	for _, p := range prev {
+		i, ok := slices.BinarySearchFunc(now, p.Name, serviceAt)
+
+		switch {
+		case !ok:
+			moved(p.Host)
+		case p.Host != now[i].Host || !slices.Equal(p.Addrs, now[i].Addrs):
+			moved(p.Host, now[i].Host)
+		}
+	}
+
+	for _, n := range now {
+		if _, ok := slices.BinarySearchFunc(prev, n.Name, serviceAt); !ok {
+			moved(n.Host)
+		}
+	}
+
+	if !whole {
+		slices.Sort(self.PeersChanged)
+		self.PeersChanged = slices.Compact(self.PeersChanged)
+
+		return []change.Change{self}
+	}
+
+	self.PeersChanged = nil
+	all := change.PolicyChange()
+	all.Reason, all.TargetNode = self.Reason, id
+
+	return []change.Change{self, all}
+}

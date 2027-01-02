@@ -80,6 +80,8 @@ func (s *State) StartServiceLists(
 	connected func(types.NodeID) bool,
 	send func(...change.Change),
 ) func() {
+	s.sendServices.Store(&send)
+
 	return s.services.start(
 		connected,
 		func(ctx context.Context, id types.NodeID) (ServiceList, error) {

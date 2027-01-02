@@ -241,6 +241,11 @@ type State struct {
 	// services.enabled is set.
 	serviceStore *serviceStore
 
+	// serviceViews is what nodes were told of Services, and sendServices
+	// sends them more; see [State.servicesChanged].
+	serviceViews serviceViews
+	sendServices atomic.Pointer[func(...change.Change)]
+
 	// subsystem keeping state
 	// db provides persistent storage and database operations
 	db *hsdb.HSDatabase
@@ -726,7 +731,8 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		policyUsers:     usersKey(users),
 	}
 
-	s.services.onSettled(s.settleServiceOffers)
+	s.services.onSettled(s.serviceOffersSettled)
+	serviceStore.serve(s.services)
 	s.deviceApproval.Store(cfg.Node.DeviceApproval)
 	s.storePolicy = db.SetPolicyContext
 	s.policyDoc.Store(s.documentOf(pol, polUpdated))
@@ -2808,7 +2814,11 @@ func (s *State) WarnNodesHoldingExtraRecords() []types.NodeID {
 			Msg("node keeps a name that is also an extra DNS record")
 	}
 
-	s.serviceStore.warnLostNames()
+	if s.serviceStore != nil {
+		// A Service whose name became a record is no longer served.
+		s.serviceStore.settleHosts()
+		s.serviceStore.warnLostNames()
+	}
 
 	return ids
 }
@@ -5624,10 +5634,15 @@ func (s *State) HandleNodeFromPreAuthKey(
 // announcement and an admin revoke landing in between do not count as a
 // change. It waits for the registration: the policy manager must know the
 // node's owner first.
+//
+// Every registration also approves the node for the Services it offers: it may
+// qualify again, as after its expiry, while it reports nothing new.
 func (s *State) approveRoutesAfterRegistration(
 	before, node types.NodeView,
 	c change.Change,
 ) (types.NodeView, change.Change, error) {
+	s.autoApproveServices(node.ID())
+
 	if registrationPreservesRouteInputs(before, node) {
 		return node, c, nil
 	}
@@ -6113,7 +6128,8 @@ func (s *State) UpdatePolicyManagerUsersForTest() error {
 
 // DrainSelfRefreshes returns a [change.SelfUpdate] for every node whose own
 // entry or DNS config changed since the last call: its policy CapMap, from
-// any policy, user or node update, or its NextDNS device metadata. Drained
+// any policy, user or node update, or its NextDNS device metadata. It adds
+// what changed for a node about Services, see [State.drainServiceViews]. Drained
 // where changes are dispatched, so no path has to return the refresh itself.
 func (s *State) DrainSelfRefreshes() []change.Change {
 	ids := s.polMan.NodesWithChangedCapMap()
@@ -6131,7 +6147,7 @@ func (s *State) DrainSelfRefreshes() []change.Change {
 		cs = append(cs, change.SelfUpdate(id))
 	}
 
-	return cs
+	return append(cs, s.drainServiceViews()...)
 }
 
 // updatePolicyManagerNodes refreshes the policy manager with current node

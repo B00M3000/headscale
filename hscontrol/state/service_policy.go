@@ -57,10 +57,27 @@ func (l *serviceStore) updatePolicy() error {
 // the announced routes of a node, its offers are forgotten in a restart, and
 // each would come back as a new one.
 func (s *State) autoApproveServices(ids ...types.NodeID) {
-	l := s.serviceStore
-	if l == nil {
-		return
+	if s.serviceStore != nil && s.autoApprove(ids) {
+		s.servicesChanged()
 	}
+}
+
+// lockWrites keeps every write to Services, automatic approvals too, waiting
+// until the returned function is called.
+func (l *serviceStore) lockWrites() func() {
+	if l == nil {
+		return func() {}
+	}
+
+	l.writeMu.Lock()
+
+	return l.writeMu.Unlock
+}
+
+// autoApprove is [State.autoApproveServices], and reports whether it approved
+// a node.
+func (s *State) autoApprove(ids []types.NodeID) bool {
+	l := s.serviceStore
 
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
@@ -73,21 +90,25 @@ func (s *State) autoApproveServices(ids ...types.NodeID) {
 		}
 	}
 
+	approved := false
 	for _, id := range ids {
-		s.autoApproveLocked(id)
+		approved = s.autoApproveLocked(id) || approved
 	}
+
+	return approved
 }
 
-// autoApproveLocked is [State.autoApproveServices] for one node. The caller
-// holds writeMu; a delete of the node waits for it in forget.
-func (s *State) autoApproveLocked(id types.NodeID) {
+// autoApproveLocked is [State.autoApprove] for one node. The caller holds
+// writeMu; a delete of the node waits for it in forget.
+func (s *State) autoApproveLocked(id types.NodeID) bool {
 	node, ok := s.nodeStore.GetNode(id)
 	if !ok || !node.IsTagged() || node.IsExpired() || !node.Approved() ||
 		node.MachineKey().IsZero() {
-		return
+		return false
 	}
 
 	offered, _ := s.services.offered(id)
+	approved := false
 
 	for name, active := range offered {
 		if !active || !s.polMan.NodeCanHostService(node, name) {
@@ -120,11 +141,15 @@ func (s *State) autoApproveLocked(id types.NodeID) {
 			continue
 		}
 
+		approved = true
+
 		log.Info().
 			EmbedObject(node).
 			Str(logService, name.String()).
 			Msg("node approved to host a service automatically")
 	}
+
+	return approved
 }
 
 // settleServiceOffers brings the approvals of a node up to what it answered or

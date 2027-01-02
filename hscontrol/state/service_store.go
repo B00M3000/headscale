@@ -69,6 +69,7 @@ func (s *State) CreateService(
 
 	// Nodes may have offered it already.
 	s.autoApproveServices()
+	s.serviceAddressesChanged(svc.IPs())
 
 	if now, ok := s.GetService(svc.Name); ok && now.ID == svc.ID {
 		svc = now
@@ -93,19 +94,42 @@ func (s *State) UpdateService(
 	name tailcfg.ServiceName,
 	ports []tailcfg.ProtoPortRange,
 ) (Service, error) {
-	return s.serviceStore.update(name, ports)
+	svc, err := s.serviceStore.update(name, ports)
+	if err != nil {
+		return Service{}, err
+	}
+
+	s.servicesChanged()
+
+	return svc, nil
 }
 
 // DeleteService removes a Service and its approvals, and frees its name and
 // addresses.
 func (s *State) DeleteService(name tailcfg.ServiceName) error {
-	return s.serviceStore.remove(name)
+	svc, _ := s.serviceStore.get(name)
+
+	err := s.serviceStore.remove(name)
+	if err != nil {
+		return err
+	}
+
+	s.serviceAddressesChanged(svc.IPs())
+
+	return nil
 }
 
 // ApproveServiceHost lets the node host the Service, as an admin decides:
 // also when autoApprovers approved it before.
 func (s *State) ApproveServiceHost(name tailcfg.ServiceName, id types.NodeID) error {
-	return s.serviceStore.approve(name, id)
+	err := s.serviceStore.approve(name, id)
+	if err != nil {
+		return err
+	}
+
+	s.servicesChanged()
+
+	return nil
 }
 
 // WithdrawServiceHost ends an approval, by an admin or automatic. Nothing
@@ -120,6 +144,7 @@ func (s *State) WithdrawServiceHost(name tailcfg.ServiceName, id types.NodeID) e
 
 	// A node that does not offer the Service now has stopped already.
 	s.settleServiceOffers(id)
+	s.servicesChanged()
 
 	return nil
 }
@@ -151,6 +176,11 @@ type serviceStore struct {
 	nodes   *NodeStore
 	// polMan compiles rules to the addresses of Services.
 	polMan policy.PolicyManager
+
+	// lists is what nodes offer, and hosts who serves each Service, by its
+	// ID; see [serviceStore.serve]. Only the NodeStore's writer uses hosts.
+	lists *serviceLists
+	hosts map[uint64]hostHistory
 
 	// writeMu makes each write one step, from its checks to memory.
 	writeMu sync.Mutex
@@ -687,8 +717,11 @@ func (l *serviceStore) remove(name tailcfg.ServiceName) error {
 
 	l.release(svc.Name.WithoutPrefix())
 
-	// Freed only once no rule has them: the next node could get one.
+	// Freed only once no rule and no host has them: the next node could get
+	// one.
 	err = l.updatePolicy()
+	l.settleHosts()
+
 	if err == nil {
 		l.ipAlloc.FreeIPs(svc.IPs())
 	}

@@ -263,6 +263,13 @@ type Node struct {
 	// MapRequest, which clients read as "nothing new supported".
 	// Runtime-only.
 	CapVer tailcfg.CapabilityVersion `gorm:"-"`
+
+	// HostedVIPs are the addresses of the Tailscale Services the node
+	// serves now. The [state.NodeStore]'s writer sets them with each
+	// snapshot and overwrites what any other writer puts here. They are no
+	// routes, and never an address the node sends from; see
+	// [Node.DestinationIPs]. Runtime-only.
+	HostedVIPs []netip.Addr `gorm:"-"`
 }
 
 type Nodes []*Node
@@ -511,7 +518,7 @@ func (node *Node) canAccess(
 	dstIsExit bool,
 ) bool {
 	src := node.IPs()
-	allowedIPs := node2.IPs()
+	allowedIPs := node2.DestinationIPs()
 
 	for _, m := range matchers {
 		srcMatchesIP := m.SrcsContainsIPs(src...)
@@ -558,6 +565,7 @@ func (node *Node) CanAccessRoutes(
 	}
 
 	ips := node.IPs()
+	dstIPs := node.DestinationIPs()
 	subnetRoutes := node.SubnetRoutes()
 	isExit := node.IsExitNode()
 	sides := make([]struct{ isSrc, isDst bool }, len(matchers))
@@ -574,7 +582,7 @@ func (node *Node) CanAccessRoutes(
 		// this node's subnets; the router needs the route for return
 		// traffic. An exit node serves a rule's internet destinations,
 		// so it is on that side too, as [Node.CanAccess] has it.
-		sides[i].isDst = m.DestsContainsIP(ips...) ||
+		sides[i].isDst = m.DestsContainsIP(dstIPs...) ||
 			m.DestsOverlapsPrefixes(subnetRoutes...) ||
 			(isExit && m.DestsIsTheInternet())
 	}
