@@ -507,6 +507,30 @@ func TestServiceApprovalWithdrawn(t *testing.T) {
 	assert.Empty(t, l.storedApprovals(), "the withdrawal of a deleted node stays")
 }
 
+// TestServiceWithdrawnBeforeApproval: the admin's word counts for a node that
+// is no host yet, too.
+func TestServiceWithdrawnBeforeApproval(t *testing.T) {
+	l := newServiceLab(t)
+	l.setPolicy()
+	l.create("svc:web")
+
+	node := l.joinTagged("host", "tag:web")
+	l.offer(node, "web")
+	require.NoError(t, l.WithdrawServiceHost("svc:web", node.ID()))
+
+	l.setPolicy(webApprover)
+	l.requireHosts(nil, nil, "the approver came after the withdrawal")
+
+	l.offer(node, "web")
+	l.requireHosts(nil, nil, "the node came back")
+
+	l.offer(node)
+	l.offer(node, "web")
+	l.requireHosts([]types.NodeView{node}, nil, "offered anew")
+
+	require.NoError(t, l.WithdrawServiceHost("svc:web", 999), "no such node")
+}
+
 // TestServiceApprovedByHand: an admin's decision is the admin's, also when
 // the policy made the same one before.
 func TestServiceApprovedByHand(t *testing.T) {

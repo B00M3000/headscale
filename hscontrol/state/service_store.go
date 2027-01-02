@@ -752,14 +752,22 @@ func (l *serviceStore) withdraw(name tailcfg.ServiceName, id types.NodeID) error
 		return err
 	}
 
-	a, ok := svc.approvals[id]
-	if !ok || a.Withdrawn {
+	// A node that is gone hosts nothing.
+	node, ok := l.nodes.GetNode(id)
+	if !ok || node.MachineKey().IsZero() {
+		return nil
+	}
+
+	// Without an approval too: an expired node, say, would get an automatic
+	// one later.
+	machine := node.MachineKey()
+	if a := svc.approvals[id]; a.Withdrawn && a.MachineKey == machine {
 		return nil
 	}
 
 	return l.saveApproval(
 		svc,
-		types.ServiceApproval{NodeID: id, MachineKey: a.MachineKey, Withdrawn: true},
+		types.ServiceApproval{NodeID: id, MachineKey: machine, Withdrawn: true},
 	)
 }
 
