@@ -593,12 +593,13 @@ api:
     window: 10s
 
 # Support for Tailscale Services, `tailscale serve --service`. It is not
-# finished.
+# finished: a Service works over HTTP and TCP, and nothing but the code can
+# create one yet.
 services:
 
   # Makes headscale ask each node which Services it offers, when it connects and
-  # when they change, and open the database Services are stored in. Nothing uses
-  # either yet, so leave it off.
+  # when they change, open the database Services are stored in, and tell nodes
+  # of the Services the policy lets them reach.
   enabled: false
 
   # The file Services are stored in when `database.type` is `sqlite`, relative

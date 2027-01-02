@@ -277,10 +277,10 @@ configuration and attributes. At least the following node attributes are current
 
 ## Tailscale Services
 
-!!! warning "Traffic does not reach Services yet"
+!!! warning "Services are not finished"
 
-    Headscale does not support [Tailscale Services](https://tailscale.com/docs/features/tailscale-services) yet. The
-    policy already understands them, but nodes are not told about a Service, and no node can connect to one.
+    [Tailscale Services](services.md) work over HTTP and plain TCP, but not over HTTPS, and there is no command and no API
+    to create one yet. See [Tailscale Services](services.md) for what works and how to set one up.
 
 `svc:<name>` stands for the addresses of a Service, such as `svc:grafana`. Upper and lower case are the same. It opens
 the given ports on these addresses only, and nothing else on the nodes that host the Service.
@@ -315,13 +315,16 @@ the given ports on these addresses only, and nothing else on the nodes that host
   else, and the error names the entry and its place.
 - A Service that does not exist has no addresses, so a rule for it opens nothing. The same is true of every Service while
   `services.enabled` is off. Rules follow a Service that is created or deleted right away, without a reload.
+- A rule to a Service also decides who learns its name and addresses. A node that no rule gives access is told nothing.
+- The addresses of a Service are never a source. A range as source, such as `100.64.0.0/24`, does not include the
+  Services in it, so hosting one gives a node no access.
 - A policy test that names a Service which does not exist fails, in `accept` and in `deny`. Headscale then refuses to
   store the policy, and a reload keeps the policy in force. At startup, a failed test is only logged.
   `headscale check policy` does not know your Services and assumes that each one the policy names exists.
 
 ### Automatically approve hosts of a Service
 
-A node needs an approval to host a Service. `autoApprovers.services` lists who is approved without an administrator. An
+A node needs an approval to host a Service. While it has one it may serve, and it stops as soon as the approval ends. `autoApprovers.services` lists who is approved without an administrator. An
 approver is a tag, a user, a group, `autogroup:member` or `autogroup:tagged`. Only tagged nodes can host a Service, so in
 practice only a tag or `autogroup:tagged` approves a node.
 
