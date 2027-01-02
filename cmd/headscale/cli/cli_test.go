@@ -1171,6 +1171,13 @@ Server commands:
   users create <name>   Create a local user
   users set <user>   Change a local user
   users delete <user>   Delete a user with its keys (alias: rm)
+  services list   List the Services (alias: ls)
+  services get <service>   Show one Service with its hosts
+  services create <name>   Create a Service
+  services set <service>   Change the ports of a Service
+  services approve <service> <node>   Let a node host a Service
+  services withdraw <service> <node>   Take back the approval of a host
+  services delete <service>   Delete a Service (alias: rm)
   auth register <auth-id> <user>   Register a node that waits to join
   auth approve <auth-id>   Let an SSH check pass
   auth reject <auth-id>   Refuse a registration or an SSH check
@@ -1261,6 +1268,10 @@ func TestUntestedCredit(t *testing.T) {
 	)
 }
 
+// servicesInProcess: services.enabled is off in the containers, and the
+// whole chain runs without Docker.
+const servicesInProcess = "TestServicesCommandLine of servertest runs it with real clients"
+
 // dockerExempt are the commands that no test of the Docker integration
 // suite calls, each with why that is enough.
 var dockerExempt = map[string]string{
@@ -1271,6 +1282,13 @@ var dockerExempt = map[string]string{
 	"generate nixos-options": "local: prints the options of the config; the check of generated files runs it",
 	"generate cli-reference": "local: prints the reference page of the tree; the check of generated files runs it",
 	"generate man":           "local: prints the man page of the tree; the check of generated files runs it",
+	"services list":          servicesInProcess,
+	"services get":           servicesInProcess,
+	"services create":        servicesInProcess,
+	"services set":           servicesInProcess,
+	"services approve":       servicesInProcess,
+	"services withdraw":      servicesInProcess,
+	"services delete":        servicesInProcess,
 }
 
 // shellSplit cuts a shell line into its simple commands.

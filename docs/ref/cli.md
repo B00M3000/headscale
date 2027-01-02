@@ -60,6 +60,14 @@ headscale
 │   ├── create <name>               Create a local user
 │   ├── set <user>                  Change a local user
 │   └── delete <user>               Delete a user with its keys (alias: rm)
+├── services                        Manage Tailscale Services
+│   ├── list                        List the Services (alias: ls)
+│   ├── get <service>               Show one Service with its hosts
+│   ├── create <name>               Create a Service
+│   ├── set <service>               Change the ports of a Service
+│   ├── approve <service> <node>    Let a node host a Service
+│   ├── withdraw <service> <node>   Take back the approval of a host
+│   └── delete <service>            Delete a Service (alias: rm)
 ├── auth                            Authentication of nodes to headscale
 │   ├── register <auth-id> <user>   Register a node that waits to join
 │   ├── approve <auth-id>           Let an SSH check pass
@@ -121,11 +129,11 @@ A short flag has one meaning in the whole CLI. Every other flag is long only.
 
 ## Aliases
 
-| Alias     | Means    | On                                                                                                                              |
-| --------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `ls`      | `list`   | `nodes list`, `nodes routes list`, `nodes tags list`, `users list`, `auth keys list`, `api keys list`, `api oauth-clients list` |
-| `rm`      | `delete` | `nodes delete`, `users delete`, `auth keys delete`, `api keys delete`, `api oauth-clients delete`                               |
-| `approve` | `set`    | `nodes routes set`                                                                                                              |
+| Alias     | Means    | On                                                                                                                                               |
+| --------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ls`      | `list`   | `nodes list`, `nodes routes list`, `nodes tags list`, `users list`, `services list`, `auth keys list`, `api keys list`, `api oauth-clients list` |
+| `rm`      | `delete` | `nodes delete`, `users delete`, `services delete`, `auth keys delete`, `api keys delete`, `api oauth-clients delete`                             |
+| `approve` | `set`    | `nodes routes set`                                                                                                                               |
 
 ## Commands
 
@@ -1141,6 +1149,254 @@ headscale users delete alice --with-nodes --force
 | `--output`     | `-o`  | string |         | Output format: json (the API object) |
 | `--config`     | `-c`  | string |         | Config file                          |
 | `--force`      |       |        |         | Do not ask                           |
+
+### headscale services list
+
+List every Tailscale Service an admin created.
+
+HOSTS are the nodes that offer the Service, approved or not, and those approved for it. HOSTS is truncated to fit your terminal. For all hosts of a Service, and what each of them lacks:
+
+```text
+headscale services get grafana
+```
+
+`--undefined` lists the Services that nodes offer and nobody created. They have no address and no name: services create makes one of them real.
+
+The list is empty while services.enabled is not set in the configuration.
+
+With `-o` json the command prints an array of the Services as the API gives them.
+
+#### Usage { #headscale-services-list-usage }
+
+```text
+headscale services list [flags]
+```
+
+Aliases: `ls`
+
+#### Examples { #headscale-services-list-examples }
+
+```shell
+headscale services list
+headscale services list --undefined
+headscale services ls --columns +dns-name
+headscale services list --filter hosts=builder -o json
+```
+
+#### Flags { #headscale-services-list-flags }
+
+| Flag             | Short | Value  | Default | Description                                                           |
+| ---------------- | ----- | ------ | ------- | --------------------------------------------------------------------- |
+| `--undefined`    |       |        |         | The Services that nodes offer and nobody created, and no other        |
+| `--columns`      |       | string |         | Column names, `'*'` for all, or `+name` and `-name` to amend defaults |
+| `--list-columns` |       |        |         | List the columns, the API field behind each, and exit                 |
+| `--filter`       |       | string |         | Keep the rows that match, such as hosts=builder; may be repeated      |
+| `--sort`         |       | string |         | Column to sort by; `-name` sorts in reverse                           |
+| `--output`       | `-o`  | string |         | Output format: json (the API object)                                  |
+| `--config`       | `-c`  | string |         | Config file                                                           |
+
+#### Columns { #headscale-services-list-columns }
+
+| Column         | Field             | Kind | Default | Description                                                                |
+| -------------- | ----------------- | ---- | ------- | -------------------------------------------------------------------------- |
+| `name`         | `name`            | text | yes     | Name, with svc:                                                            |
+| `ip`           | `addresses`       | list | yes     | Tailnet IP addresses; they never change                                    |
+| `ports`        | `ports`           | list | yes     | TCP ports an admin noted for it                                            |
+| `hosts`        | `hosts`           | list | yes     | Nodes that offer it or are approved for it; services get says which serves |
+| `dns-name`     | `dnsName`         | text | no      | Name in MagicDNS                                                           |
+| `name-holder`  | `nameHolder.name` | text | no      | Node or DNS record that has its name; nothing serves it meanwhile          |
+| `display-name` | `displayName`     | text | no      | Display name, as an API client set it                                      |
+| `comment`      | `comment`         | text | no      | Comment, as an API client set it                                           |
+| `created`      | `created`         | time | yes     | When it was created                                                        |
+
+### headscale services get
+
+Show one Service, with every column of services list, and its hosts.
+
+A host is a node that offers the Service or is approved for it. APPROVAL is approved:manual by an admin, approved:auto by autoApprovers.services of the policy, or not-approved. OFFER is active, draining (it keeps its connections and wants no new ones), none, or unknown until the node answers. One node at a time serves. Below the hosts stands what each that does not serve lacks.
+
+With `-o` json the command prints the Service as the API gives it.
+
+#### Usage { #headscale-services-get-usage }
+
+```text
+headscale services get <service> [flags]
+```
+
+`<service>` is the name of a Service, with or without svc:.
+
+#### Examples { #headscale-services-get-examples }
+
+```shell
+headscale services get grafana
+headscale services get svc:grafana -o json
+```
+
+#### Flags { #headscale-services-get-flags }
+
+| Flag       | Short | Value  | Default | Description                          |
+| ---------- | ----- | ------ | ------- | ------------------------------------ |
+| `--output` | `-o`  | string |         | Output format: json (the API object) |
+| `--config` | `-c`  | string |         | Config file                          |
+
+### headscale services create
+
+Create a Tailscale Service. It gets its own addresses, which never change, and its name, which no node can have then.
+
+Nothing serves it yet. A node with a tag must offer it, with tailscale serve `--service`, and be approved, with services approve or by autoApprovers.services of the policy. The policy says who may reach it.
+
+`--ports` tells people and tools which ports the Service has. It opens and closes none: a host serves the ports it was told to serve.
+
+With `-o` json the command prints the new Service.
+
+#### Usage { #headscale-services-create-usage }
+
+```text
+headscale services create <name> [flags]
+```
+
+`<name>` is a DNS label in lower case, with or without svc:.
+
+#### Examples { #headscale-services-create-examples }
+
+```shell
+headscale services create grafana --ports tcp:80,tcp:443
+headscale services create svc:metrics
+```
+
+#### Flags { #headscale-services-create-flags }
+
+| Flag       | Short | Value  | Default | Description                                                            |
+| ---------- | ----- | ------ | ------- | ---------------------------------------------------------------------- |
+| `--ports`  |       | string |         | The TCP ports it has, comma separated, such as tcp:80 or tcp:8000-8010 |
+| `--output` | `-o`  | string |         | Output format: json (the API object)                                   |
+| `--config` | `-c`  | string |         | Config file                                                            |
+
+### headscale services set
+
+Replace the ports of a Service with the given list. A port left out is gone. The ports tell people and tools what the Service has; they open and close none.
+
+The name and the addresses of a Service never change. For another name, create another Service.
+
+With `-o` json the command prints the Service after the change.
+
+#### Usage { #headscale-services-set-usage }
+
+```text
+headscale services set <service> [flags]
+```
+
+`<service>` is the name of a Service, with or without svc:.
+
+#### Examples { #headscale-services-set-examples }
+
+```shell
+headscale services set grafana --ports tcp:80,tcp:443
+headscale services set grafana --ports ""
+```
+
+#### Flags { #headscale-services-set-flags }
+
+| Flag       | Short | Value  | Default | Description                                                                            |
+| ---------- | ----- | ------ | ------- | -------------------------------------------------------------------------------------- |
+| `--ports`  |       | string |         | The new TCP ports, comma separated; they replace the old ones, and "" removes them all |
+| `--output` | `-o`  | string |         | Output format: json (the API object)                                                   |
+| `--config` | `-c`  | string |         | Config file                                                                            |
+
+### headscale services approve
+
+Approve a node as a host of a Service. Of the approved nodes that offer the Service, one serves it.
+
+An approval is kept for a node that cannot serve yet, such as one with no tag, and the command says what the node lacks. It stays until services withdraw, also when the node stops offering the Service. autoApprovers.services of the policy approves without this command.
+
+With `-o` json the command prints the Service after the change.
+
+#### Usage { #headscale-services-approve-usage }
+
+```text
+headscale services approve <service> <node> [flags]
+```
+
+`<service>` is the name of a Service, with or without svc:.
+
+`<node>` is an ID, a tailnet IP, a name or a hostname.
+
+#### Examples { #headscale-services-approve-examples }
+
+```shell
+headscale services approve grafana builder
+```
+
+#### Flags { #headscale-services-approve-flags }
+
+| Flag       | Short | Value  | Default | Description                          |
+| ---------- | ----- | ------ | ------- | ------------------------------------ |
+| `--output` | `-o`  | string |         | Output format: json (the API object) |
+| `--config` | `-c`  | string |         | Config file                          |
+
+### headscale services withdraw
+
+Take back the approval of a node for a Service, also one the policy gave. Another approved node that offers the Service takes over; with none, nobody reaches it.
+
+The policy does not approve the node again until it stops offering the Service and offers it anew. services approve does at any time. The command asks first; `--force` does not ask.
+
+With `-o` json the command prints the Service after the change.
+
+#### Usage { #headscale-services-withdraw-usage }
+
+```text
+headscale services withdraw <service> <node> [flags]
+```
+
+`<service>` is the name of a Service, with or without svc:.
+
+`<node>` is an ID, a tailnet IP, a name or a hostname.
+
+#### Examples { #headscale-services-withdraw-examples }
+
+```shell
+headscale services withdraw grafana builder
+headscale services withdraw grafana 13 --force
+```
+
+#### Flags { #headscale-services-withdraw-flags }
+
+| Flag       | Short | Value  | Default | Description                          |
+| ---------- | ----- | ------ | ------- | ------------------------------------ |
+| `--output` | `-o`  | string |         | Output format: json (the API object) |
+| `--config` | `-c`  | string |         | Config file                          |
+| `--force`  |       |        |         | Do not ask                           |
+
+### headscale services delete
+
+Delete a Service with its approvals. Its name and its addresses are free again, and a new Service of the same name may get others. The command asks first; `--force` does not ask.
+
+With `-o` json the command prints nothing; the exit code says it worked.
+
+#### Usage { #headscale-services-delete-usage }
+
+```text
+headscale services delete <service> [flags]
+```
+
+`<service>` is the name of a Service, with or without svc:.
+
+Aliases: `rm`
+
+#### Examples { #headscale-services-delete-examples }
+
+```shell
+headscale services delete grafana
+headscale services delete grafana --force
+```
+
+#### Flags { #headscale-services-delete-flags }
+
+| Flag       | Short | Value  | Default | Description                          |
+| ---------- | ----- | ------ | ------- | ------------------------------------ |
+| `--output` | `-o`  | string |         | Output format: json (the API object) |
+| `--config` | `-c`  | string |         | Config file                          |
+| `--force`  |       |        |         | Do not ask                           |
 
 ### headscale auth register
 

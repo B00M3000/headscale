@@ -23,6 +23,7 @@ func TestRapidEmptyListCatalogue(t *testing.T) {
 		"auth keys list":         authKeys,
 		"api keys list":          apiKeys,
 		"api oauth-clients list": oauthClients,
+		"services list":          services,
 	}
 	seen := map[string]bool{}
 

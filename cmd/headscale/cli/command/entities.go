@@ -55,6 +55,13 @@ func entities() []lib.Entity {
 				return n, api.errorOf(err)
 			},
 		),
+		lib.EntityOf(
+			"service",
+			findService,
+			serviceCandidates(),
+			func(s clientv0.Service) string { return s.Name },
+			nil,
+		),
 	}
 }
 

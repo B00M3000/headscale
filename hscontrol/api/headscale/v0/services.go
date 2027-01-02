@@ -112,9 +112,11 @@ func portErrors(ports []string) []FieldError {
 			continue
 		}
 
-		message := "is not a port, such as tcp:443, or a range, such as tcp:8000-8010"
+		message := strconv.Quote(ports[i]) +
+			" is not a port, such as tcp:443, or a range, such as tcp:8000-8010"
 		if errors.Is(err, types.ErrServicePortNotTCP) {
-			message = "is not TCP, the only protocol of a Service; write it such as tcp:443"
+			message = strconv.Quote(ports[i]) +
+				" is not TCP, the only protocol of a Service; write it such as tcp:443"
 		}
 
 		errs = append(errs, FieldError{

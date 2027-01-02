@@ -563,9 +563,10 @@ func TestListAllColumns(t *testing.T) {
 		{"auth keys list", keyring, authKeyColumns.Names()},
 		{"api keys list", credring, apiKeyColumns.Names()},
 		{"api oauth-clients list", credring, oauthClientColumns.Names()},
+		{"services list", shelf, serviceColumns.Names()},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
-			f := newFixture(t, true)
+			f := newFixture(t, true, servicesOn...)
 			tc.setup(t, f)
 
 			args := tc.command + " --columns="

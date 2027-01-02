@@ -181,6 +181,13 @@ func (e *ProblemError) text() string {
 		if s, ok := taken(p, "name"); ok {
 			return s
 		}
+
+		// Of the names of v0, only that of a Service can belong to what
+		// is no object.
+		if name, _ := p.Details["name"].(string); name != "" {
+			return "the name " + strconv.Quote(name) +
+				" belongs to a DNS record (dns.extra_records)."
+		}
 	case clientv0.ProblemCodeEmailTaken:
 		if s, ok := taken(p, "email"); ok {
 			return s
@@ -274,6 +281,10 @@ func fixed(code clientv0.ProblemCode) string {
 		return "the file is too large for the server."
 	case clientv0.ProblemCodePolicySourceChanging:
 		return "the policy changed while the server read it; the policy in force stays. Reload again."
+	case clientv0.ProblemCodeServicesDisabled:
+		return "Tailscale Services are turned off.\nTo turn them on, set services.enabled to true in the config file of the server and restart it."
+	case clientv0.ProblemCodeNoFreeAddress:
+		return "no address is free for the Service in the prefixes of the config file of the server."
 	}
 
 	return ""

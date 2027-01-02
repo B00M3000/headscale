@@ -15,6 +15,7 @@ var commands = []command.Node{
 	completionCmd,
 	nodesGroup,
 	usersGroup,
+	servicesGroup,
 	authGroup,
 	apiGroup,
 	policyGroup,

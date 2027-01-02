@@ -71,6 +71,7 @@ func TestRapidFilterCatalogue(t *testing.T) {
 		"auth keys list",
 		"api keys list",
 		"api oauth-clients list",
+		"services list",
 	}
 
 	lists := make([]list, 0, len(resources))
