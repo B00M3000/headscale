@@ -53,6 +53,12 @@ type mapSession struct {
 	// [mapSession.stopFromBatcher] interrupts only a write that may be stuck.
 	writing atomic.Bool
 
+	// writingMu is held to lower writing, and by [mapSession.stopFromBatcher]
+	// from reading it until the deadline is set, so the write cannot end in
+	// between: net/http panics on a deadline for a response whose handler has
+	// returned.
+	writingMu sync.Mutex
+
 	keepAlive       time.Duration
 	keepAliveTicker *time.Ticker
 
@@ -122,6 +128,14 @@ func (m *mapSession) stopFromBatcher() {
 		// finishes first, both ending the stream cleanly. writeMap checks
 		// cancelChClosed after raising writing, so one side always sees the
 		// other.
+		//
+		// This runs with the batcher's lock for the node held, and the ending
+		// session waits for writingMu, so nothing here may wait for the session.
+		// SetWriteDeadline only waits for the connection's serve loop, which
+		// never waits for a handler.
+		m.writingMu.Lock()
+		defer m.writingMu.Unlock()
+
 		if !m.writing.Load() {
 			return
 		}
@@ -429,7 +443,13 @@ func (m *mapSession) serveLongPoll() {
 // implements [http.Flusher].
 func (m *mapSession) writeMap(msg *tailcfg.MapResponse) error {
 	m.writing.Store(true)
-	defer m.writing.Store(false)
+
+	defer func() {
+		m.writingMu.Lock()
+		defer m.writingMu.Unlock()
+
+		m.writing.Store(false)
+	}()
 
 	if m.cancelChClosed.Load() {
 		return errMapSessionStopped
