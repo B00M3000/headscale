@@ -1041,9 +1041,19 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Makes headscale ask each node which Services it offers, when it connects and when they change. Nothing uses the answers yet, so leave it off.
+        Makes headscale ask each node which Services it offers, when it connects and when they change, and open the database Services are stored in. Nothing uses either yet, so leave it off.
       '';
       example = true;
+    };
+    sqlite_path = lib.mkOption {
+      type = t.stateFile;
+      default = "";
+      description = ''
+        The file Services are stored in when `database.type` is `sqlite`, relative to the configuration file. Empty uses the file services.sqlite beside `database.sqlite.path`. Back up both files together. PostgreSQL keeps Services in the schema headscale_services of its database instead.
+
+        On NixOS, paths must be absolute and outside the Nix store.
+      '';
+      example = "/opt/headscale/services.sqlite";
     };
   };
   tuning = {

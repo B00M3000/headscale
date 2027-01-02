@@ -53,6 +53,7 @@ const (
 	beginDelIf      = 8
 	cancelDel       = 9
 	delMulti        = 10
+	runInWriter     = 11
 )
 
 const prometheusNamespace = "headscale"
@@ -302,6 +303,8 @@ type work struct {
 	// For updateIf: a name the check sets is bumped when taken, as a
 	// registration's is, rather than refused.
 	bumpName bool
+	// For runInWriter: see [NodeStore.inWriter].
+	run func(nodes map[types.NodeID]types.Node)
 }
 
 // updateChanges reports whether an in-place update moved a peer-visibility
@@ -884,6 +887,8 @@ func (s *NodeStore) applyBatch(batch []work) {
 				&relationChanged,
 				&electionChanged,
 			)
+		case runInWriter:
+			w.run(nodes)
 		case rebuildPeerMaps:
 			// rebuildPeerMaps doesn't modify nodes, it just forces the snapshot rebuild
 			// below to recalculate peer relationships using the current peersFunc

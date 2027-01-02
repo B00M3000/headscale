@@ -42,6 +42,8 @@ const (
 
 var (
 	errServicesInvalid = errors.New("invalid list of services")
+	errTooManyPorts    = errors.New("has more port ranges than the limit")
+	errEmptyPortRange  = errors.New("has an empty port range")
 	errServicesStale   = errors.New("list of services is not the one the node reports")
 	// errServicesNotAsked is a node that there is no reason to ask now: it
 	// is gone, offline, or reports no Services. Its next report asks again.
@@ -407,25 +409,24 @@ func validateServices(services []*tailcfg.VIPService) error {
 
 		seen.Add(name)
 
-		if len(svc.Ports) > maxServicePorts {
-			return fmt.Errorf(
-				"%w: %s has %d port ranges, limit %d",
-				errServicesInvalid,
-				name,
-				len(svc.Ports),
-				maxServicePorts,
-			)
+		err = validatePorts(svc.Ports)
+		if err != nil {
+			return fmt.Errorf("%w: %s %w", errServicesInvalid, name, err)
 		}
+	}
 
-		// A null in the JSON leaves a range that holds no port.
-		for _, p := range svc.Ports {
-			if p.Ports.Last == 0 || p.Ports.First > p.Ports.Last {
-				return fmt.Errorf(
-					"%w: %s has an empty port range",
-					errServicesInvalid,
-					name,
-				)
-			}
+	return nil
+}
+
+func validatePorts(ports []tailcfg.ProtoPortRange) error {
+	if len(ports) > maxServicePorts {
+		return fmt.Errorf("%w %d: %d", errTooManyPorts, maxServicePorts, len(ports))
+	}
+
+	// A null in the JSON leaves a range that holds no port.
+	for _, p := range ports {
+		if p.Ports.Last == 0 || p.Ports.First > p.Ports.Last {
+			return errEmptyPortRange
 		}
 	}
 

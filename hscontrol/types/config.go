@@ -309,6 +309,9 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 
 	// dns is nil until [Config.StartDNS].
 	dns *liveDNS
+
+	// serviceLabel is nil until [Config.SetServiceLabels].
+	serviceLabel func(string) bool
 }
 
 // NoiseConfig is the key of the Noise protocol clients connect over.
@@ -893,9 +896,16 @@ type TaildropConfig struct {
 // ServicesConfig controls Tailscale Services.
 type ServicesConfig struct {
 	// Enabled makes headscale ask each node which Services it offers, when
-	// it connects and when they change. Nothing uses the answers yet, so
-	// leave it off.
+	// it connects and when they change, and open the database Services are
+	// stored in. Nothing uses either yet, so leave it off.
 	Enabled bool `koanf:"enabled"`
+
+	// SqlitePath is the file Services are stored in when `database.type` is
+	// `sqlite`, relative to the configuration file. Empty uses the file
+	// services.sqlite beside `database.sqlite.path`. Back up both files
+	// together. PostgreSQL keeps Services in the schema headscale_services of
+	// its database instead.
+	SqlitePath string `example:"\"/opt/headscale/services.sqlite\"" koanf:"sqlite_path" nix:"external"`
 }
 
 // TailSQLConfig controls the embedded TailSQL node.

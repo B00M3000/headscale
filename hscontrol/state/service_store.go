@@ -1,0 +1,792 @@
+package state
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+
+	hsdb "github.com/juanfont/headscale/hscontrol/db"
+	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
+	"github.com/rs/zerolog/log"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+	"tailscale.com/util/set"
+)
+
+var (
+	// ErrServicesDisabled is a write while services.enabled is not set.
+	ErrServicesDisabled = errors.New("services are not enabled")
+	ErrServiceNotFound  = errors.New("service not found")
+	ErrServiceExists    = errors.New("service already exists")
+	ErrServiceInvalid   = errors.New("invalid service")
+	// ErrServiceNameTaken is a name that a node or an extra DNS record has.
+	ErrServiceNameTaken = errors.New("name is in use but is not a service")
+	// ErrServiceHostInvalid is a node that cannot be approved as a host.
+	ErrServiceHostInvalid = errors.New("node cannot be identified by a machine key")
+)
+
+// logService is the log field of a Service's name.
+const logService = "service.name"
+
+// Service is a Tailscale Service that is defined. The caller owns it.
+type Service struct {
+	types.Service
+
+	// NameHolder is who has the Service's name instead of it, such as "node
+	// 7", and "" when the Service has it. A Service without its name must not
+	// be sent to nodes or get a certificate: the name leads to the holder.
+	// The Service has it back as soon as the holder gives it up.
+	NameHolder string
+
+	// Hosts are the nodes approved to host the Service, in order. An
+	// approval says nothing of the node's tags or expiry.
+	Hosts []types.NodeID
+}
+
+// CreateService defines a Service, with an address of each configured family
+// and its name reserved. Other errors than those of saving are
+// [ErrServicesDisabled], [ErrServiceInvalid], [ErrServiceExists],
+// [ErrServiceNameTaken] and [hsdb.ErrCouldNotAllocateIP].
+func (s *State) CreateService(
+	name tailcfg.ServiceName,
+	ports []tailcfg.ProtoPortRange,
+) (Service, error) {
+	return s.serviceStore.create(name, ports)
+}
+
+// GetService returns the Service called name, in any case.
+func (s *State) GetService(name tailcfg.ServiceName) (Service, bool) {
+	return s.serviceStore.get(name)
+}
+
+// ListServices returns every Service, by name.
+func (s *State) ListServices() []Service {
+	return s.serviceStore.list()
+}
+
+// UpdateService replaces the ports of a Service. Its name and addresses never
+// change.
+func (s *State) UpdateService(
+	name tailcfg.ServiceName,
+	ports []tailcfg.ProtoPortRange,
+) (Service, error) {
+	return s.serviceStore.update(name, ports)
+}
+
+// DeleteService removes a Service and its approvals, and frees its name and
+// addresses.
+func (s *State) DeleteService(name tailcfg.ServiceName) error {
+	return s.serviceStore.remove(name)
+}
+
+// ApproveServiceHost lets the node host the Service.
+func (s *State) ApproveServiceHost(name tailcfg.ServiceName, id types.NodeID) error {
+	return s.serviceStore.approve(name, id)
+}
+
+// WithdrawServiceHost ends [State.ApproveServiceHost]. It is no error when the
+// node was not approved.
+func (s *State) WithdrawServiceHost(name tailcfg.ServiceName, id types.NodeID) error {
+	return s.serviceStore.withdraw(name, id)
+}
+
+// forgetServiceNodes drops what Services know of deleted nodes. Call it after
+// they left the NodeStore.
+func (s *State) forgetServiceNodes(ids ...types.NodeID) {
+	s.services.forget(ids...)
+	s.serviceStore.forget(ids...)
+}
+
+// isExtraRecord reports whether label is the name of an extra DNS record.
+func isExtraRecord(cfg *types.Config, label string) bool {
+	return cfg.DNSConfig.BaseDomain != "" &&
+		cfg.HasExtraRecord(label+"."+cfg.DNSConfig.BaseDomain)
+}
+
+// serviceStore holds the Services that are defined: in the database of
+// Services, and in memory for every read. A nil serviceStore, as with
+// services.enabled off, holds none and refuses writes.
+//
+// A name is reserved by the NodeStore's writer goroutine, which also gives
+// nodes their names, so a name never has two owners. The allocator does the
+// same for addresses.
+type serviceStore struct {
+	cfg     *types.Config
+	db      *hsdb.ServicesDB
+	ipAlloc *hsdb.IPAllocator
+	nodes   *NodeStore
+
+	// writeMu makes each write one step, from its checks to memory.
+	writeMu sync.Mutex
+
+	// mu guards the fields below. The NodeStore's writer takes it, so never
+	// wait for a NodeStore write with it held.
+	mu sync.RWMutex
+	// labels are the DNS labels no node may take: those of byLabel, and that
+	// of a Service being created.
+	labels  set.Set[string]
+	byLabel map[string]*storedService
+}
+
+type storedService struct {
+	types.Service
+
+	// approved is the machine each approval was given to.
+	approved map[types.NodeID]key.MachinePublic
+}
+
+// openServiceStore loads the Services of cfg, if they are enabled, and
+// reserves their addresses. nodes is every node. Nodes may have joined while
+// Services were off: a node keeps an address it took from a Service, which
+// gets another one.
+func openServiceStore(
+	cfg *types.Config,
+	db *hsdb.HSDatabase,
+	ipAlloc *hsdb.IPAllocator,
+	nodes types.Nodes,
+) (_ *serviceStore, err error) {
+	if !cfg.Services.Enabled {
+		return nil, nil //nolint:nilnil // a nil serviceStore is one that is off
+	}
+
+	sdb, err := hsdb.OpenServicesDB(cfg, db)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if err != nil {
+			_ = sdb.Close()
+		}
+	}()
+
+	services, approvals, err := sdb.Load()
+	if err != nil {
+		return nil, err
+	}
+
+	err = settleAddresses(sdb, ipAlloc, services, nodes)
+	if err != nil {
+		return nil, err
+	}
+
+	approvals, err = settleApprovals(sdb, approvals, nodes)
+	if err != nil {
+		return nil, err
+	}
+
+	l := &serviceStore{
+		cfg:     cfg,
+		db:      sdb,
+		ipAlloc: ipAlloc,
+		labels:  make(set.Set[string], len(services)),
+		byLabel: make(map[string]*storedService, len(services)),
+	}
+
+	for _, svc := range services {
+		label := svc.Name.WithoutPrefix()
+		stored := &storedService{
+			Service:  svc,
+			approved: make(map[types.NodeID]key.MachinePublic),
+		}
+
+		for _, a := range approvals {
+			if a.ServiceID == svc.ID {
+				stored.approved[a.NodeID] = a.MachineKey
+			}
+		}
+
+		l.labels.Add(label)
+		l.byLabel[label] = stored
+	}
+
+	return l, nil
+}
+
+// settleAddresses reserves the addresses of services. It replaces one that a
+// node has, and adds one of a family that was configured since. Any other
+// stays, also when it is outside the configured ranges now, as a node's does.
+func settleAddresses(
+	db *hsdb.ServicesDB,
+	ipAlloc *hsdb.IPAllocator,
+	services []types.Service,
+	nodes types.Nodes,
+) error {
+	holders := make(map[netip.Addr]types.NodeID, 2*len(nodes))
+
+	for _, node := range nodes {
+		for _, ip := range node.IPs() {
+			holders[ip] = node.ID
+		}
+	}
+
+	stored := make([][]netip.Addr, len(services))
+
+	// Every address that stays is reserved before the first new one is
+	// allocated.
+	for i := range services {
+		svc := &services[i]
+		stored[i] = svc.IPs()
+
+		for _, ip := range []**netip.Addr{&svc.IPv4, &svc.IPv6} {
+			if *ip == nil {
+				continue
+			}
+
+			id, taken := holders[**ip]
+			if !taken {
+				ipAlloc.Reserve(**ip)
+
+				continue
+			}
+
+			log.Warn().
+				Str(logService, svc.Name.String()).
+				Stringer(zf.Address, **ip).
+				Uint64(zf.NodeID, id.Uint64()).
+				Msg("a node has the address of a service, which gets another one")
+
+			*ip = nil
+		}
+	}
+
+	var changed []*types.Service
+
+	for i := range services {
+		svc := &services[i]
+
+		err := ipAlloc.Fill(svc)
+		if err != nil {
+			// No reason to keep every node from connecting. The next start
+			// tries again.
+			log.Error().
+				Err(err).
+				Str(logService, svc.Name.String()).
+				Msg("service stays without an address")
+		}
+
+		if slices.Equal(stored[i], svc.IPs()) {
+			continue
+		}
+
+		changed = append(changed, svc)
+
+		log.Info().
+			Str(logService, svc.Name.String()).
+			Any("old.addresses", stored[i]).
+			Any("new.addresses", svc.IPs()).
+			Msg("addresses of a service changed")
+	}
+
+	if len(changed) == 0 {
+		return nil
+	}
+
+	err := db.Update(changed...)
+	if err != nil {
+		return fmt.Errorf("saving new addresses of services: %w", err)
+	}
+
+	return nil
+}
+
+// settleApprovals removes the approvals of nodes that are gone, or whose ID
+// is another machine's now, and returns the others.
+func settleApprovals(
+	db *hsdb.ServicesDB,
+	approvals []types.ServiceApproval,
+	nodes types.Nodes,
+) ([]types.ServiceApproval, error) {
+	machines := make(map[types.NodeID]key.MachinePublic, len(nodes))
+	for _, node := range nodes {
+		machines[node.ID] = node.MachineKey
+	}
+
+	kept := make([]types.ServiceApproval, 0, len(approvals))
+
+	for _, a := range approvals {
+		machine, exists := machines[a.NodeID]
+		if exists && machine == a.MachineKey {
+			kept = append(kept, a)
+
+			continue
+		}
+
+		err := db.Withdraw(a.ServiceID, a.NodeID)
+		if err != nil {
+			return nil, fmt.Errorf("removing an approval of a service: %w", err)
+		}
+
+		log.Warn().
+			Uint64("service.id", a.ServiceID).
+			Uint64(zf.NodeID, a.NodeID.Uint64()).
+			Bool("node.exists", exists).
+			Msg("removed the approval to host a service: it was given to another machine")
+	}
+
+	return kept, nil
+}
+
+// useNodes sets the NodeStore, once, before the State is shared.
+func (l *serviceStore) useNodes(nodes *NodeStore) {
+	if l == nil {
+		return
+	}
+
+	l.nodes = nodes
+	l.cfg.SetServiceLabels(l.reserves)
+}
+
+func (l *serviceStore) close() error {
+	if l == nil {
+		return nil
+	}
+
+	// A write that runs finishes first.
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+
+	return l.db.Close()
+}
+
+// reserves reports whether label belongs to a Service, so that no node may
+// take it. A node that has it already, from when Services were off, keeps it.
+func (l *serviceStore) reserves(label string) bool {
+	if l == nil {
+		return false
+	}
+
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	return l.labels.Contains(strings.ToLower(label))
+}
+
+// serviceLabel checks a name and returns its DNS label, in lower case.
+func (l *serviceStore) serviceLabel(name tailcfg.ServiceName) (string, error) {
+	err := name.Validate()
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrServiceInvalid, err)
+	}
+
+	label := strings.ToLower(name.WithoutPrefix())
+
+	// As for a node, the full name must fit too.
+	err = types.ValidateGivenName(label, l.cfg.DNSConfig.BaseDomain)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrServiceInvalid, err)
+	}
+
+	return label, nil
+}
+
+func (l *serviceStore) create(
+	name tailcfg.ServiceName,
+	ports []tailcfg.ProtoPortRange,
+) (_ Service, err error) {
+	if l == nil {
+		return Service{}, ErrServicesDisabled
+	}
+
+	label, err := l.serviceLabel(name)
+	if err != nil {
+		return Service{}, err
+	}
+
+	err = validatePorts(ports)
+	if err != nil {
+		return Service{}, fmt.Errorf("%w: %s %w", ErrServiceInvalid, name, err)
+	}
+
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+
+	err = l.claim(label)
+	if err != nil {
+		return Service{}, fmt.Errorf("%s: %w", name, err)
+	}
+
+	svc := types.Service{
+		Name:  tailcfg.ServiceName("svc:" + label),
+		Ports: slices.Clone(ports),
+	}
+
+	defer func() {
+		if err != nil {
+			l.release(label)
+			l.ipAlloc.FreeIPs(svc.IPs())
+		}
+	}()
+
+	svc.IPv4, svc.IPv6, err = l.ipAlloc.Next()
+	if err != nil {
+		return Service{}, fmt.Errorf("allocating addresses for %s: %w", svc.Name, err)
+	}
+
+	err = l.db.Create(&svc)
+	if err != nil {
+		return Service{}, fmt.Errorf("saving %s: %w", svc.Name, err)
+	}
+
+	stored := &storedService{
+		Service:  svc,
+		approved: make(map[types.NodeID]key.MachinePublic),
+	}
+
+	l.mu.Lock()
+	l.byLabel[label] = stored
+	l.mu.Unlock()
+
+	// The name was free when it was claimed.
+	return Service{Service: svc.Clone()}, nil
+}
+
+// claim reserves label for a Service, in the NodeStore's writer, so that no
+// node takes it between the check and the reservation.
+func (l *serviceStore) claim(label string) error {
+	var taken error
+
+	err := l.nodes.inWriter(func(nodes map[types.NodeID]types.Node) {
+		if l.reserves(label) {
+			taken = ErrServiceExists
+
+			return
+		}
+
+		if isExtraRecord(l.cfg, label) {
+			taken = fmt.Errorf("%w: it is an extra DNS record", ErrServiceNameTaken)
+
+			return
+		}
+
+		for id, node := range nodes {
+			if strings.EqualFold(node.GivenName, label) {
+				taken = fmt.Errorf("%w: node %d has it", ErrServiceNameTaken, id)
+
+				return
+			}
+		}
+
+		l.mu.Lock()
+		l.labels.Add(label)
+		l.mu.Unlock()
+	})
+
+	return cmp.Or(err, taken)
+}
+
+// release undoes claim.
+func (l *serviceStore) release(label string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.labels.Delete(label)
+	delete(l.byLabel, label)
+}
+
+// find returns the Service called name. Only a caller that holds writeMu may
+// use it after another write.
+func (l *serviceStore) find(name tailcfg.ServiceName) (*storedService, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	svc, ok := l.byLabel[strings.ToLower(name.WithoutPrefix())]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrServiceNotFound, name)
+	}
+
+	return svc, nil
+}
+
+func (l *serviceStore) get(name tailcfg.ServiceName) (Service, bool) {
+	if l == nil {
+		return Service{}, false
+	}
+
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	svc, ok := l.byLabel[strings.ToLower(name.WithoutPrefix())]
+	if !ok {
+		return Service{}, false
+	}
+
+	return l.describe(svc, l.nodeNames()), true
+}
+
+func (l *serviceStore) list() []Service {
+	if l == nil {
+		return nil
+	}
+
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	names := l.nodeNames()
+	services := make([]Service, 0, len(l.byLabel))
+
+	for _, label := range slices.Sorted(maps.Keys(l.byLabel)) {
+		services = append(services, l.describe(l.byLabel[label], names))
+	}
+
+	return services
+}
+
+// nodeNames returns the node that has each name.
+func (l *serviceStore) nodeNames() map[string]types.NodeID {
+	nodes := l.nodes.ListNodes()
+	names := make(map[string]types.NodeID, nodes.Len())
+
+	for _, node := range nodes.All() {
+		names[strings.ToLower(node.GivenName())] = node.ID()
+	}
+
+	return names
+}
+
+// describe returns a copy of svc for a caller, under mu.
+func (l *serviceStore) describe(
+	svc *storedService,
+	nodeNames map[string]types.NodeID,
+) Service {
+	out := Service{Service: svc.Clone()}
+	label := svc.Name.WithoutPrefix()
+
+	if id, ok := nodeNames[label]; ok {
+		out.NameHolder = fmt.Sprintf("node %d", id)
+	} else if isExtraRecord(l.cfg, label) {
+		out.NameHolder = "an extra DNS record"
+	}
+
+	for id, machine := range svc.approved {
+		// The check of the key is what keeps an approval from a node that
+		// has the ID of the one it was given to.
+		node, ok := l.nodes.GetNode(id)
+		if ok && node.MachineKey() == machine {
+			out.Hosts = append(out.Hosts, id)
+		}
+	}
+
+	slices.Sort(out.Hosts)
+
+	return out
+}
+
+func (l *serviceStore) update(
+	name tailcfg.ServiceName,
+	ports []tailcfg.ProtoPortRange,
+) (Service, error) {
+	if l == nil {
+		return Service{}, ErrServicesDisabled
+	}
+
+	err := validatePorts(ports)
+	if err != nil {
+		return Service{}, fmt.Errorf("%w: %s %w", ErrServiceInvalid, name, err)
+	}
+
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+
+	svc, err := l.find(name)
+	if err != nil {
+		return Service{}, err
+	}
+
+	updated := svc.Clone()
+	updated.Ports = slices.Clone(ports)
+
+	err = l.db.Update(&updated)
+	if err != nil {
+		return Service{}, fmt.Errorf("saving %s: %w", svc.Name, err)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	svc.Service = updated
+
+	return l.describe(svc, l.nodeNames()), nil
+}
+
+func (l *serviceStore) remove(name tailcfg.ServiceName) error {
+	if l == nil {
+		return ErrServicesDisabled
+	}
+
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+
+	svc, err := l.find(name)
+	if err != nil {
+		return err
+	}
+
+	err = l.db.Delete(svc.ID)
+	if err != nil {
+		return fmt.Errorf("deleting %s: %w", svc.Name, err)
+	}
+
+	l.release(svc.Name.WithoutPrefix())
+	l.ipAlloc.FreeIPs(svc.IPs())
+
+	return nil
+}
+
+func (l *serviceStore) approve(name tailcfg.ServiceName, id types.NodeID) error {
+	if l == nil {
+		return ErrServicesDisabled
+	}
+
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+
+	svc, err := l.find(name)
+	if err != nil {
+		return err
+	}
+
+	// A delete of the node that comes after this check waits in forget for
+	// writeMu, and then removes the approval.
+	node, ok := l.nodes.GetNode(id)
+	if !ok {
+		return fmt.Errorf("%w: %d", ErrNodeNotInNodeStore, id)
+	}
+
+	machine := node.MachineKey()
+	if machine.IsZero() {
+		return fmt.Errorf("%w: %d", ErrServiceHostInvalid, id)
+	}
+
+	err = l.db.Approve(
+		&types.ServiceApproval{ServiceID: svc.ID, NodeID: id, MachineKey: machine},
+	)
+	if err != nil {
+		return fmt.Errorf("saving the approval of node %d for %s: %w", id, svc.Name, err)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	svc.approved[id] = machine
+
+	return nil
+}
+
+func (l *serviceStore) withdraw(name tailcfg.ServiceName, id types.NodeID) error {
+	if l == nil {
+		return ErrServicesDisabled
+	}
+
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+
+	svc, err := l.find(name)
+	if err != nil {
+		return err
+	}
+
+	err = l.db.Withdraw(svc.ID, id)
+	if err != nil {
+		return fmt.Errorf(
+			"removing the approval of node %d for %s: %w",
+			id,
+			svc.Name,
+			err,
+		)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	delete(svc.approved, id)
+
+	return nil
+}
+
+// forget removes the approvals of deleted nodes.
+func (l *serviceStore) forget(ids ...types.NodeID) {
+	if l == nil {
+		return
+	}
+
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+
+	l.mu.Lock()
+
+	var approved []types.NodeID
+
+	for _, id := range ids {
+		found := false
+
+		for _, svc := range l.byLabel {
+			_, ok := svc.approved[id]
+			found = found || ok
+
+			delete(svc.approved, id)
+		}
+
+		if found {
+			approved = append(approved, id)
+		}
+	}
+
+	l.mu.Unlock()
+
+	// Most nodes host nothing, and a delete should not wait for a write then.
+	if len(approved) == 0 {
+		return
+	}
+
+	err := l.db.ForgetNodes(approved...)
+	if err != nil {
+		// The nodes are gone, and no other node gets their IDs. The next start
+		// removes the rows.
+		log.Error().
+			Err(err).
+			Any("node.ids", approved).
+			Msg("removing the approvals of deleted nodes to host services")
+	}
+}
+
+// warnLostNames logs the Services whose name something else has: a node that
+// took it while Services were off, or an extra DNS record that was added
+// since. Only an admin can tell which of the two should have it.
+func (l *serviceStore) warnLostNames() {
+	for _, svc := range l.list() {
+		if svc.NameHolder == "" {
+			continue
+		}
+
+		log.Warn().
+			Str(logService, svc.Name.String()).
+			Str("holder", svc.NameHolder).
+			Msg("service is without its name until the holder gives it up; rename or remove one of them")
+	}
+}
+
+// inWriter runs fn in the writer goroutine, where no node gets or changes its
+// name meanwhile. nodes includes the writes before it; fn must not change it.
+func (s *NodeStore) inWriter(fn func(nodes map[types.NodeID]types.Node)) error {
+	w := work{op: runInWriter, run: fn, result: make(chan struct{})}
+
+	nodeStoreQueueDepth.Inc()
+	defer nodeStoreQueueDepth.Dec()
+
+	select {
+	case s.writeQueue <- w:
+	case <-s.stopped:
+		return ErrNodeStoreStopped
+	}
+
+	<-w.result
+
+	return nil
+}
