@@ -48,18 +48,16 @@ func (l *serviceStore) hasItsName(label string) bool {
 	return held != nil && !(*held)[label] && !isExtraRecord(l.cfg, label)
 }
 
-// serviceCerts remembers the Services each node was last told it may get a
-// certificate for.
+// serviceCerts remembers the names that each node which may host a Service
+// was last told it may get a certificate for, none included.
 type serviceCerts struct {
 	mu   sync.Mutex
 	last map[types.NodeID][]string
 }
 
 // drainServiceCerts returns the nodes for which that differs from the last
-// call. Each needs its DNS config again, which has the names, and no write has
-// to know whom it concerns. Only nodes approved for a Service cost anything.
-// What else decides about a certificate, the extra DNS records and the node's
-// own name, sends the DNS config itself.
+// call. Each needs its own entry and its DNS config again, and no write has to
+// know whom it concerns. Only nodes approved for a Service cost anything.
 func (s *State) drainServiceCerts() []types.NodeID {
 	if s.serviceStore == nil || !s.cfg.DNSConfig.Certificates.Enabled {
 		return nil
@@ -81,24 +79,26 @@ func (s *State) drainServiceCerts() []types.NodeID {
 			continue
 		}
 
-		labels := s.serviceStore.hostable(node)
-		if len(labels) == 0 {
+		services := s.serviceStore.hostable(node)
+		if len(services) == 0 {
 			continue
 		}
 
-		now[id] = labels
+		domains := node.CertDomains(s.cfg)
+		now[id] = domains
 
-		if slices.Equal(labels, c.last[id]) {
+		last, known := c.last[id]
+		if known && slices.Equal(domains, last) {
 			continue
 		}
 
 		changed = append(changed, id)
 
-		if _, ok := node.CertDomain(s.cfg); !ok {
+		if len(domains) == 0 {
 			log.Warn().
 				Uint64(zf.NodeID, id.Uint64()).
 				Str(zf.NodeName, node.GivenName()).
-				Strs("services", labels).
+				Strs("services", services).
 				Msg("node may host services, but not over HTTPS: its own name cannot have a certificate; rename the node")
 		}
 	}
