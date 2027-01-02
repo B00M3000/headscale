@@ -686,11 +686,16 @@ func NewState(ctx context.Context, cfg *types.Config) (_ *State, err error) {
 		defaults.NodeStoreBatchTimeout,
 	)
 
-	nodeStore := NewNodeStore(nodes, policyPeersFunc(polMan), batchSize, batchTimeout)
+	nodeStore := newNodeStore(
+		nodes,
+		policyPeersFunc(polMan),
+		batchSize,
+		batchTimeout,
+		func(label string) bool {
+			return isExtraRecord(cfg, label) || serviceStore.reserves(label)
+		},
+	)
 	polMan.SetRouterSession(nodeStore.RouterSession)
-	nodeStore.reservedLabel = func(label string) bool {
-		return isExtraRecord(cfg, label) || serviceStore.reserves(label)
-	}
 	nodeStore.Start()
 	serviceStore.useNodes(nodeStore)
 

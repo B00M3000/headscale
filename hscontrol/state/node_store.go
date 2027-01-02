@@ -164,16 +164,29 @@ func NewNodeStore(
 	batchSize int,
 	batchTimeout time.Duration,
 ) *NodeStore {
-	nodes := uniqueGivenNames(allNodes)
+	return newNodeStore(allNodes, peersFunc, batchSize, batchTimeout, nil)
+}
+
+// newNodeStore is [NewNodeStore] with [NodeStore.reservedLabel], which the
+// names of allNodes need already.
+func newNodeStore(
+	allNodes types.Nodes,
+	peersFunc PeersFunc,
+	batchSize int,
+	batchTimeout time.Duration,
+	reservedLabel func(string) bool,
+) *NodeStore {
+	nodes := uniqueGivenNames(allNodes, reservedLabel)
 
 	snap := snapshotFromNodes(nodes, peersFunc, nil, false, false)
 
 	store := &NodeStore{
-		peersFunc:    peersFunc,
-		batchSize:    batchSize,
-		batchTimeout: batchTimeout,
-		stopped:      make(chan struct{}),
-		deleting:     map[types.NodeID]struct{}{},
+		peersFunc:     peersFunc,
+		reservedLabel: reservedLabel,
+		batchSize:     batchSize,
+		batchTimeout:  batchTimeout,
+		stopped:       make(chan struct{}),
+		deleting:      map[types.NodeID]struct{}{},
 	}
 	store.data.Store(snap)
 
@@ -184,8 +197,12 @@ func NewNodeStore(
 }
 
 // uniqueGivenNames bumps duplicate names as nodes load; the lowest ID keeps a
-// shared name. Nothing is written back, and extra record names are not checked.
-func uniqueGivenNames(allNodes types.Nodes) map[types.NodeID]types.Node {
+// shared name. Nothing is written back. A bumped name is never a reserved one,
+// but a node keeps a reserved name that it has stored for itself.
+func uniqueGivenNames(
+	allNodes types.Nodes,
+	reservedLabel func(string) bool,
+) map[types.NodeID]types.Node {
 	ordered := slices.SortedFunc(slices.Values(allNodes), func(a, b *types.Node) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
@@ -212,7 +229,7 @@ func uniqueGivenNames(allNodes types.Nodes) map[types.NodeID]types.Node {
 
 	for _, duplicate := range duplicates {
 		n := *duplicate
-		n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName, nil)
+		n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName, reservedLabel)
 		nodes[n.ID] = n
 		log.Warn().
 			Uint64(zf.NodeID, n.ID.Uint64()).

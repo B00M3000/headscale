@@ -548,6 +548,103 @@ func TestServiceSaveFails(t *testing.T) {
 	fix()
 }
 
+// TestServiceSavedDespiteAnError: a connection lost during the commit can leave
+// a row of a Service whose creation failed. Memory knows nothing of it, so the
+// row must not be in the way of its name or its addresses.
+func TestServiceSavedDespiteAnError(t *testing.T) {
+	run := func(t *testing.T, change ...func(*types.Config)) {
+		t.Helper()
+
+		l := newServiceLab(t, change...)
+		kept := l.create("svc:kept")
+
+		// The allocator hands out the next addresses in order.
+		next4, next6 := kept.IPv4.Next(), kept.IPv6.Next()
+		leftover := func(name tailcfg.ServiceName, ip4, ip6 netip.Addr) {
+			t.Helper()
+
+			require.NoError(t, l.serviceStore.db.Create(&types.Service{
+				Name:  name,
+				IPv4:  &ip4,
+				IPv6:  &ip6,
+				Ports: https,
+			}))
+		}
+
+		leftover("svc:web", netip.MustParseAddr("100.64.0.200"), next6)
+
+		_, ok := l.GetService("svc:web")
+		require.False(t, ok)
+
+		web := l.create("svc:web")
+		assert.Equal(t, []netip.Addr{next4, next6}, web.IPs())
+
+		// Another Service can get the addresses of the leftover row.
+		leftover("svc:gone", next4.Next(), next6.Next())
+
+		db := l.create("svc:db")
+		assert.Equal(t, []netip.Addr{next4.Next(), next6.Next()}, db.IPs())
+
+		l.restart()
+		require.Len(t, l.ListServices(), 3)
+
+		for _, svc := range []Service{kept, web, db} {
+			assert.Equal(t, svc.ID, l.service(svc.Name).ID)
+			assert.Equal(t, svc.IPs(), l.service(svc.Name).IPs())
+		}
+
+		require.NoError(t, l.DeleteService("svc:web"))
+	}
+
+	t.Run("sqlite", func(t *testing.T) { run(t) })
+	t.Run("postgres", func(t *testing.T) {
+		cfg := postgresTestConfig(t)
+		run(t, func(c *types.Config) { c.Database = cfg.Database })
+	})
+}
+
+// TestStoredDuplicateNameSkipsReservedNames: a crash can leave a node stored
+// under the name of another, which the next start bumps. The bumped name must
+// not be that of a Service or an extra DNS record.
+func TestStoredDuplicateNameSkipsReservedNames(t *testing.T) {
+	l := newServiceLab(t)
+	first, second := l.join("web"), l.join("other")
+	l.create("svc:web-1")
+
+	require.NoError(
+		t,
+		l.DB().DB.Model(&types.Node{}).
+			Where("id = ?", second.ID()).
+			Update("given_name", "web").Error,
+	)
+
+	requireNames := func(want string) {
+		t.Helper()
+
+		for id, name := range map[types.NodeID]string{
+			first.ID():  "web",
+			second.ID(): want,
+		} {
+			node, ok := l.GetNodeByID(id)
+			require.True(t, ok)
+			require.Equal(t, name, node.GivenName())
+		}
+
+		require.Empty(t, l.service("svc:web-1").NameHolder)
+		l.requireOneOwner()
+	}
+
+	l.restart()
+	requireNames("web-2")
+
+	l.restart(func(cfg *types.Config) {
+		cfg.DNSConfig.ExtraRecords = []tailcfg.DNSRecord{
+			{Name: "web-2.headscale.test", Type: "A", Value: "100.64.0.100"},
+		}
+	})
+	requireNames("web-3")
+}
+
 func TestServiceApprovals(t *testing.T) {
 	l := newServiceLab(t)
 	a, b, c, d := l.join("a"), l.join("b"), l.join("c"), l.join("d")

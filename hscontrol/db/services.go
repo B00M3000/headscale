@@ -237,9 +237,27 @@ func (d *ServicesDB) Load() ([]types.Service, []types.ServiceApproval, error) {
 	return services, approvals, nil
 }
 
-// Create stores a new Service and sets its ID.
+// Create stores a new Service and sets its ID. The caller knows that its name
+// and addresses are free, so a row that has one of them is replaced: it is from
+// a Create that was stored although it returned an error, as when the
+// connection is lost during the commit.
 func (d *ServicesDB) Create(svc *types.Service) error {
-	return d.tx(func(tx *gorm.DB) error { return tx.Create(svc).Error })
+	ips := make([]string, 0, 2)
+	for _, ip := range svc.IPs() {
+		ips = append(ips, ip.String())
+	}
+
+	return d.tx(func(tx *gorm.DB) error {
+		err := tx.
+			Where("name = ? OR ipv4 IN ? OR ipv6 IN ?", svc.Name, ips, ips).
+			Delete(&types.Service{}).
+			Error
+		if err != nil {
+			return err
+		}
+
+		return tx.Create(svc).Error
+	})
 }
 
 // Update stores the addresses and ports of Services that exist, all or none.
