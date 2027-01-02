@@ -338,22 +338,20 @@ With -o json the command prints the new Service.`,
 		))
 	},
 	Done: func(_ servicesCreateIn, out clientv0.Service, _ time.Time) string {
-		text := service(out) + " created: " + visibleList(out.Addresses) + "."
+		var text strings.Builder
 
-		var textSb330 strings.Builder
+		text.WriteString(service(out) + " created: " + visibleList(out.Addresses) + ".")
 
 		for _, h := range out.Hosts {
 			if !h.Serving {
-				textSb330.WriteString(
+				text.WriteString(
 					"\n" + serviceHost(h) + " offers it: headscale services get " +
 						bareName(out.Name),
 				)
 			}
 		}
 
-		text += textSb330.String()
-
-		return text
+		return text.String()
 	},
 })
 

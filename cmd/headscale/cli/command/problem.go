@@ -178,14 +178,8 @@ func (e *ProblemError) text() string {
 			return s
 		}
 	case clientv0.ProblemCodeNameTaken:
-		if s, ok := taken(p, "name"); ok {
+		if s, ok := nameTaken(p); ok {
 			return s
-		}
-
-		// What has a name and is no object is a record.
-		if name, _ := p.Details["name"].(string); name != "" {
-			return "the name " + strconv.Quote(name) +
-				" belongs to a DNS record (dns.extra_records)."
 		}
 	case clientv0.ProblemCodeEmailTaken:
 		if s, ok := taken(p, "email"); ok {
@@ -287,6 +281,23 @@ func fixed(code clientv0.ProblemCode) string {
 	}
 
 	return ""
+}
+
+// nameTaken is the sentence of name_taken; false when the server did not say
+// which name.
+func nameTaken(p clientv0.Problem) (string, bool) {
+	if s, ok := taken(p, "name"); ok {
+		return s, true
+	}
+
+	name, _ := p.Details["name"].(string)
+	if name == "" {
+		return "", false
+	}
+
+	// What has a name and is no object is a record.
+	return "the name " + strconv.Quote(name) +
+		" belongs to a DNS record (dns.extra_records).", true
 }
 
 // policyInvalid is the sentence of policy_invalid: a line for each problem

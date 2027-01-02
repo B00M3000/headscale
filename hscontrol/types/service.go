@@ -13,6 +13,8 @@ import (
 
 // Service is a Tailscale Service as an admin defined it. It is stored in the
 // database of Services, never in the main one.
+//
+//nolint:recvcheck // SetPorts needs a pointer; the rest read the value
 type Service struct {
 	ID uint64 `gorm:"primaryKey"`
 

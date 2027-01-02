@@ -348,6 +348,51 @@ func TestServicesGoClientOff(t *testing.T) {
 	}
 }
 
+// TestServicesGoClientNoFreeAddress: a full prefix is a conflict that says so,
+// not a fault of the server, and ends when a Service is deleted.
+func TestServicesGoClientNoFreeAddress(t *testing.T) {
+	t.Parallel()
+
+	n, key := newAPINet(
+		t,
+		servertest.WithServices(),
+		servertest.WithPrefixV4(netip.MustParsePrefix("100.64.0.0/30")),
+	)
+	ctx := t.Context()
+	services := goClient(t, n.srv.URL, key).Services()
+
+	var (
+		created []tsclient.Service
+		err     error
+	)
+
+	for _, name := range []string{"svc:a", "svc:b", "svc:c", "svc:d", "svc:e"} {
+		svc := tsclient.Service{Name: name}
+
+		err = services.CreateOrUpdate(ctx, svc)
+		if err != nil {
+			break
+		}
+
+		created = append(created, svc)
+	}
+
+	require.NotEmpty(t, created)
+	requireAPIError(t, err, http.StatusConflict, "no address is free")
+
+	// The refused Service is not there, and one that has its address can change.
+	list, err := services.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, len(created))
+
+	changed := created[0]
+	changed.Comment = "changed"
+	require.NoError(t, services.CreateOrUpdate(ctx, changed))
+
+	require.NoError(t, services.Delete(ctx, changed.Name))
+	require.NoError(t, services.CreateOrUpdate(ctx, tsclient.Service{Name: "svc:new"}))
+}
+
 // TestServicesAPIRawBodies: what Tailscale's client cannot send.
 func TestServicesAPIRawBodies(t *testing.T) {
 	t.Parallel()

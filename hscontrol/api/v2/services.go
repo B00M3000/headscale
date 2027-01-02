@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/juanfont/headscale/hscontrol/db"
 	"github.com/juanfont/headscale/hscontrol/scope"
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
@@ -507,6 +508,10 @@ func serviceError(err error) error {
 		return huma.Error409Conflict(state.ErrServiceNameTaken.Error(), err)
 	case errors.Is(err, state.ErrServiceExists):
 		return huma.Error409Conflict(state.ErrServiceExists.Error())
+	case errors.Is(err, db.ErrCouldNotAllocateIP):
+		return huma.Error409Conflict(
+			"no address is free for the Service in prefixes of the configuration",
+		)
 	case errors.Is(err, state.ErrServiceInvalid),
 		errors.Is(err, state.ErrServiceHostInvalid):
 		return huma.Error400BadRequest(err.Error())

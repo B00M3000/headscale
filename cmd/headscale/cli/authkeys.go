@@ -171,7 +171,7 @@ type authKeysCreateIn struct {
 
 var authKeysCreate = command.New(
 	command.Spec[authKeysCreateIn, clientv0.CreatedAuthKey]{
-		Name:  "create",
+		Name:  "create", //nolint:goconst // a command is named by its word
 		Short: "Create an auth key",
 		Long: `Create a key that lets a node join the tailnet. A node that joins with it
 is owned by the owner of the key: a user, or tags, never both. A tag must
