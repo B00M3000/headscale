@@ -122,6 +122,9 @@ A host orders the certificate when somebody opens the Service for the first time
 the Tailscale client waits about 30 seconds before it asks for the certificate, so that first visit takes longer than
 that, or times out. Try again after a minute, or run `tailscale cert <service>.<base_domain>` on the host beforehand.
 
+When several hosts of a Service order at about the same time, Headscale holds each one after the first back for about 65
+seconds more. Let's Encrypt may still remember what it saw at the name before, and would not find the new challenge.
+
 You may run `tailscale serve` before or after the approval. Headscale tells the host as soon as it may have the
 certificate, and it does not have to serve the Service again.
 
@@ -157,6 +160,8 @@ next request, and a connected host stops using the name. Three things outlast th
   without.
 - A node may have 4 challenges pending, and one more for each Service it may host. Headscale refuses more for up to 10
   minutes.
+- With [acme-dns](dns.md#acme-dns), only two hosts of a Service can order within about 10 minutes. A third is refused
+  until the challenge of one of them expires, and has to try again.
 - [Funnel](https://tailscale.com/docs/features/tailscale-funnel) does not work on a Service. The Tailscale client
   refuses it.
 

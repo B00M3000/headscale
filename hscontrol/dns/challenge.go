@@ -33,9 +33,13 @@ const (
 	// fresh slots. Only Services add to it, see [Owner].
 	maxChallengesPerNode = 4
 	providerTimeout      = 30 * time.Second
-	// caLookupDelay is how long after Present returns the CA may still
-	// make its first lookup of the value.
+	// caLookupDelay is how long after the client asks for it the CA may
+	// still make its first lookup of a value.
 	caLookupDelay = 5 * time.Second
+	// clientSettle is how long after Present returns a client may wait
+	// before it asks the CA. Clients from 1.107 on wait this long, older
+	// ones not at all.
+	clientSettle = 30 * time.Second
 )
 
 // Challenges publishes ACME DNS-01 TXT values through a [Provider] and
@@ -77,8 +81,12 @@ type challengeValue struct {
 	// already fired, blocked on the lock behind that use, must not delete
 	// the value.
 	expires time.Time
-	// shownAt is when Present returned, or will return, for this value.
+	// shownAt is when Present last returned this value as published. It is
+	// zero for a value no client was told to use, which no CA looks up.
 	shownAt time.Time
+	// heldUntil is when every cache without this value has expired, see
+	// [Challenges.hold]. It is zero until the nameservers serve the value.
+	heldUntil time.Time
 }
 
 // NewChallenges returns a [Challenges] writing into zone. Present waits up
@@ -148,7 +156,7 @@ func (c *Challenges) PresentFor(
 		select {
 		case <-ctx.Done():
 			err = ctx.Err()
-		case <-time.After(time.Until(c.show(k))):
+		case <-time.After(time.Until(c.hold(k))):
 		}
 	}
 
@@ -165,7 +173,8 @@ func (c *Challenges) PresentFor(
 	// headscale call the provider without bound. A success restarts the
 	// lifetime, which is the CA's window to validate.
 	if v, ok := c.values[k]; ok && err == nil {
-		v.expires = time.Now().Add(c.lifetime)
+		v.shownAt = time.Now()
+		v.expires = v.shownAt.Add(c.lifetime)
 	}
 
 	return err
@@ -250,32 +259,57 @@ func (c *Challenges) count(owner uint64) int {
 	return n
 }
 
-// show reserves when Present may return for k. The client asks the CA to
-// validate at once, and the CA's resolvers cache the record set they find
-// for its TTL. A resolver that cached this name for an earlier value, such
-// as the first of a wildcard order or one left by the node that had the
-// name before, would not see a new one, so a new value is held back until
-// that cache has expired. The hold counts from every other value on the name,
-// so a resend cannot cut its own hold short. Another name, such as the
-// node's name before a rename, is cached on its own.
-func (c *Challenges) show(k challengeKey) time.Time {
+// hold returns when Present may return for k, which the nameservers serve by
+// now. The client has the CA look k up, and the CA's resolvers cache the
+// record set they find for its TTL. One that looked the name up for an earlier
+// value, such as the first of a wildcard order, another host's of the same
+// Service, or one left by the node that had the name before, may have cached
+// the set without k, so k is held back until that cache has expired.
+//
+// Only a lookup from before k was served can have missed it. So only values
+// shown until now count, k is never held for longer than a cache lives, and
+// what comes later changes nothing: the answer is settled once, and a resend
+// gets the same. Another name, such as the node's name before a rename, is
+// cached on its own.
+func (c *Challenges) hold(k challengeKey) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	at := time.Now()
+	now := time.Now()
 
-	for other, v := range c.values {
-		expired := v.shownAt.Add(ChallengeTTL + caLookupDelay)
-		if other.fqdn == k.fqdn && other != k && expired.After(at) {
-			at = expired
+	v, ok := c.values[k]
+	if !ok {
+		return now
+	}
+
+	if !v.heldUntil.IsZero() {
+		return v.heldUntil
+	}
+
+	v.heldUntil = now
+
+	for other, o := range c.values {
+		if other.fqdn != k.fqdn || other == k || o.shownAt.IsZero() {
+			continue
+		}
+
+		looked := o.shownAt.Add(caLookupDelay)
+		if o.owner != v.owner {
+			// The other node's client may wait before its lookup and this
+			// one not. A node's own client waits before both or neither.
+			looked = looked.Add(clientSettle)
+		}
+
+		if served := now.Add(caLookupDelay); looked.After(served) {
+			looked = served
+		}
+
+		if until := looked.Add(ChallengeTTL); until.After(v.heldUntil) {
+			v.heldUntil = until
 		}
 	}
 
-	if v, ok := c.values[k]; ok {
-		v.shownAt = at
-	}
-
-	return at
+	return v.heldUntil
 }
 
 // expire removes k once it has gone unused for the lifetime.
