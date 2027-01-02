@@ -279,8 +279,8 @@ configuration and attributes. At least the following node attributes are current
 
 !!! warning "Services are not finished"
 
-    [Tailscale Services](services.md) work over HTTP and plain TCP, but not over HTTPS, and there is no command and no API
-    to create one yet. See [Tailscale Services](services.md) for what works and how to set one up.
+    [Tailscale Services](services.md) work over HTTP and plain TCP, but not over HTTPS. See [Tailscale
+    Services](services.md) for what works and how to set one up.
 
 `svc:<name>` stands for the addresses of a Service, such as `svc:grafana`. Upper and lower case are the same. It opens
 the given ports on these addresses only, and nothing else on the nodes that host the Service.
