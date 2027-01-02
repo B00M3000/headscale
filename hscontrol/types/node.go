@@ -565,7 +565,7 @@ func (node *Node) CanAccessRoutes(
 	}
 
 	ips := node.IPs()
-	dstIPs := node.DestinationIPs()
+	dstIPs := node.withHostedVIPs(ips)
 	subnetRoutes := node.SubnetRoutes()
 	isExit := node.IsExitNode()
 	sides := make([]struct{ isSrc, isDst bool }, len(matchers))

@@ -1124,7 +1124,8 @@ func (pm *PolicyManager) BuildPeerMap(
 				continue
 			}
 
-			ips, dstIPs, ri := n.IPs(), n.DestinationIPs(), routeInfo[n.ID()]
+			ips, ri := n.IPs(), routeInfo[n.ID()]
+			dstIPs := n.WithHostedVIPs(ips)
 
 			for k := range pm.matchers {
 				m := &pm.matchers[k]

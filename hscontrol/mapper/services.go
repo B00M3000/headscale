@@ -8,6 +8,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 )
 
 // How Tailscale Services appear in a map response, as Tailscale SaaS sends
@@ -73,8 +74,8 @@ func addServiceCaps(
 			return err
 		}
 
-		name := tailcfg.NodeCapability(
-			string(tailcfg.NodeAttrPrefixServices) + svc.Name.WithoutPrefix(),
+		name := nodecap.Cap(
+			string(nodecap.ServicesPrefix) + svc.Name.WithoutPrefix(),
 		)
 		capMap[name] = []tailcfg.RawMessage{tailcfg.RawMessage(details)}
 
@@ -93,7 +94,7 @@ func addServiceCaps(
 		return err
 	}
 
-	capMap[tailcfg.NodeAttrServiceHost] = []tailcfg.RawMessage{
+	capMap[nodecap.ServiceHost] = []tailcfg.RawMessage{
 		tailcfg.RawMessage(mappings),
 	}
 
@@ -123,19 +124,19 @@ func addServiceRecords(
 
 // serviceMoves adds to changed, the peers node is about to get again, every
 // node that had the addresses of a Service one of them has now, so that
-// no two peers of node ever have the same address. It returns those among them
-// that are no peers any more, for node to drop.
+// no two peers of node ever have the same address. It returns all of them,
+// and then those that are no peers any more, for node to drop.
 func (m *mapper) serviceMoves(
 	nodeID types.NodeID,
 	changed []types.NodeID,
-) (all, dropped []types.NodeID) {
+) ([]types.NodeID, []types.NodeID) {
 	former := m.state.FormerServiceHosts(nodeID, changed)
 	if len(former) == 0 {
 		return changed, nil
 	}
 
 	peers := m.state.ListPeers(nodeID, former...)
-	dropped = slices.DeleteFunc(slices.Clone(former), func(id types.NodeID) bool {
+	dropped := slices.DeleteFunc(slices.Clone(former), func(id types.NodeID) bool {
 		return slices.ContainsFunc(
 			peers.AsSlice(),
 			func(p types.NodeView) bool { return p.ID() == id },

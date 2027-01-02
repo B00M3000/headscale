@@ -17,7 +17,9 @@ func TestTakeServiceRemovals(t *testing.T) {
 		removed, kept, took []tailcfg.NodeID
 		asked               []types.NodeID
 	}{
-		{name: "none"},
+		{
+			name: "none",
+		},
 		{
 			name:    "asked only",
 			removed: []tailcfg.NodeID{1},

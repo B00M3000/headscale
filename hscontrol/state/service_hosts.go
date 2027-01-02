@@ -77,15 +77,15 @@ func (l *serviceStore) serve(lists *serviceLists) {
 	l.nodes.placeServices = l.place
 }
 
-// mayServe reports whether node may serve svc now: it is approved for it and
-// as a device, tagged, not expired, and offers it. Whether it is online does
-// not count: an offline machine keeps its Service. active is false for one
-// that drains it, which keeps the connections it has and should get no new
-// ones. The caller holds mu.
+// mayServe reports whether node offers svc as active, and, second, whether it
+// may serve svc now: it is approved for it and as a device, tagged, not
+// expired, and offers it. Whether it is online does not count: an offline
+// machine keeps its Service. One that is not active drains it: it keeps the
+// connections it has and should get no new ones. The caller holds mu.
 func (l *serviceStore) mayServe(
 	svc *storedService,
 	node *types.Node,
-) (active, ok bool) {
+) (bool, bool) {
 	a, decided := svc.approvals[node.ID]
 	if !decided || a.Withdrawn || node.MachineKey.IsZero() ||
 		a.MachineKey != node.MachineKey {
@@ -293,14 +293,14 @@ func (s *State) serviceAddressesChanged(ips []netip.Addr) {
 	s.servicesChanged()
 }
 
-// offers reports whether node lists the Service called name in its last
-// answer, and whether as active. While the node is asked for a newer list, the
+// offers reports whether node lists the Service called name as active in its
+// last answer, and, second, whether it lists it at all. While the node is asked for a newer list, the
 // last one counts, so a host keeps what it serves when something else of it
 // changes; a node that reports no Services at all offers none at once.
 func (l *serviceLists) offers(
 	node *types.Node,
 	name tailcfg.ServiceName,
-) (active, listed bool) {
+) (bool, bool) {
 	if l == nil || node.Hostinfo == nil || node.Hostinfo.ServicesHash == "" {
 		return false, false
 	}

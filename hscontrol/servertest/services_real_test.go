@@ -137,7 +137,9 @@ func (n *realNet) up(ts *tsnet.Server) {
 	defer cancel()
 
 	_, err := ts.Up(ctx)
-	if !assert.NoError(n, err) {
+	if err != nil {
+		n.Error(err)
+
 		return
 	}
 
@@ -258,7 +260,7 @@ func (n *realNet) read(from *tsnet.Server, addr string) (string, error) {
 func (n *realNet) route(ts *tsnet.Server, prefixes ...netip.Prefix) {
 	n.Helper()
 	n.prefs(ts, &ipn.MaskedPrefs{
-		Prefs: ipn.Prefs{AdvertiseRoutes: prefixes}, AdvertiseRoutesSet: true,
+		AdvertiseRoutes: prefixes, AdvertiseRoutesSet: true,
 	})
 
 	_, c, err := n.srv.State().SetApprovedRoutes(n.id(ts), prefixes)
@@ -286,19 +288,19 @@ func (n *realNet) requireReaches(from *tsnet.Server) {
 	} {
 		n.eventually(func(c *assert.CollectT) {
 			body, err := n.get(from, host)
-			assert.NoError(c, err)
+			require.NoError(c, err)
 			assert.Equal(c, "grafana over http", body)
 		}, "http://"+host)
 		n.eventually(func(c *assert.CollectT) {
 			text, err := n.read(from, host+":5432")
-			assert.NoError(c, err)
+			require.NoError(c, err)
 			assert.Equal(c, "service tcp", text)
 		}, "tcp "+host+":5432")
 	}
 }
 
-// resolve asks the machine's own MagicDNS resolver.
-func (n *realNet) resolve(ts *tsnet.Server, name string) []netip.Addr {
+// resolve asks the machine's own MagicDNS resolver for the Service.
+func (n *realNet) resolve(ts *tsnet.Server) []netip.Addr {
 	n.Helper()
 
 	lc, err := ts.LocalClient()
@@ -307,7 +309,7 @@ func (n *realNet) resolve(ts *tsnet.Server, name string) []netip.Addr {
 	var ips []netip.Addr
 
 	for _, qtype := range []string{"A", "AAAA"} {
-		raw, _, err := lc.QueryDNS(n.Context(), name+".", qtype)
+		raw, _, err := lc.QueryDNS(n.Context(), "grafana."+realDomain+".", qtype)
 		require.NoError(n, err)
 
 		msg := new(dns.Msg)
@@ -334,7 +336,7 @@ func (n *realNet) requireNothing(ts *tsnet.Server) {
 	n.Helper()
 
 	n.eventually(func(c *assert.CollectT) {
-		assert.Empty(c, n.resolve(ts, "grafana."+realDomain))
+		assert.Empty(c, n.resolve(ts))
 	}, "the name is gone")
 
 	nm := n.netmapOf(ts)
@@ -395,7 +397,7 @@ func TestServiceRealClients(t *testing.T) {
 		n := newRealNet(t, realAllowAll)
 		n.requireReaches(n.alice)
 		n.requireReaches(n.bob)
-		assert.ElementsMatch(t, n.svc.IPs(), n.resolve(n.alice, "grafana."+realDomain))
+		assert.ElementsMatch(t, n.svc.IPs(), n.resolve(n.alice))
 
 		text, err := n.read(n.alice, n.svc.IPv4.String()+":8443")
 		require.NoError(t, err)
@@ -407,7 +409,7 @@ func TestServiceRealClients(t *testing.T) {
 
 		n := newRealNet(t, realOneRule)
 		n.requireReaches(n.alice)
-		assert.ElementsMatch(t, n.svc.IPs(), n.resolve(n.alice, "grafana."+realDomain))
+		assert.ElementsMatch(t, n.svc.IPs(), n.resolve(n.alice))
 
 		// It opens nothing else. All of these listen.
 		v4, v6 := n.host.TailscaleIPs()
@@ -454,13 +456,27 @@ func TestServiceRealPolicies(t *testing.T) {
 		routes bool
 		caps   string
 	}{
-		"routes": {caps: `null`, grants: grafana, routes: true},
-		"autogroup:self": {caps: `null`, grants: grafana + `,
-			{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}`},
-		"via": {caps: `null`, routes: true, grants: grafana + `,
-			{"src": ["bob@"], "dst": ["` + lan.String() + `"], "via": ["tag:web"], "ip": ["*"]}`},
-		"capability": {caps: `[{"role": "admin"}]`, grants: grafana + `,
-			{"src": ["alice@"], "dst": ["svc:grafana"], "app": {"` + realCap + `": [{"role": "admin"}]}}`},
+		"routes": {
+			caps:   `null`,
+			routes: true,
+			grants: grafana,
+		},
+		"autogroup:self": {
+			caps: `null`,
+			grants: grafana + `,
+			{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}`,
+		},
+		"via": {
+			caps:   `null`,
+			routes: true,
+			grants: grafana + `,
+			{"src": ["bob@"], "dst": ["` + lan.String() + `"], "via": ["tag:web"], "ip": ["*"]}`,
+		},
+		"capability": {
+			caps: `[{"role": "admin"}]`,
+			grants: grafana + `,
+			{"src": ["alice@"], "dst": ["svc:grafana"], "app": {"` + realCap + `": [{"role": "admin"}]}}`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -516,7 +532,7 @@ func TestServiceRealRouterCannotTakeIt(t *testing.T) {
 		netip.PrefixFrom(*n.svc.IPv6, 128),
 	)
 	n.prefs(n.alice, &ipn.MaskedPrefs{
-		Prefs: ipn.Prefs{RouteAll: true}, RouteAllSet: true,
+		RouteAll: true, RouteAllSet: true,
 	})
 	n.eventually(func(c *assert.CollectT) {
 		var routes []netip.Prefix
@@ -564,14 +580,14 @@ func TestServiceRealClientLosesHost(t *testing.T) {
 		node, _ := n.srv.State().GetNodeByID(id)
 		assert.False(c, node.Online())
 	}, "offline")
-	assert.ElementsMatch(t, n.svc.IPs(), n.resolve(n.alice, "grafana."+realDomain))
+	assert.ElementsMatch(t, n.svc.IPs(), n.resolve(n.alice))
 
 	_, err = n.read(n.alice, "grafana:5432")
 	require.Error(t, err)
 
 	n.prefs(
 		n.host,
-		&ipn.MaskedPrefs{Prefs: ipn.Prefs{WantRunning: true}, WantRunningSet: true},
+		&ipn.MaskedPrefs{WantRunning: true, WantRunningSet: true},
 	)
 	n.requireReaches(n.alice)
 
@@ -581,7 +597,12 @@ func TestServiceRealClientLosesHost(t *testing.T) {
 	require.NoError(t, lc.SetServeConfig(t.Context(), &ipn.ServeConfig{}))
 	n.requireNothing(n.alice)
 
-	require.True(t, slices.Contains(
-		n.srv.State().ListServices()[0].Hosts, id,
-	), "the approval of an admin stays")
+	require.True(
+		t,
+		slices.Contains(
+			n.srv.State().ListServices()[0].Hosts,
+			id,
+		),
+		"the approval of an admin stays",
+	)
 }

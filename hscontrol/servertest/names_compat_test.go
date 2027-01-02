@@ -25,6 +25,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/views"
 )
@@ -224,7 +225,13 @@ func (n *nameReplay) service(
 		var answer struct {
 			Addrs []netip.Addr `json:"addrs"`
 		}
-		require.NoError(t, json.Unmarshal(a.Response, &answer), "%s: %s", stepName, a.Path)
+		require.NoError(
+			t,
+			json.Unmarshal(a.Response, &answer),
+			"%s: %s",
+			stepName,
+			a.Path,
+		)
 		require.Len(t, answer.Addrs, len(svc.IPs()))
 
 		for i, ip := range svc.IPs() {
@@ -325,8 +332,8 @@ func renderServices(
 	named := strings.NewReplacer(pairs...)
 
 	for name, values := range nm.SelfNode.CapMap().All() {
-		if name == tailcfg.NodeAttrServiceHost ||
-			strings.HasPrefix(string(name), string(tailcfg.NodeAttrPrefixServices)) {
+		if name == nodecap.ServiceHost ||
+			strings.HasPrefix(string(name), string(nodecap.ServicesPrefix)) {
 			for _, v := range values.All() {
 				value := named.Replace(canonicalJSON(string(v)))
 				out = append(out, fmt.Sprintf("cap %s %s", name, value))
@@ -360,7 +367,10 @@ func renderServices(
 
 		if leads {
 			x, _ := alias(n.ID())
-			out = append(out, fmt.Sprintf("%s allowed %q primary %q", x, allowed, primary))
+			out = append(
+				out,
+				fmt.Sprintf("%s allowed %q primary %q", x, allowed, primary),
+			)
 		}
 	}
 
@@ -371,7 +381,10 @@ func renderServices(
 				out = append(out, fmt.Sprintf(
 					"filter %q to %s %d-%d proto %v",
 					slices.Sorted(slices.Values(r.SrcIPs)),
-					name, d.Ports.First, d.Ports.Last, r.IPProto,
+					name,
+					d.Ports.First,
+					d.Ports.Last,
+					r.IPProto,
 				))
 			}
 		}

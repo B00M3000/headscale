@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/netmap"
 )
 
@@ -194,7 +195,12 @@ func (n *serveNet) sees(nm *netmap.NetworkMap, host *serveClient) error {
 		allowed, primary := p.AllowedIPs().AsSlice(), p.PrimaryRoutes().AsSlice()
 		for _, vip := range n.vips() {
 			if slices.Contains(allowed, vip) != slices.Contains(primary, vip) {
-				return fmt.Errorf("AllowedIPs %v, PrimaryRoutes %v", allowed, primary) //nolint:err113
+				//nolint:err113
+				return fmt.Errorf(
+					"AllowedIPs %v, PrimaryRoutes %v",
+					allowed,
+					primary,
+				)
 			}
 
 			if slices.Contains(allowed, vip) {
@@ -216,11 +222,11 @@ func (n *serveNet) sees(nm *netmap.NetworkMap, host *serveClient) error {
 		return fmt.Errorf("records %v", nm.DNS.ExtraRecords) //nolint:err113
 	}
 
-	if strings.Index(text, `"services/grafana":[{`) < 0 {
+	if !strings.Contains(text, `"services/grafana":[{`) {
 		return fmt.Errorf("no services/grafana: %v", nm.SelfNode.CapMap()) //nolint:err113
 	}
 
-	if nm.SelfNode.ID() == id != nm.SelfNode.HasCap(tailcfg.NodeAttrServiceHost) {
+	if nm.SelfNode.ID() == id != nm.SelfNode.HasCap(nodecap.ServiceHost) {
 		return fmt.Errorf("service-host: %v", nm.SelfNode.CapMap()) //nolint:err113
 	}
 
@@ -344,9 +350,13 @@ func TestServiceIsNotTheRouters(t *testing.T) {
 
 	for _, rule := range router.Netmap().PacketFilterRules.All() {
 		for _, dst := range rule.DstPorts {
-			assert.NotContains(t, []string{
-				n.svc.IPv4.String(), n.svc.IPv6.String(),
-			}, dst.IP)
+			assert.NotContains(
+				t,
+				[]string{
+					n.svc.IPv4.String(), n.svc.IPv6.String(),
+				},
+				dst.IP,
+			)
 		}
 	}
 
@@ -383,8 +393,9 @@ func TestServiceLiveUpdates(t *testing.T) {
 				n.requireSees(msg, host, by...)
 				// What is late would be late for alice too; one delay of the
 				// batcher is 50 ms.
-				time.Sleep(200 * time.Millisecond)
-				require.Equal(t, before, n.bob.Frames(), "bob got a map: %s", msg)
+				require.Never(t, func() bool {
+					return n.bob.Frames() != before
+				}, 200*time.Millisecond, 10*time.Millisecond, "bob got a map: %s", msg)
 			}
 			loud := func(msg string, do func(), host *serveClient, by ...*serveClient) {
 				t.Helper()
@@ -486,8 +497,14 @@ func requireOneHolder(t *testing.T, c *serveClient) {
 			for _, prefix := range p.AllowedIPs().All() {
 				other, twice := holders[prefix]
 				require.False(
-					t, twice, "%s, map %d: %d and %d have %s",
-					c.Name, i, other, p.ID(), prefix,
+					t,
+					twice,
+					"%s, map %d: %d and %d have %s",
+					c.Name,
+					i,
+					other,
+					p.ID(),
+					prefix,
 				)
 
 				holders[prefix] = p.ID()
@@ -563,16 +580,14 @@ func TestServiceWithoutIPv4(t *testing.T) {
 						slices.Contains(want, vip),
 						entry.Valid() &&
 							slices.Contains(entry.AllowedIPs().AsSlice(), vip),
-						"%s %s", c.Name, vip,
+						"%s %s",
+						c.Name,
+						vip,
 					)
 				}
 
 				if c == n.host {
-					assert.Equal(
-						ct,
-						len(want),
-						len(nm.GetVIPServiceIPMap()["svc:grafana"]),
-					)
+					assert.Len(ct, nm.GetVIPServiceIPMap()["svc:grafana"], len(want))
 				}
 			}, 10*time.Second, 5*time.Millisecond, tt.target)
 		}
@@ -587,14 +602,24 @@ func TestNoServiceNoTrace(t *testing.T) {
 	maps := make([]string, 2)
 
 	for i, opts := range [][]servertest.ServerOption{nil, {servertest.WithServices()}} {
-		srv := servertest.NewServer(t, append(opts, servertest.WithMagicDNS(realDomain))...)
+		srv := servertest.NewServer(
+			t,
+			append(opts, servertest.WithMagicDNS(realDomain))...)
 		alice := srv.CreateUser(t, "alice")
 		c := servertest.NewClient(
-			t, srv, "one", servertest.WithUser(alice),
+			t,
+			srv,
+			"one",
+			servertest.WithUser(alice),
 			servertest.WithHostinfo(serviceHostinfo("one", "offers")),
 			servertest.WithC2NHandler(&serviceHost{}),
 		)
-		servertest.NewClient(t, srv, "two", servertest.WithUser(alice))
+		servertest.NewClient(
+			t,
+			srv,
+			"two",
+			servertest.WithUser(alice),
+		)
 		c.WaitForPeers(t, 1, 10*time.Second)
 
 		nm := c.Netmap()

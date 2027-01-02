@@ -63,7 +63,23 @@ func (s Service) Clone() Service {
 // for these, and every check of a source for [Node.IPs], so that serving a
 // Service gives a node no access.
 func (node *Node) DestinationIPs() []netip.Addr {
-	return append(node.IPs(), node.HostedVIPs...)
+	return node.withHostedVIPs(node.IPs())
+}
+
+// withHostedVIPs is [Node.DestinationIPs] for a caller that has ips, the
+// node's own addresses. Without Services it returns ips itself.
+func (node *Node) withHostedVIPs(ips []netip.Addr) []netip.Addr {
+	if len(node.HostedVIPs) == 0 {
+		return ips
+	}
+
+	return slices.Concat(ips, node.HostedVIPs)
+}
+
+// WithHostedVIPs is [NodeView.DestinationIPs] for a caller that has ips, the
+// node's own addresses. Without Services it returns ips itself.
+func (nv NodeView) WithHostedVIPs(ips []netip.Addr) []netip.Addr {
+	return nv.ж.withHostedVIPs(ips)
 }
 
 // DestinationIPs is [Node.DestinationIPs] for a node view.

@@ -79,7 +79,10 @@ func newHostLab(t *testing.T, hosts ...string) (*serviceLab, []types.NodeView) {
 	t.Helper()
 
 	l := newServiceLab(t)
-	l.setPolicy(webApprover, `"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]`)
+	l.setPolicy(
+		webApprover,
+		`"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]`,
+	)
 	l.create("svc:web")
 
 	nodes := make([]types.NodeView, 0, len(hosts))
@@ -151,7 +154,11 @@ func TestServiceHostLoses(t *testing.T) {
 				before := time.Now()
 				_, _, err := l.SetNodeExpiry(id, new(before.Add(100*time.Millisecond)))
 				require.NoError(l.t, err)
-				time.Sleep(150 * time.Millisecond)
+				require.Eventually(l.t, func() bool {
+					node, _ := l.GetNodeByID(id)
+
+					return node.IsExpired()
+				}, time.Second, time.Millisecond)
 				// What the server does every few seconds.
 				_, _, _ = l.ExpireExpiredNodes(before)
 			},
@@ -270,7 +277,8 @@ func TestServiceWithoutItsNameOrAddress(t *testing.T) {
 
 	l.cfg.StartDNS(nil)
 	l.cfg.SetExtraRecords([]tailcfg.DNSRecord{{
-		Name: "web." + l.cfg.DNSConfig.BaseDomain, Value: "192.0.2.1",
+		Name:  "web." + l.cfg.DNSConfig.BaseDomain,
+		Value: "192.0.2.1",
 	}})
 	l.WarnNodesHoldingExtraRecords()
 	require.Zero(t, l.servedBy("svc:web"), "an extra record has its name")
@@ -315,7 +323,10 @@ func TestServiceHostRaces(t *testing.T) {
 				case <-done:
 					return
 				default:
-					if !assert.NoError(t, oneHostEach(l.nodeStore.Snapshot())) {
+					err := oneHostEach(l.nodeStore.Snapshot())
+					if err != nil {
+						t.Error(err)
+
 						return
 					}
 
@@ -346,10 +357,12 @@ func TestServiceHostRaces(t *testing.T) {
 		})
 		writers.Go(func() {
 			for range rounds {
-				_, _, err := l.SetNodeExpiry(id, new(time.Now().Add(-time.Minute)))
-				assert.NoError(t, err)
-				_, _, err = l.SetNodeExpiry(id, new(time.Now().Add(time.Hour)))
-				assert.NoError(t, err)
+				for _, in := range []time.Duration{-time.Minute, time.Hour} {
+					_, _, err := l.SetNodeExpiry(id, new(time.Now().Add(in)))
+					if err != nil {
+						t.Error(err)
+					}
+				}
 			}
 		})
 	}
@@ -416,6 +429,7 @@ func TestRapidServiceHosts(t *testing.T) {
 		l.serve(lists)
 
 		model := map[types.NodeID]*modelHost{}
+
 		for _, id := range machines {
 			keys[id] = key.NewMachine().Public()
 			model[id] = &modelHost{
@@ -680,52 +694,88 @@ func TestServiceChangesReachWhomTheyConcern(t *testing.T) {
 		do   func() error
 		want sent
 	}{
-		{"created, and the host approved automatically", func() error {
-			_, err := l.CreateService("svc:web", https)
+		{
+			"created, and the host approved automatically",
+			func() error {
+				_, err := l.CreateService("svc:web", https)
 
-			return err
-		}, hostAndViewer},
-		{"other ports: no name moves", func() error {
-			_, err := l.UpdateService("svc:web", nil)
+				return err
+			},
+			hostAndViewer,
+		},
+		{
+			"other ports: no name moves",
+			func() error {
+				_, err := l.UpdateService("svc:web", nil)
 
-			return err
-		}, sent{h: {"self"}, v: {"self"}}},
-		{"the same again", func() error {
-			_, err := l.UpdateService("svc:web", nil)
+				return err
+			},
+			sent{h: {"self"}, v: {"self"}},
+		},
+		{
+			"the same again",
+			func() error {
+				_, err := l.UpdateService("svc:web", nil)
 
-			return err
-		}, sent{}},
-		{"withdrawn", func() error {
-			return l.WithdrawServiceHost("svc:web", h)
-		}, hostAndViewer},
-		{"approved by hand", func() error {
-			return l.ApproveServiceHost("svc:web", h)
-		}, hostAndViewer},
-		{"a second machine that does not serve", func() error {
-			l.offer(second, "web")
+				return err
+			},
+			sent{},
+		},
+		{
+			"withdrawn",
+			func() error {
+				return l.WithdrawServiceHost("svc:web", h)
+			},
+			hostAndViewer,
+		},
+		{
+			"approved by hand",
+			func() error {
+				return l.ApproveServiceHost("svc:web", h)
+			},
+			hostAndViewer,
+		},
+		{
+			"a second machine that does not serve",
+			func() error {
+				l.offer(second, "web")
 
-			return nil
-		}, sent{}},
-		{"it drains", func() error {
-			l.offer(host, "-web")
+				return nil
+			},
+			sent{},
+		},
+		{
+			"it drains",
+			func() error {
+				l.offer(host, "-web")
 
-			return nil
-		}, sent{}},
-		{"it stops offering, and the second takes over", func() error {
-			l.offer(host)
+				return nil
+			},
+			sent{},
+		},
+		{
+			"it stops offering, and the second takes over",
+			func() error {
+				l.offer(host)
 
-			return nil
-		}, sent{
-			h: {"dns self", "all policy"},
-			s: {"dns self", "all policy"},
-			v: {"dns self 1 2"},
-		}},
-		{"deleted", func() error {
-			return l.DeleteService("svc:web")
-		}, sent{
-			s: {"dns self", "all policy"},
-			v: {"dns self 2"},
-		}},
+				return nil
+			},
+			sent{
+				h: {"dns self", "all policy"},
+				s: {"dns self", "all policy"},
+				v: {"dns self 1 2"},
+			},
+		},
+		{
+			"deleted",
+			func() error {
+				return l.DeleteService("svc:web")
+			},
+			sent{
+				s: {"dns self", "all policy"},
+				v: {"dns self 2"},
+			},
+		},
 	}
 
 	for _, step := range steps {
@@ -744,6 +794,7 @@ func TestServiceViewFollowsAccess(t *testing.T) {
 	l := newServiceLab(t)
 	rule := `"acls": [{"action": "accept", "src": ["tag:other"], "dst": ["svc:web:443"]}]`
 	none := `"acls": []`
+
 	l.setPolicy(webApprover, rule)
 	l.create("svc:web")
 
@@ -824,6 +875,7 @@ func TestServiceAccessOfASubnet(t *testing.T) {
 	router := l.join("router")
 	lan := []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}
 	tailnet := netip.MustParsePrefix("100.64.0.0/10")
+
 	l.nodeStore.UpdateNode(router.ID(), func(n *types.Node) {
 		n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{
 			lan[0], tailnet, netip.MustParsePrefix(site),
@@ -873,14 +925,17 @@ func TestServiceApprovedOnLogin(t *testing.T) {
 
 	machine := key.NewMachine().Public()
 	login := func() types.NodeView {
-		node, _, err := l.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
-			Auth:    &tailcfg.RegisterResponseAuth{AuthKey: pak.Key},
-			NodeKey: key.NewNode().Public(),
-			Hostinfo: &tailcfg.Hostinfo{
-				Hostname: "host", ServicesHash: "web",
+		node, _, err := l.HandleNodeFromPreAuthKey(
+			tailcfg.RegisterRequest{
+				Auth:    &tailcfg.RegisterResponseAuth{AuthKey: pak.Key},
+				NodeKey: key.NewNode().Public(),
+				Hostinfo: &tailcfg.Hostinfo{
+					Hostname: "host", ServicesHash: "web",
+				},
+				Expiry: time.Now().Add(time.Hour),
 			},
-			Expiry: time.Now().Add(time.Hour),
-		}, machine)
+			machine,
+		)
 		require.NoError(t, err)
 
 		return node

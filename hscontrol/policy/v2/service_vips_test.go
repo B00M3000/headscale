@@ -72,7 +72,11 @@ func filterOf(t *testing.T, pm *PolicyManager, node types.NodeView) []string {
 			}
 
 			out = append(out, fmt.Sprintf(
-				"%s > %s %d-%d", r.SrcIPs[0], d.IP, d.Ports.First, d.Ports.Last,
+				"%s > %s %d-%d",
+				r.SrcIPs[0],
+				d.IP,
+				d.Ports.First,
+				d.Ports.Last,
 			))
 		}
 
@@ -204,8 +208,12 @@ func TestHostedServiceIsNoSource(t *testing.T) {
 			`, {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:2222"]}`,
 		} {
 			t.Run(tt.name+self, func(t *testing.T) {
-				pm, nodes := hostedTailnet(t, tt.hosts+`"grants": [
-					{"src": ["`+tt.src+`"], "dst": ["bob@"], "ip": ["*"]}`+self+`]`, 2)
+				pm, nodes := hostedTailnet(
+					t,
+					tt.hosts+`"grants": [
+					{"src": ["`+tt.src+`"], "dst": ["bob@"], "ip": ["*"]}`+self+`]`,
+					2,
+				)
 
 				assert.Empty(t, pm.BuildPeerMap(nodes.ViewSlice())[2])
 
@@ -293,8 +301,12 @@ func TestFilterFollowsTheHost(t *testing.T) {
 		"",
 		`, {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:2222"]}`,
 	} {
-		pm, nodes := hostedTailnet(t, `"grants": [
-			{"src": ["alice@"], "dst": ["svc:grafana"], "ip": ["tcp:443"]}`+self+`]`, 0)
+		pm, nodes := hostedTailnet(
+			t,
+			`"grants": [
+			{"src": ["alice@"], "dst": ["svc:grafana"], "ip": ["tcp:443"]}`+self+`]`,
+			0,
+		)
 		require.Empty(t, filterOf(t, pm, nodes[1].View()))
 
 		for _, serves := range []bool{true, false, true} {
@@ -326,6 +338,10 @@ func TestHostedServiceIsNoRoute(t *testing.T) {
 		[]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		host.SubnetRoutes(),
 	)
-	assert.Equal(t, append(host.IPs(), grafanaIPs...), host.DestinationIPs())
+	assert.Equal(
+		t,
+		append(host.IPs(), grafanaIPs...),
+		host.DestinationIPs(),
+	)
 	assert.Empty(t, types.NodeView{}.DestinationIPs())
 }
