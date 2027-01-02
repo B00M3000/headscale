@@ -1218,6 +1218,8 @@ func Warnings(c *types.Config) []string {
 		)
 	}
 
+	warnings = append(warnings, plainHTTPWarnings(c)...)
+
 	warnings = append(
 		warnings,
 		dns.ExtraRecordWarnings("dns.extra_records", c.DNSConfig.ExtraRecords)...)

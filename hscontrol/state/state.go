@@ -246,6 +246,9 @@ type State struct {
 	serviceViews serviceViews
 	sendServices atomic.Pointer[func(...change.Change)]
 
+	// serviceCerts is the certificate names that hosts of Services were told.
+	serviceCerts serviceCerts
+
 	// subsystem keeping state
 	// db provides persistent storage and database operations
 	db *hsdb.HSDatabase
@@ -6128,9 +6131,11 @@ func (s *State) UpdatePolicyManagerUsersForTest() error {
 
 // DrainSelfRefreshes returns a [change.SelfUpdate] for every node whose own
 // entry or DNS config changed since the last call: its policy CapMap, from
-// any policy, user or node update, or its NextDNS device metadata. It adds
-// what changed for a node about Services, see [State.drainServiceViews]. Drained
-// where changes are dispatched, so no path has to return the refresh itself.
+// any policy, user or node update, its NextDNS device metadata, or the
+// certificate names of a host of Services, see [State.drainServiceCerts]. It
+// adds what changed for a node about Services, see [State.drainServiceViews].
+// Drained where changes are dispatched, so no path has to return the refresh
+// itself.
 func (s *State) DrainSelfRefreshes() []change.Change {
 	ids := s.polMan.NodesWithChangedCapMap()
 
@@ -6138,6 +6143,8 @@ func (s *State) DrainSelfRefreshes() []change.Change {
 	ids = append(ids, s.selfRefresh...)
 	s.selfRefresh = nil
 	s.selfRefreshMu.Unlock()
+
+	ids = append(ids, s.drainServiceCerts()...)
 
 	slices.Sort(ids)
 	ids = slices.Compact(ids)

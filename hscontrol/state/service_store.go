@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	hsdb "github.com/juanfont/headscale/hscontrol/db"
@@ -223,6 +224,10 @@ type serviceStore struct {
 	// ID; see [serviceStore.serve]. Only the NodeStore's writer uses hosts.
 	lists *serviceLists
 	hosts map[uint64]hostHistory
+
+	// heldLabels are the labels of Services that a node has instead, as
+	// [serviceStore.place] last found them.
+	heldLabels atomic.Pointer[map[string]bool]
 
 	// writeMu makes each write one step, from its checks to memory.
 	writeMu sync.Mutex
@@ -448,6 +453,7 @@ func (l *serviceStore) use(nodes *NodeStore, polMan policy.PolicyManager) {
 
 	l.nodes, l.polMan = nodes, polMan
 	l.cfg.SetServiceLabels(l.reserves)
+	l.cfg.SetHostableServices(l.hostable)
 }
 
 func (l *serviceStore) close() error {

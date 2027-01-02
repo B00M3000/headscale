@@ -75,24 +75,32 @@ func (l *serviceStore) serve(lists *serviceLists) {
 	l.lists = lists
 	l.hosts = make(map[uint64]hostHistory)
 	l.nodes.placeServices = l.place
+
+	// Nobody has answered yet, but who has the name of a Service is known.
+	l.settleHosts()
+}
+
+// mayHost reports whether node may host svc: it is approved for it and as a
+// device, tagged and not expired. Whether it offers svc does not count. The
+// caller holds mu.
+func (l *serviceStore) mayHost(svc *storedService, node types.NodeView) bool {
+	a, decided := svc.approvals[node.ID()]
+
+	return decided && !a.Withdrawn && !node.MachineKey().IsZero() &&
+		a.MachineKey == node.MachineKey() &&
+		node.Approved() && node.IsTagged() && !node.IsExpired()
 }
 
 // mayServe reports whether node offers svc as active, and, second, whether it
-// may serve svc now: it is approved for it and as a device, tagged, not
-// expired, and offers it. Whether it is online does not count: an offline
-// machine keeps its Service. One that is not active drains it: it keeps the
-// connections it has and should get no new ones. The caller holds mu.
+// may serve svc now: it may host it and offers it. Whether it is online does
+// not count: an offline machine keeps its Service. One that is not active
+// drains it: it keeps the connections it has and should get no new ones. The
+// caller holds mu.
 func (l *serviceStore) mayServe(
 	svc *storedService,
 	node *types.Node,
 ) (bool, bool) {
-	a, decided := svc.approvals[node.ID]
-	if !decided || a.Withdrawn || node.MachineKey.IsZero() ||
-		a.MachineKey != node.MachineKey {
-		return false, false
-	}
-
-	if !node.Approved || !node.IsTagged() || node.IsExpired() {
+	if !l.mayHost(svc, node.View()) {
 		return false, false
 	}
 
@@ -155,6 +163,8 @@ func (l *serviceStore) place(
 			held[label] = true
 		}
 	}
+
+	l.heldLabels.Store(&held)
 
 	var served []ServedService
 

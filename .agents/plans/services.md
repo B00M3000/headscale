@@ -4,8 +4,8 @@ Read [README.md](README.md) first for the order, the status and the working rule
 
 Code references are to this repository at `ecb3f7a0b`. Tailscale client references (`ts:`)
 are to `tailscale/tailscale` at `b3c6c8175` (1.107.0). Search for the symbol if a file has
-moved. Everything here was read, not run, except what is marked "S0:" to "S4:". S0 was run in the
-prototype, see "Result of S0" in [README.md](README.md). S1 to S4 are built, with tests.
+moved. Everything here was read, not run, except what is marked "S0:" to "S6:". S0 was run in the
+prototype, see "Result of S0" in [README.md](README.md). S1 to S6 are built, with tests.
 
 ## What a Service is
 
@@ -113,8 +113,8 @@ HTTPS, several hosts, draining, or viewers without access.
 
 ## Steps
 
-Services stay behind a setting that is off by default until S6 is done. While it is off,
-send no c2n requests and answer the API as an empty tailnet. Expect 4,000 to 6,000 lines
+Services stay behind a setting that is off by default. S6 is done and did not change that: the
+owner decides when it is on by default. While it is off, send no c2n requests and answer the API as an empty tailnet. Expect 4,000 to 6,000 lines
 including tests.
 
 ### S0. Throwaway prototype
@@ -427,31 +427,63 @@ What to know for the next steps:
 
 ### S6. Certificates
 
-- `generateDNSConfig` (`hscontrol/mapper/mapper.go`) sends only the machine's own name in
-  `CertDomains`. Append the Services it is approved to host. **Keep its own name first**,
-  because `tsnet` reads entry 0 as its own name.
-- S0: the usual order is `tailscale serve --service=…` first and approval after. The VIP then
-  reached the host at once, but the new `CertDomains` did not, and every visitor got a TLS error
-  (see S4). With DNS sent at approval it worked, without running `serve` again. Test this
-  order.
-- S0: after it publishes a challenge, the 1.107 client waits 30 seconds before it asks for the
-  certificate. Visitors wait, or time out, until it has one. Say so in the documentation.
-- `validateSetDNS` (`hscontrol/noise.go`) accepts only the machine's own name. Accept a
-  Service's name only while the machine is tagged, not expired, approved as a device
-  (`Approved()`) **and approved to host that Service**. Apply the other checks of
-  `CertDomain` to the Service's name as well: lower case, length and `Isolates`. Use one
-  shared function for this check, the certificate names and the `https` capability. **This is
-  the main security boundary of the whole feature.** Keep the match exact.
-- A machine whose own name cannot get a certificate has no `https` capability, so it cannot
-  host an HTTPS Service either. Decide what to do about that, and test it.
-- `maxChallengesPerNode` is 4 (`hscontrol/dns/challenge.go`). Raise it only by the number of
-  approved Services, because the limit also stops a machine from gaining slots by renaming.
-  Test a host with six HTTPS Services.
-- On a public hostname `server_url` should be HTTPS. After a recent connection the client
-  switches to port 443 (`forceNoise443` in `ts:control/controlhttp/client.go`), and an
-  upstream contributor reports that an HTTP-only server cannot get certificates. Private and
-  loopback addresses are exempt, so tests over plain HTTP work. Warn about it; do not refuse
-  to start.
+Done. Which names a machine may have is in `hscontrol/types/service_certs.go`, and who is told
+when is in `hscontrol/state/service_certs.go`. What an admin has to know is under "HTTPS" in
+`docs/ref/services.md`.
+
+How it works:
+
+- `NodeView.CertDomains` is the one answer to "which names may this machine get a certificate
+  for": its own, then each Service it may host. The names in the DNS config, the `https`
+  capability and `validateSetDNS` all read it, and it is computed again for each use. **This is
+  the main security boundary of the whole feature.** A new place that needs the answer has to
+  call it too.
+- `mayHost` is the part of `mayServe` without the offer: approved for the Service, tagged, not
+  expired, approved as a device. So the host has the name before its first visitor comes, and
+  `mayServe` still decides who serves.
+- A Service whose name a machine or an extra DNS record has gives nobody a certificate. The
+  writer of the `NodeStore` keeps the names that machines hold in `serviceStore.heldLabels`.
+- `State.drainServiceCerts` compares the names of each approved machine with those it was last
+  told, and sends the machine its own entry and its DNS config again when they differ. As in S4,
+  no write has to know whom it concerns.
+- A machine has 4 pending challenges, and one more for each Service in `CertDomains`
+  (`dns.Owner`). Losing a Service lowers the limit at once.
+- `plainHTTPWarnings` (`hscontrol/config/services.go`) warns about a plain HTTP `server_url` on a
+  public hostname.
+
+What was decided:
+
+- S6: a machine whose own name cannot have a certificate gets **none for a Service either**.
+  `tsnet` takes the first name for its own, so the name of a Service there would be wrong.
+  Renaming the machine fixes it, and the log says so. The API does not say it yet. If S8 wants
+  to show it, add an obstacle in `hscontrol/state/service_status.go`.
+- S6: an expired machine is still sent its own name, as before this step, while every challenge
+  of it is refused. The names of Services are gone at once.
+- S6: a challenge that is published stays when the approval is withdrawn, for up to 10 minutes
+  and the propagation timeout. The machine can finish the order it began. Let's Encrypt also
+  remembers a proof for up to 30 days for the same account, and asks for no challenge in that
+  time. Headscale can change neither, and `docs/ref/services.md` says so.
+
+What to know for the next steps:
+
+- S6: for S7, a standby host has the name as soon as it is approved, but the client orders a
+  certificate only when somebody connects. So the first visitor after a failover waits about 30
+  seconds, unless `tailscale cert` ran on that host before. The certificates of all hosts count
+  towards the 5 for one name in 7 days.
+- S6: two hosts may have a challenge for the same name at once, and both values are in the DNS.
+  `Challenges.hold` (`hscontrol/dns/challenge.go`) holds a new value back until no resolver of the
+  CA can have the name cached without it. Only a lookup from before the new value was served
+  matters, so the holds of several hosts do not add up, and none is longer than 65 seconds. A
+  value whose client was cut off counts for as long as it is in the DNS: when that client tries
+  again, it finds the value there and asks the CA without asking Headscale. Clients before 1.107 do not wait the 30 seconds, so one could meet what the CA cached
+  at the end of a newer client's wait. The hold covers that, for values of another machine only.
+- S6: acme-dns keeps two values for a name, so of three hosts that order within 10 minutes the
+  third is refused. For S7, its standby hosts should not all order at once there.
+- S6: the key of a tagged machine does not expire by itself. In tests, use `State.ExpireNodeAt`,
+  as `headscale nodes expire` does. `SetNodeExpiry` changes nothing for it.
+- S6: the tests with real certificates are in `hscontrol/servertest/services_https_test.go`. They
+  set `TS_DEBUG_ACME_DIRECTORY_URL` for the whole process, so they cannot run in parallel.
+- S6: Funnel on a Service was not tested. The client refuses it in its source.
 
 ### S7. Failover and draining
 
@@ -482,9 +514,10 @@ Create, approve and drain, with a diagram: who may connect, the Service, its hos
 - Access to a Service does not open the rest of its host, and hosting one gives the host no
   new access.
 
-S4: the second and the last exist, and the third for the traffic. See
+All of them exist. S4: the second, the last, and the third for the traffic are in
 `hscontrol/servertest/services_access_test.go`, `services_real_test.go` beside it, and
-`hscontrol/policy/v2/service_vips_test.go`.
+`hscontrol/policy/v2/service_vips_test.go`. S6: the first, and the third for certificates, are in
+`services_certs_test.go` beside them.
 
 ## Limits to document
 
