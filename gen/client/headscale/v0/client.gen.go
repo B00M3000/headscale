@@ -609,6 +609,36 @@ func (e ServiceHostOffer) Valid() bool {
 	}
 }
 
+// Defines values for ServiceHostState.
+const (
+	ServiceHostStateDraining     ServiceHostState = "draining"
+	ServiceHostStateNotAnswering ServiceHostState = "notAnswering"
+	ServiceHostStateNotReady     ServiceHostState = "notReady"
+	ServiceHostStateOffline      ServiceHostState = "offline"
+	ServiceHostStateServing      ServiceHostState = "serving"
+	ServiceHostStateStandby      ServiceHostState = "standby"
+)
+
+// Valid indicates whether the value is a known member of the ServiceHostState enum.
+func (e ServiceHostState) Valid() bool {
+	switch e {
+	case ServiceHostStateDraining:
+		return true
+	case ServiceHostStateNotAnswering:
+		return true
+	case ServiceHostStateNotReady:
+		return true
+	case ServiceHostStateOffline:
+		return true
+	case ServiceHostStateServing:
+		return true
+	case ServiceHostStateStandby:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ServiceNameHolderKind.
 const (
 	ServiceNameHolderKindDnsRecord ServiceNameHolderKind = "dnsRecord"
@@ -1379,6 +1409,9 @@ type Service struct {
 
 	// Ports TCP ports, such as tcp:443 or tcp:8000-8010, and do-not-validate when a client sent it. What a host listens on is in its own ports.
 	Ports []string `json:"ports"`
+
+	// ServedBy The node that new visitors of the Service go to, or null when no node serves it now.
+	ServedBy nullable.Nullable[ServiceServer] `json:"servedBy"`
 }
 
 // ServiceHost defines model for ServiceHost.
@@ -1386,7 +1419,7 @@ type ServiceHost struct {
 	// Approval Who let the node host the Service: nobody, autoApprovers.services of the policy, or an admin.
 	Approval ServiceHostApproval `json:"approval"`
 
-	// ConnectedToControl As on the node. A node that is not connected keeps the Service it serves.
+	// ConnectedToControl As on the node.
 	ConnectedToControl bool `json:"connectedToControl"`
 
 	// Id The ID of the node.
@@ -1404,8 +1437,14 @@ type ServiceHost struct {
 	// Ports What the node says it listens on for the Service, such as tcp:443.
 	Ports []string `json:"ports"`
 
-	// Serving The node has the addresses of the Service now. One node at a time serves a Service.
+	// Serving state is serving. One node at a time serves a Service.
 	Serving bool `json:"serving"`
+
+	// State What the node is to the Service now. serving: new visitors go to it, and it answers. standby: it can take over. draining: another node serves, and this one keeps its visitors. notAnswering: it is connected and did not answer the last check, which is for nodes that share a Service. offline: it is not connected. notReady: see approval, offer and obstacles. When no node serves, the last one that did keeps the addresses, and connections to them time out. A client must accept a value it does not know.
+	State ServiceHostState `json:"state"`
+
+	// Visitors While state is draining, how many nodes still go to this one, also with new connections: those that had the Service when the drain began. One leaves when it disconnects from Headscale for more than 15 seconds. 0 in any other state.
+	Visitors int64 `json:"visitors"`
 
 	// Withdrawn An admin withdrew it. The policy does not approve it again until it stops offering the Service and offers it anew.
 	Withdrawn bool `json:"withdrawn"`
@@ -1419,6 +1458,9 @@ type ServiceHostApproval string
 
 // ServiceHostOffer What the node last said of the Service: active; draining, which keeps its connections and wants no new ones; none; unknown, when it has not answered since the server started.
 type ServiceHostOffer string
+
+// ServiceHostState What the node is to the Service now. serving: new visitors go to it, and it answers. standby: it can take over. draining: another node serves, and this one keeps its visitors. notAnswering: it is connected and did not answer the last check, which is for nodes that share a Service. offline: it is not connected. notReady: see approval, offer and obstacles. When no node serves, the last one that did keeps the addresses, and connections to them time out. A client must accept a value it does not know.
+type ServiceHostState string
 
 // ServiceList defines model for ServiceList.
 type ServiceList struct {
@@ -1439,6 +1481,15 @@ type ServiceNameHolder struct {
 
 // ServiceNameHolderKind A client must accept a value it does not know.
 type ServiceNameHolderKind string
+
+// ServiceServer defines model for ServiceServer.
+type ServiceServer struct {
+	// Id The ID of the node.
+	Id string `json:"id"`
+
+	// Name The name of the node.
+	Name string `json:"name"`
+}
 
 // SetNodeApprovalBody defines model for SetNodeApprovalBody.
 type SetNodeApprovalBody struct {
@@ -1675,6 +1726,7 @@ var responseOptions = jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(
 	nullableResponse[UserReference](),
 	nullableResponse[ProblemObject](),
 	nullableResponse[ServiceNameHolder](),
+	nullableResponse[ServiceServer](),
 ))
 
 // pageOptions are responseOptions that take any value for a *string: in
@@ -1702,6 +1754,7 @@ var pageOptions = jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(
 	nullableResponse[UserReference](),
 	nullableResponse[ProblemObject](),
 	nullableResponse[ServiceNameHolder](),
+	nullableResponse[ServiceServer](),
 ))
 
 // anyNumber reads a number in a place the document leaves open (an any)

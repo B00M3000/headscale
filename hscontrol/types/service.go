@@ -37,6 +37,10 @@ type Service struct {
 	Comment     string
 	Annotations map[string]string `gorm:"serializer:json"`
 
+	// LastHostID is the machine that served the Service when that last
+	// changed, 0 for none. It is read at the start only, and is no approval.
+	LastHostID NodeID
+
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }

@@ -46,6 +46,26 @@ const (
 	ServiceHostNotApproved ServiceObstacle = "deviceNotApproved"
 )
 
+// ServiceHostState is what a machine is to a Service now.
+type ServiceHostState string
+
+const (
+	// ServiceHostServing is the one machine that new visitors go to. It is
+	// connected, and answered when it was last asked.
+	ServiceHostServing ServiceHostState = "serving"
+	// ServiceHostStandby can take over.
+	ServiceHostStandby ServiceHostState = "standby"
+	// ServiceHostDraining wants no new connections, and another machine
+	// serves. It keeps its Visitors.
+	ServiceHostDraining ServiceHostState = "draining"
+	// ServiceHostNotAnswering is connected and did not answer when asked.
+	ServiceHostNotAnswering ServiceHostState = "notAnswering"
+	ServiceHostOffline      ServiceHostState = "offline"
+	// ServiceHostNotReady is not approved, does not offer the Service, or has
+	// an obstacle.
+	ServiceHostNotReady ServiceHostState = "notReady"
+)
+
 // ServiceStatus is a Service with its machines. One that machines offer and
 // nobody defined has only its name and Hosts.
 type ServiceStatus struct {
@@ -77,9 +97,15 @@ type ServiceHost struct {
 
 	Obstacles []ServiceObstacle
 
-	// Serving is set for the one machine that has the addresses now.
-	Serving bool
+	State ServiceHostState
+	// Visitors are the nodes that still go to a machine which drains the
+	// Service, because they had it when that began.
+	Visitors []types.NodeID
 }
+
+// Serving reports whether new visitors go to the machine and it is there for
+// them.
+func (h ServiceHost) Serving() bool { return h.State == ServiceHostServing }
 
 // serviceOffer is one machine's offer of one Service.
 type serviceOffer struct {
@@ -98,6 +124,34 @@ func (s *State) ServicesStatus() ([]ServiceStatus, []ServiceStatus) {
 		return nil, nil
 	}
 
+	defined, undefined := l.statuses()
+	for i := range defined {
+		s.onlyVisitors(&defined[i])
+	}
+
+	return defined, undefined
+}
+
+// onlyVisitors takes those nodes out of the Visitors of svc that have no access
+// to it. The caller does not hold mu, which the policy may wait for.
+func (s *State) onlyVisitors(svc *ServiceStatus) {
+	for i := range svc.Hosts {
+		host := &svc.Hosts[i]
+		host.Visitors = slices.DeleteFunc(host.Visitors, func(id types.NodeID) bool {
+			node, ok := s.nodeStore.GetNode(id)
+
+			return !ok || !slices.ContainsFunc(
+				s.ServicesFor(node),
+				func(v ServedService) bool {
+					return v.Name == svc.Name && v.Host == host.Node.ID()
+				},
+			)
+		})
+	}
+}
+
+// statuses is [State.ServicesStatus] with every Visitor there may be.
+func (l *serviceStore) statuses() ([]ServiceStatus, []ServiceStatus) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
@@ -135,11 +189,20 @@ func (s *State) ServicesStatus() ([]ServiceStatus, []ServiceStatus) {
 // ServiceStatus returns the Service called name, in any case, and false if
 // nobody defined it.
 func (s *State) ServiceStatus(name tailcfg.ServiceName) (ServiceStatus, bool) {
-	l := s.serviceStore
-	if l == nil {
+	if s.serviceStore == nil {
 		return ServiceStatus{}, false
 	}
 
+	svc, ok := s.serviceStore.statusOf(name)
+	if ok {
+		s.onlyVisitors(&svc)
+	}
+
+	return svc, ok
+}
+
+// statusOf is [State.ServiceStatus] with every Visitor there may be.
+func (l *serviceStore) statusOf(name tailcfg.ServiceName) (ServiceStatus, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
@@ -213,19 +276,67 @@ func (l *serviceStore) status(
 
 	// Who serves it is of snap. A write that is not in there yet counts
 	// already: nothing serves without an approval or its name.
-	at, served := slices.BinarySearchFunc(snap.services, svc.Name, serviceAt)
-	served = served && !out.NameHolder.Valid() && !out.NameIsRecord &&
-		slices.Equal(snap.services[at].Addrs, svc.IPs())
+	var served ServedService
+
+	at, ok := slices.BinarySearchFunc(snap.services, svc.Name, serviceAt)
+	if ok && !out.NameHolder.Valid() && !out.NameIsRecord &&
+		slices.Equal(snap.services[at].Addrs, svc.IPs()) {
+		served = snap.services[at]
+	}
 
 	for id, host := range hosts {
-		host.Serving = served && snap.services[at].Host == id &&
-			host.Approval != ServiceNotApproved
+		node := snap.nodesByID[id]
+		host.State = l.stateOf(svc, host, &node, served.Host == id)
+
+		if host.State == ServiceHostDraining {
+			for visitor, to := range served.kept {
+				if to == id && visitor != id {
+					host.Visitors = append(host.Visitors, visitor)
+				}
+			}
+
+			slices.Sort(host.Visitors)
+		}
+
 		out.Hosts = append(out.Hosts, host)
 	}
 
 	sortHosts(out.Hosts)
 
 	return out
+}
+
+// stateOf is what host, which is node, is to svc, and chosen whether new
+// visitors go there. The caller holds mu.
+func (l *serviceStore) stateOf(
+	svc *storedService,
+	host ServiceHost,
+	node *types.Node,
+	chosen bool,
+) ServiceHostState {
+	offers := host.Offer == ServiceOfferActive || host.Offer == ServiceOfferDraining ||
+		host.Offer == ServiceOfferUnknown && l.restored[svc.ID] == node.ID
+
+	if host.Approval == ServiceNotApproved || len(host.Obstacles) > 0 || !offers {
+		return ServiceHostNotReady
+	}
+
+	switch l.standing(node) {
+	case standingOffline:
+		return ServiceHostOffline
+	case standingSilent:
+		return ServiceHostNotAnswering
+	case standingAnswers:
+	}
+
+	switch {
+	case chosen:
+		return ServiceHostServing
+	case host.Offer == ServiceOfferDraining:
+		return ServiceHostDraining
+	default:
+		return ServiceHostStandby
+	}
 }
 
 func sortHosts(hosts []ServiceHost) {
@@ -240,6 +351,7 @@ func newServiceHost(node types.NodeView, svc *tailcfg.VIPService) ServiceHost {
 		Node:     node,
 		Approval: ServiceNotApproved,
 		Offer:    ServiceOfferNone,
+		State:    ServiceHostNotReady,
 	}
 
 	if svc != nil {

@@ -29,7 +29,10 @@ func (l *serviceLab) seen() []string {
 
 	serving := l.servedBy("svc:web")
 	for _, h := range one.Hosts {
-		require.Equal(l.t, serving == h.Node.ID(), h.Serving, "serving")
+		if h.Serving() {
+			require.Equal(l.t, serving, h.Node.ID())
+			require.True(l.t, h.Node.Online())
+		}
 	}
 
 	return describeHosts(one)
@@ -48,7 +51,7 @@ func describeHosts(svc ServiceStatus) []string {
 			line = append(line, string(o))
 		}
 
-		if h.Serving {
+		if h.Serving() {
 			line = append(line, "serving")
 		}
 
@@ -67,6 +70,7 @@ func TestServicesStatus(t *testing.T) {
 	a := l.joinTagged("a", "tag:web")
 	b := l.joinTagged("b", "tag:other")
 	c := l.join("c")
+	l.connect(a, b, c)
 
 	l.offer(a, "web")
 	l.offer(b, "Web", "db")
@@ -115,7 +119,15 @@ func TestServicesStatus(t *testing.T) {
 	)
 
 	l.offer(a, "-web")
-	assert.Equal(t, "a: approved:auto draining serving", l.seen()[0])
+	assert.Equal(
+		t,
+		[]string{
+			"a: approved:auto draining",
+			"b: approved:manual active serving",
+			"c: approved:manual active untagged",
+		},
+		l.seen(),
+	)
 
 	require.NoError(t, l.WithdrawServiceHost("svc:web", a.ID()))
 	assert.Equal(
@@ -181,6 +193,7 @@ func TestServiceStatusObstacles(t *testing.T) {
 					require.NoError(t, err)
 				}
 
+				l.connect(node)
 				l.offer(node, "web")
 				require.NoError(t, l.ApproveServiceHost("svc:web", node.ID()))
 
@@ -200,11 +213,11 @@ func TestServiceStatusObstacles(t *testing.T) {
 				assert.Equal(
 					t,
 					tagged && !expired && approved,
-					svc.Hosts[0].Serving,
+					svc.Hosts[0].Serving(),
 				)
 				assert.Equal(
 					t,
-					svc.Hosts[0].Serving,
+					svc.Hosts[0].Serving(),
 					len(svc.Hosts[0].Obstacles) == 0,
 					"%v",
 					svc.Hosts[0].Obstacles,
@@ -218,6 +231,7 @@ func TestServiceStatusObstacles(t *testing.T) {
 func TestServiceStatusName(t *testing.T) {
 	l, nodes := newHostLab(t, "a")
 	l.restart(func(cfg *types.Config) { cfg.StartDNS(nil) })
+	l.connect(nodes[0])
 	l.answer(nodes[0], "web")
 	require.Equal(t, []string{"a: approved:auto active serving"}, l.seen())
 

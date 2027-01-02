@@ -29,6 +29,7 @@ type Service struct {
 	Ports       []string           `doc:"TCP ports, such as tcp:443 or tcp:8000-8010, and do-not-validate when a client sent it. What a host listens on is in its own ports."                json:"ports"       nullable:"false"`
 	DNSName     string             `doc:"The name without svc: and the base domain, without a trailing dot; \"\" when no base domain is set. It leads to the nameHolder while there is one." json:"dnsName"`
 	NameHolder  *ServiceNameHolder `doc:"What has the DNS name instead of the Service, or null. Nothing serves the Service until the holder gives the name up."                              json:"nameHolder"`
+	ServedBy    *ServiceServer     `doc:"The node that new visitors of the Service go to, or null when no node serves it now." json:"servedBy"`
 	Hosts       []ServiceHost      `doc:"The nodes that are approved for the Service, those that offer it, and those whose approval an admin withdrew while they offered it, in ID order."   json:"hosts"       nullable:"false"`
 	Created     *time.Time         `doc:"null when defined is false."                                                                                                                        json:"created"`
 }
@@ -41,17 +42,26 @@ type ServiceNameHolder struct {
 	Name string   `json:"name"`
 }
 
+// ServiceServer is the node that serves a Service.
+type ServiceServer struct {
+	_    struct{} `nullable:"true"`
+	ID   string   `doc:"The ID of the node."   json:"id"`
+	Name string   `doc:"The name of the node." json:"name"`
+}
+
 // ServiceHost is a node that hosts a Service, or could.
 type ServiceHost struct {
 	ID                 string   `doc:"The ID of the node."                                                                                                                                                            json:"id"`
 	Name               string   `doc:"The name of the node."                                                                                                                                                          json:"name"`
 	Approval           string   `doc:"Who let the node host the Service: nobody, autoApprovers.services of the policy, or an admin."                                                                                  enum:"not-approved,approved:auto,approved:manual" json:"approval"`
 	Withdrawn          bool     `doc:"An admin withdrew it. The policy does not approve it again until it stops offering the Service and offers it anew."                                                             json:"withdrawn"`
-	ConnectedToControl bool     `doc:"As on the node. A node that is not connected keeps the Service it serves."                                                                                                      json:"connectedToControl"`
+	ConnectedToControl bool     `doc:"As on the node." json:"connectedToControl"`
 	Offer              string   `doc:"What the node last said of the Service: active; draining, which keeps its connections and wants no new ones; none; unknown, when it has not answered since the server started." enum:"active,draining,none,unknown"               json:"offer"`
 	Ports              []string `doc:"What the node says it listens on for the Service, such as tcp:443."                                                                                                             json:"ports"                                      nullable:"false"`
 	Obstacles          []string `doc:"Why the node cannot serve, approved or not; [] when nothing on the node keeps it from it: untagged, as only a node with a tag may host a Service; expired; deviceNotApproved."  enum:"untagged,expired,deviceNotApproved"         json:"obstacles" nullable:"false"`
-	Serving            bool     `doc:"The node has the addresses of the Service now. One node at a time serves a Service."                                                                                            json:"serving"`
+	Serving            bool     `doc:"state is serving. One node at a time serves a Service." json:"serving"`
+	State              string   `doc:"What the node is to the Service now. serving: new visitors go to it, and it answers. standby: it can take over. draining: another node serves, and this one keeps its visitors. notAnswering: it is connected and did not answer the last check, which is for nodes that share a Service. offline: it is not connected. notReady: see approval, offer and obstacles. When no node serves, the last one that did keeps the addresses, and connections to them time out. A client must accept a value it does not know." enum:"serving,standby,draining,notAnswering,offline,notReady" json:"state"`
+	Visitors           int      `doc:"While state is draining, how many nodes still go to this one, also with new connections: those that had the Service when the drain began. One leaves when it disconnects from Headscale for more than 15 seconds. 0 in any other state." json:"visitors"`
 }
 
 // ServiceList is a page of Services.
@@ -447,6 +457,13 @@ func (b Backend) service(svc state.ServiceStatus, defined bool) Service {
 
 	for i, h := range svc.Hosts {
 		out.Hosts[i] = serviceHost(h)
+
+		if h.Serving() {
+			out.ServedBy = &ServiceServer{
+				ID:   h.Node.StringID(),
+				Name: h.Node.GivenName(),
+			}
+		}
 	}
 
 	if !defined {
@@ -488,7 +505,9 @@ func serviceHost(h state.ServiceHost) ServiceHost {
 		Offer:              string(h.Offer),
 		Ports:              types.PortTexts(h.Ports),
 		Obstacles:          make([]string, len(h.Obstacles)),
-		Serving:            h.Serving,
+		Serving:            h.Serving(),
+		State:              string(h.State),
+		Visitors:           len(h.Visitors),
 	}
 
 	for i, o := range h.Obstacles {

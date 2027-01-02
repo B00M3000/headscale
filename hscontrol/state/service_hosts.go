@@ -16,40 +16,78 @@ import (
 
 // Which machine serves each Service is decided in the NodeStore's writer, as
 // the last step of every batch, and published with the nodes in one snapshot.
-// So no reader ever sees two machines with the addresses of one Service, and
-// a machine loses them in the same snapshot that takes away its tag, approval
-// or expiry.
+// So no reader ever sees two machines that take the visitors of one Service,
+// and a machine loses them in the same snapshot that takes away its tag,
+// approval or expiry. How one is chosen is in service_failover.go.
 
-// ServedService is a Service that a machine serves now. It is shared between
+// ServedService is a Service that a machine has. It is shared between
 // snapshots; do not change it.
 type ServedService struct {
 	Name  tailcfg.ServiceName
 	Addrs []netip.Addr
 	Ports []tailcfg.ProtoPortRange
 
-	// Host is the one machine that has the addresses.
+	// Host is the machine the addresses lead to. In a snapshot that is where
+	// everybody goes who is not in kept, and in what [State.ServicesFor]
+	// returns, where that one node goes.
 	Host types.NodeID
 
 	// FormerHosts had the addresses before Host. A node may still hold an
 	// entry of one with them, so it must get that entry again, or lose it,
 	// no later than it gets the entry of Host.
 	FormerHosts []types.NodeID
+
+	// holders are Host and every machine that drains the Service and still
+	// has visitors, in order. Each accepts traffic for the addresses.
+	holders []types.NodeID
+
+	// kept is where the nodes go that had the Service when its host began to
+	// drain it, see [hostHistory.kept].
+	kept map[types.NodeID]types.NodeID
 }
 
 func (v ServedService) equal(o ServedService) bool {
-	return v.sameView(o) && slices.Equal(v.FormerHosts, o.FormerHosts)
+	return v.sameView(o) && slices.Equal(v.FormerHosts, o.FormerHosts) &&
+		maps.Equal(v.kept, o.kept)
 }
 
 // sameView reports whether a node that is sent v needs nothing new for o.
 func (v ServedService) sameView(o ServedService) bool {
 	return v.Name == o.Name && v.Host == o.Host &&
+		slices.Equal(v.holders, o.holders) &&
 		slices.Equal(v.Addrs, o.Addrs) && slices.Equal(v.Ports, o.Ports)
+}
+
+// seenBy is v as the node id has it, which goes to one machine only.
+func (v ServedService) seenBy(id types.NodeID) ServedService {
+	host, ok := v.kept[id]
+	v.kept = nil
+
+	if !ok {
+		return v
+	}
+
+	// The node may hold an entry of any other holder too, from before.
+	former := slices.Concat(v.FormerHosts, v.holders)
+	slices.Sort(former)
+	former = slices.DeleteFunc(
+		slices.Compact(former),
+		func(f types.NodeID) bool { return f == host },
+	)
+
+	v.Host, v.FormerHosts = host, former
+
+	return v
 }
 
 // hostHistory is who serves a Service, 0 for nobody, and who did before.
 type hostHistory struct {
 	current types.NodeID
 	former  []types.NodeID
+
+	// kept has the nodes that go to a machine that drains the Service, by
+	// their ID, and that machine itself. It is shared; do not change it.
+	kept map[types.NodeID]types.NodeID
 }
 
 func (h hostHistory) moveTo(id types.NodeID) hostHistory {
@@ -61,7 +99,7 @@ func (h hostHistory) moveTo(id types.NodeID) hostHistory {
 		former = append(former, h.current)
 	}
 
-	return hostHistory{current: id, former: former}
+	return hostHistory{current: id, former: former, kept: h.kept}
 }
 
 // serve makes every snapshot from now on name the machine that serves each
@@ -73,10 +111,11 @@ func (l *serviceStore) serve(lists *serviceLists) {
 	}
 
 	l.lists = lists
-	l.hosts = make(map[uint64]hostHistory)
+	l.hosts = l.lastHosts()
 	l.nodes.placeServices = l.place
 
-	// Nobody has answered yet, but who has the name of a Service is known.
+	// Nobody has answered yet, but who has the name of a Service is known,
+	// and who served it last.
 	l.settleHosts()
 }
 
@@ -93,9 +132,9 @@ func (l *serviceStore) mayHost(svc *storedService, node types.NodeView) bool {
 
 // mayServe reports whether node offers svc as active, and, second, whether it
 // may serve svc now: it may host it and offers it. Whether it is online does
-// not count: an offline machine keeps its Service. One that is not active
-// drains it: it keeps the connections it has and should get no new ones. The
-// caller holds mu.
+// not count, see [serviceStore.standing]. One that is not active drains it: it
+// keeps the connections it has and should get no new ones. The caller holds
+// mu.
 func (l *serviceStore) mayServe(
 	svc *storedService,
 	node *types.Node,
@@ -104,44 +143,12 @@ func (l *serviceStore) mayServe(
 		return false, false
 	}
 
-	return l.lists.offers(node, svc.Name)
-}
-
-// pick returns the one machine that serves svc, or 0. The machine that serves
-// it keeps it while it may, also while it drains; then comes one that does not
-// drain, and then the lowest ID. The caller holds mu.
-func (l *serviceStore) pick(
-	svc *storedService,
-	nodes map[types.NodeID]types.Node,
-) types.NodeID {
-	current := l.hosts[svc.ID].current
-
-	var (
-		best       types.NodeID
-		bestActive bool
-	)
-
-	for id := range svc.approvals {
-		node, exists := nodes[id]
-		if !exists {
-			continue
-		}
-
-		active, ok := l.mayServe(svc, &node)
-		if !ok {
-			continue
-		}
-
-		if id == current {
-			return id
-		}
-
-		if best == 0 || active && !bestActive || active == bestActive && id < best {
-			best, bestActive = id, active
-		}
+	// The last host before a restart has not said yet that anything changed.
+	if l.restored[svc.ID] == node.ID && l.lists.unheard(node) {
+		return true, true
 	}
 
-	return best
+	return l.lists.offers(node, svc.Name)
 }
 
 // place decides who serves each Service and gives nodes their addresses. It
@@ -188,23 +195,31 @@ func (l *serviceStore) place(
 				Uint64(zf.NodeID, host.Uint64()).
 				Msg("the node that serves a service changed; 0 is none")
 
-			history = history.moveTo(host)
+			l.saveHost(svc.ID, host)
 		}
 
+		history = l.follow(svc, history, host, nodes)
 		hosts[svc.ID] = history
 
 		if host == 0 {
 			continue
 		}
 
-		vips[host] = append(vips[host], addrs...)
-		served = append(served, ServedService{
+		one := ServedService{
 			Name:        svc.Name,
 			Addrs:       addrs,
 			Ports:       svc.Ports,
 			Host:        host,
 			FormerHosts: history.former,
-		})
+			holders:     history.holders(),
+			kept:        history.kept,
+		}
+
+		for _, id := range one.holders {
+			vips[id] = append(vips[id], addrs...)
+		}
+
+		served = append(served, one)
 	}
 
 	l.hosts = hosts
@@ -236,11 +251,11 @@ func (s *NodeStore) placeServicesIn(
 	}
 
 	served := s.placeServices(prev.services, nodes)
-	sameHost := func(a, b ServedService) bool {
-		return a.Host == b.Host && slices.Equal(a.Addrs, b.Addrs)
+	sameHolders := func(a, b ServedService) bool {
+		return slices.Equal(a.holders, b.holders) && slices.Equal(a.Addrs, b.Addrs)
 	}
 
-	return served, !slices.EqualFunc(prev.services, served, sameHost)
+	return served, !slices.EqualFunc(prev.services, served, sameHolders)
 }
 
 // sameServices reports whether a and b are one list: [serviceStore.place]
@@ -325,6 +340,21 @@ func (l *serviceLists) offers(
 	}
 
 	return false, false
+}
+
+// unheard reports whether node offers Services by its stored report, and has
+// said nothing of them since the start.
+func (l *serviceLists) unheard(node *types.Node) bool {
+	if l == nil || node.Hostinfo == nil || node.Hostinfo.ServicesHash == "" {
+		return false
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	_, answered := l.lists[node.ID]
+
+	return !answered && !l.heard.Contains(node.ID)
 }
 
 // serviceAt orders Services by name, as snapshots list them.

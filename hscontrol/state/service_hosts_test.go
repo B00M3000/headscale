@@ -39,34 +39,40 @@ func (l *serviceLab) servedBy(name tailcfg.ServiceName) types.NodeID {
 }
 
 // oneHostEach checks that exactly the hosts of snap have the addresses of its
-// Services, each address once.
+// Services, each address for one Service, and that each node is led to one of
+// them.
 func oneHostEach(snap *Snapshot) error {
-	want := map[netip.Addr]types.NodeID{}
+	want := map[netip.Addr][]types.NodeID{}
 
 	for _, svc := range snap.services {
+		if !slices.Contains(svc.holders, svc.Host) {
+			return fmt.Errorf("%d is no holder of %s", svc.Host, svc.Name) //nolint:err113
+		}
+
+		for id, to := range svc.kept {
+			if id == svc.Host || to == svc.Host || !slices.Contains(svc.holders, to) {
+				return fmt.Errorf("%d is kept on %d", id, to) //nolint:err113
+			}
+		}
+
 		for _, ip := range svc.Addrs {
 			if _, twice := want[ip]; twice {
 				return fmt.Errorf("two Services have %s", ip) //nolint:err113
 			}
 
-			want[ip] = svc.Host
+			want[ip] = svc.holders
 		}
 	}
 
-	got := map[netip.Addr]types.NodeID{}
+	got := map[netip.Addr][]types.NodeID{}
 
-	for id, node := range snap.nodesByID {
-		for _, ip := range node.HostedVIPs {
-			if other, twice := got[ip]; twice {
-				//nolint:err113
-				return fmt.Errorf("nodes %d and %d have %s", other, id, ip)
-			}
-
-			got[ip] = id
+	for _, id := range slices.Sorted(maps.Keys(snap.nodesByID)) {
+		for _, ip := range snap.nodesByID[id].HostedVIPs {
+			got[ip] = append(got[ip], id)
 		}
 	}
 
-	if !maps.Equal(want, got) {
+	if !maps.EqualFunc(want, got, slices.Equal) {
 		return fmt.Errorf("served %v, on nodes %v", want, got) //nolint:err113
 	}
 
@@ -240,10 +246,6 @@ func TestServiceHostKeeps(t *testing.T) {
 
 	l.offer(third)
 	require.Equal(t, second.ID(), l.servedBy("svc:web"), "a draining one before none")
-
-	// A restart forgets what was offered, so nobody serves until they answer.
-	l.restart()
-	require.Zero(t, l.servedBy("svc:web"))
 }
 
 // TestServiceWithoutItsNameOrAddress is not served, and is again afterwards.

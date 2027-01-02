@@ -2,6 +2,7 @@ package cli
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,7 +49,13 @@ var serviceColumns = table.Columns[clientv0.Service]{
 		Field:   "hosts",
 		Default: true,
 		List:    table.Cut,
-		Help:    "Nodes that offer it or are approved for it; services get says which serves",
+		Help:    "Nodes that offer it or are approved for it; services get says what each does",
+	},
+	{
+		Name:    "served-by",
+		Field:   "servedBy.name",
+		Default: true,
+		Help:    "Node that new visitors go to; none when no host is there",
 	},
 	{
 		Name:  "dns-name",
@@ -85,7 +92,7 @@ var hostColumns = table.Columns[clientv0.ServiceHost]{
 	{Name: "name", Field: "name"},
 	{Name: "approval", Field: "approval"},
 	{Name: "offer", Field: "offer"},
-	{Name: "serving", Field: "serving"},
+	{Name: "state", Field: "state"},
 	{Name: "online", Field: "connectedToControl"},
 	{Name: "ports", Field: "ports"},
 }
@@ -109,8 +116,9 @@ var servicesList = command.NewList(command.ListSpec[servicesListIn, clientv0.Ser
 	Long: `List every Tailscale Service an admin created.
 
 HOSTS are the nodes that offer the Service, approved or not, and those
-approved for it. HOSTS is truncated to fit your terminal. For all hosts of a
-Service, and what each of them lacks:
+approved for it. HOSTS is truncated to fit your terminal. SERVED BY is the one
+that new visitors go to. For all hosts of a Service, and what each of them
+does or lacks:
 
   headscale services get grafana
 
@@ -150,8 +158,18 @@ var servicesGet = command.New(command.Spec[serviceIn, clientv0.Service]{
 A host is a node that offers the Service or is approved for it. APPROVAL is
 approved:manual by an admin, approved:auto by autoApprovers.services of the
 policy, or not-approved. OFFER is active, draining (it keeps its connections
-and wants no new ones), none, or unknown until the node answers. One node at
-a time serves. Below the hosts stands what each that does not serve lacks.
+and wants no new ones), none, or unknown until the node answers.
+
+STATE is what the node is to the Service now:
+
+  serving       new visitors go to it; one node at a time serves
+  standby       it takes over when the one that serves goes away or drains
+  draining      another node serves, and this one keeps its visitors
+  notAnswering  it is connected and did not answer the last check
+  offline       it is not connected
+  notReady      it lacks an approval, the offer or something else
+
+Below the hosts stands why each that does not serve does not.
 
 With -o json the command prints the Service as the API gives it.`,
 	Example: []string{
@@ -190,8 +208,7 @@ func serviceSheet(s clientv0.Service, now time.Time) string {
 
 	if len(s.Hosts) == 0 {
 		b.WriteString("\nNo node offers it. On a node with a tag, run:\n  " +
-			"tailscale serve --service=" + table.Visible(s.Name, "") +
-			" --http=80 <port>\n")
+			serveCommand(s) + "\n")
 
 		return b.String()
 	}
@@ -224,13 +241,42 @@ func serviceSheet(s clientv0.Service, now time.Time) string {
 			)
 		}
 
+		if text := waits(s, h); text != "" {
+			missing = append(missing, text)
+		}
+
 		if len(missing) > 0 && !h.Serving {
 			b.WriteString("\n" + serviceHost(h) + ":\n  " +
 				strings.Join(missing, "\n  ") + "\n")
 		}
 	}
 
+	if s.ServedBy.IsNull() && s.NameHolder.IsNull() {
+		b.WriteString("\nNo node serves it now.\n")
+	}
+
 	return b.String()
+}
+
+// serveCommand is what a node runs to offer s. tailscale serve uses HTTPS
+// unless it is told otherwise, so the ports of s say what to tell it.
+func serveCommand(s clientv0.Service) string {
+	has := func(port string) bool { return slices.Contains(s.Ports, "tcp:"+port) }
+	flag := ""
+
+	switch {
+	case has("443"), len(s.Ports) == 0:
+	case has("80"):
+		flag = " --http=80"
+	default:
+		// The first of a range will do as an example.
+		port, _, _ := strings.Cut(strings.TrimPrefix(s.Ports[0], "tcp:"), "-")
+		if _, err := strconv.ParseUint(port, 10, 16); err == nil {
+			flag = " --tcp=" + port
+		}
+	}
+
+	return "tailscale serve --service=" + table.Visible(s.Name, "") + flag + " <port>"
 }
 
 // bareName is the name of a Service as a line of the CLI takes it.
@@ -281,13 +327,45 @@ func lacks(s clientv0.Service, h clientv0.ServiceHost) []string {
 	case clientv0.ServiceHostOfferNone:
 		out = append(
 			out,
-			"It does not offer the Service. On it: tailscale serve --service="+name+" --http=80 <port>",
+			"It does not offer the Service. On it: "+serveCommand(s),
 		)
 	case clientv0.ServiceHostOfferUnknown:
 		out = append(out, "It has not said yet whether it offers the Service.")
 	}
 
+	if h.State == clientv0.ServiceHostStateOffline {
+		out = append(out, "It is offline.")
+	}
+
+	if h.State == clientv0.ServiceHostStateNotAnswering {
+		out = append(out, "It is connected, but did not answer the last check.")
+	}
+
 	return out
+}
+
+// waits says what h does while another node serves s; "" for a node that
+// could not serve it.
+func waits(s clientv0.Service, h clientv0.ServiceHost) string {
+	if h.State == clientv0.ServiceHostStateStandby {
+		return "It stands by, and takes over when the node that serves it goes away."
+	}
+
+	if h.State != clientv0.ServiceHostStateDraining {
+		return ""
+	}
+
+	if h.Visitors == 0 {
+		return "No node goes to it any more."
+	}
+
+	visitors := "1 node still goes"
+	if h.Visitors > 1 {
+		visitors = strconv.FormatInt(h.Visitors, 10) + " nodes still go"
+	}
+
+	return visitors + " to it. To move them at once, on it: tailscale serve clear " +
+		table.Visible(s.Name, "")
 }
 
 // nameHolder says what has the name of s instead of it; "" for nothing.

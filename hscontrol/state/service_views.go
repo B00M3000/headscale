@@ -9,6 +9,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types/change"
 	"go4.org/netipx"
 	"tailscale.com/net/tsaddr"
+	"tailscale.com/util/set"
 )
 
 // What each node is told of Services: those it serves, and those the policy
@@ -23,25 +24,23 @@ func (s *State) ServicesFor(node types.NodeView) []ServedService {
 		return nil
 	}
 
-	return s.visibleServices(node, s.withoutDisabledIPv4(served))
+	return s.visibleServices(node, served, s.hostsWithoutIPv4(served))
 }
 
-// withoutDisabledIPv4 returns served without the IPv4 address of Services
-// whose host has the node attribute disable-ipv4.
-func (s *State) withoutDisabledIPv4(served []ServedService) []ServedService {
-	out := make([]ServedService, 0, len(served))
+// hostsWithoutIPv4 returns the hosts of served that have the node attribute
+// disable-ipv4. Nobody gets the IPv4 address of a Service that leads to one.
+func (s *State) hostsWithoutIPv4(served []ServedService) set.Set[types.NodeID] {
+	disabled := make(set.Set[types.NodeID])
 
 	for _, svc := range served {
-		if s.ipv4Disabled(svc.Host) {
-			svc.Addrs = onlyIPv6(svc.Addrs)
-		}
-
-		if len(svc.Addrs) > 0 {
-			out = append(out, svc)
+		for _, id := range svc.holders {
+			if s.ipv4Disabled(id) {
+				disabled.Add(id)
+			}
 		}
 	}
 
-	return out
+	return disabled
 }
 
 func (s *State) ipv4Disabled(id types.NodeID) bool {
@@ -54,7 +53,9 @@ func onlyIPv6(addrs []netip.Addr) []netip.Addr {
 	return slices.DeleteFunc(slices.Clone(addrs), netip.Addr.Is4)
 }
 
-// visibleServices returns those of served that node serves or may reach. A
+// visibleServices returns those of served that node serves or may reach, each
+// as the node has it: it leads to one host, and to no IPv4 address of one in
+// noIPv4. A
 // rule gives access to a Service when it has the node, or a subnet it routes,
 // as a source and an address of the Service as a destination, as for a peer:
 // whatever the port, and also for a capability alone. A route in the range of
@@ -62,10 +63,24 @@ func onlyIPv6(addrs []netip.Addr) []netip.Addr {
 // though it covers them.
 func (s *State) visibleServices(
 	node types.NodeView,
-	served []ServedService,
+	all []ServedService,
+	noIPv4 set.Set[types.NodeID],
 ) []ServedService {
-	if len(served) == 0 || !node.Approved() {
+	if len(all) == 0 || !node.Approved() {
 		return nil
+	}
+
+	served := make([]ServedService, 0, len(all))
+
+	for _, svc := range all {
+		svc = svc.seenBy(node.ID())
+		if noIPv4.Contains(svc.Host) {
+			svc.Addrs = onlyIPv6(svc.Addrs)
+		}
+
+		if len(svc.Addrs) > 0 {
+			served = append(served, svc)
+		}
 	}
 
 	visible := make([]bool, len(served))
@@ -107,7 +122,7 @@ func (s *State) visibleServices(
 		return nil
 	}
 
-	noIPv4 := s.ipv4Disabled(node.ID())
+	onlyV6 := s.ipv4Disabled(node.ID())
 	out := make([]ServedService, 0, len(served)-hidden)
 
 	for i, svc := range served {
@@ -115,7 +130,7 @@ func (s *State) visibleServices(
 			continue
 		}
 
-		if noIPv4 {
+		if onlyV6 {
 			svc.Addrs = onlyIPv6(svc.Addrs)
 		}
 
@@ -232,13 +247,13 @@ func (s *State) drainServiceViews() []change.Change {
 
 	var changes []change.Change
 
-	served := s.withoutDisabledIPv4(snap.services)
+	noIPv4 := s.hostsWithoutIPv4(snap.services)
 	last := make(map[types.NodeID][]ServedService)
 
 	for _, node := range snap.allNodes {
 		id := node.ID()
 
-		now := s.visibleServices(node, served)
+		now := s.visibleServices(node, snap.services, noIPv4)
 		if len(now) > 0 {
 			last[id] = now
 		}
@@ -294,15 +309,18 @@ func serviceViewChange(
 
 		switch {
 		case !ok:
-			moved(p.Host)
+			moved(p.holders...)
 		case p.Host != now[i].Host || !slices.Equal(p.Addrs, now[i].Addrs):
-			moved(p.Host, now[i].Host)
+			moved(slices.Concat(p.holders, now[i].holders)...)
+		case !slices.Equal(p.holders, now[i].holders):
+			// It goes where it did. Another host came or went as a peer.
+			moved(notInBoth(p.holders, now[i].holders)...)
 		}
 	}
 
 	for _, n := range now {
 		if _, ok := slices.BinarySearchFunc(prev, n.Name, serviceAt); !ok {
-			moved(n.Host)
+			moved(n.holders...)
 		}
 	}
 
@@ -318,4 +336,11 @@ func serviceViewChange(
 	all.Reason, all.TargetNode = self.Reason, id
 
 	return []change.Change{self, all}
+}
+
+// notInBoth returns what only one of a and b has.
+func notInBoth(a, b []types.NodeID) []types.NodeID {
+	return slices.DeleteFunc(slices.Concat(a, b), func(id types.NodeID) bool {
+		return slices.Contains(a, id) && slices.Contains(b, id)
+	})
 }

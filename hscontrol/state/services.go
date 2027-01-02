@@ -82,7 +82,8 @@ func (s *State) StartServiceLists(
 ) func() {
 	s.sendServices.Store(&send)
 
-	return s.services.start(
+	stopFailover := s.startServiceFailover()
+	stopLists := s.services.start(
 		connected,
 		func(ctx context.Context, id types.NodeID) (ServiceList, error) {
 			raw, req, err := s.sendC2N(ctx, id, http.MethodGet, "/vip-services", send)
@@ -93,6 +94,13 @@ func (s *State) StartServiceLists(
 			return parseServiceList(raw, req)
 		},
 	)
+
+	return func() {
+		// First: the nodes that now leave one by one say nothing of who
+		// serves after the restart.
+		stopFailover()
+		stopLists()
+	}
 }
 
 // serviceLists asks nodes which Services they offer and keeps the answers, in
@@ -123,6 +131,9 @@ type serviceLists struct {
 	// ctx is nil until start, and done after stop.
 	ctx   context.Context //nolint:containedctx // the lifetime of the goroutines
 	lists map[types.NodeID]ServiceList
+	// heard holds the nodes that reported since the start to offer nothing,
+	// which leaves no list.
+	heard set.Set[types.NodeID]
 	// asking holds the nodes that have a goroutine. Its channel tells the
 	// goroutine that the node reported again.
 	asking map[types.NodeID]chan struct{}
@@ -141,6 +152,7 @@ func newServiceLists(
 		settled:  func(types.NodeID) {},
 		slots:    make(chan struct{}, maxServiceAsks),
 		lists:    make(map[types.NodeID]ServiceList),
+		heard:    make(set.Set[types.NodeID]),
 		asking:   make(map[types.NodeID]chan struct{}),
 	}
 }
@@ -239,6 +251,7 @@ func (l *serviceLists) forget(ids ...types.NodeID) {
 
 	for _, id := range ids {
 		delete(l.lists, id)
+		l.heard.Delete(id)
 	}
 }
 
@@ -258,6 +271,7 @@ func (l *serviceLists) request(id types.NodeID) {
 	hash, ok := l.reported(id)
 	if !ok || hash == "" {
 		delete(l.lists, id)
+		l.heard.Add(id)
 
 		// Not here: settled waits for other writes, and the caller may be
 		// about to send the node its first map.

@@ -225,6 +225,9 @@ type serviceStore struct {
 	lists *serviceLists
 	hosts map[uint64]hostHistory
 
+	// failover is what the choice of a host needs beside that.
+	failover
+
 	// heldLabels are the labels of Services that a node has instead, as
 	// [serviceStore.place] last found them.
 	heldLabels atomic.Pointer[map[string]bool]

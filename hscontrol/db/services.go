@@ -268,6 +268,21 @@ func servicesMigrations() []*gormigrate.Migration {
 				return nil
 			},
 		},
+		{
+			// Who served each Service last, for the next start.
+			ID: "202701021500-service-last-host",
+			Migrate: func(tx *gorm.DB) error {
+				ref := "bigint"
+				if tx.Name() == sqlite.DriverName {
+					ref = "integer"
+				}
+
+				return tx.Exec(
+					"ALTER TABLE services ADD COLUMN last_host_id " + ref +
+						" NOT NULL DEFAULT 0",
+				).Error
+			},
+		},
 	}
 }
 
@@ -372,6 +387,24 @@ func (d *ServicesDB) Update(services ...*types.Service) error {
 
 			if res.RowsAffected == 0 {
 				return fmt.Errorf("%s: %w", svc.Name, gorm.ErrRecordNotFound)
+			}
+		}
+
+		return nil
+	})
+}
+
+// SaveHosts stores which node served each Service last, by the ID of the
+// Service. One that is gone is no error.
+func (d *ServicesDB) SaveHosts(hosts map[uint64]types.NodeID) error {
+	return d.tx(func(tx *gorm.DB) error {
+		for id, host := range hosts {
+			// UpdateColumn: an admin did not change the Service.
+			err := tx.Model(&types.Service{ID: id}).
+				UpdateColumn("last_host_id", host).
+				Error
+			if err != nil {
+				return err
 			}
 		}
 

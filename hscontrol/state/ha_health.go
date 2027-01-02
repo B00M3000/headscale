@@ -16,8 +16,9 @@ import (
 	"tailscale.com/util/set"
 )
 
-// HAHealthProber periodically pings HA subnet router nodes and
-// triggers failover when a primary stops responding.
+// HAHealthProber periodically pings HA subnet router nodes, and nodes that
+// share a Tailscale Service, and triggers failover when one that is primary
+// or serves stops responding.
 type HAHealthProber struct {
 	state       *State
 	cfg         types.HARouteConfig
@@ -70,20 +71,23 @@ func (p *HAHealthProber) ProbeOnce(
 	dispatch func(...change.Change),
 ) {
 	haNodes := p.state.nodeStore.HANodes()
+	serviceHosts := p.state.serviceStore.sharedHosts()
 
 	// Build the deduplicated node-ID set and slice in one pass.
 	var nodeIDs []types.NodeID
 
 	seen := make(set.Set[types.NodeID])
 
-	for _, nodes := range haNodes {
-		for _, id := range nodes {
-			if seen.Contains(id) {
-				continue
-			}
+	for _, groups := range []map[netip.Prefix][]types.NodeID{haNodes, serviceHosts} {
+		for _, nodes := range groups {
+			for _, id := range nodes {
+				if seen.Contains(id) {
+					continue
+				}
 
-			seen.Add(id)
-			nodeIDs = append(nodeIDs, id)
+				seen.Add(id)
+				nodeIDs = append(nodeIDs, id)
+			}
 		}
 	}
 
@@ -97,7 +101,9 @@ func (p *HAHealthProber) ProbeOnce(
 		return true
 	})
 
-	if len(haNodes) == 0 {
+	if len(nodeIDs) == 0 {
+		p.state.hostsProbed(nil, nil)
+
 		return
 	}
 
@@ -204,17 +210,7 @@ func (p *HAHealthProber) ProbeOnce(
 
 	wg.Wait()
 
-	// Withhold incomplete HA groups; independent groups can apply their results.
-	undecided := undecidedHANodes(haNodes, deferred)
-
-	healthByNode := make(map[types.NodeID]HealthVerdict, results.Size())
-	results.Range(func(id types.NodeID, v HealthVerdict) bool {
-		if !undecided.Contains(id) {
-			healthByNode[id] = v
-		}
-
-		return true
-	})
+	healthByNode := decidedHealth(haNodes, results, deferred)
 
 	if p.state.BatchSetNodeHealth(healthByNode) {
 		dispatch(change.PolicyChange())
@@ -223,6 +219,29 @@ func (p *HAHealthProber) ProbeOnce(
 			Int("haNodes", len(healthByNode)).
 			Msg("HA probe: health changed, triggering failover/recovery")
 	}
+
+	p.state.hostsProbed(serviceHosts, decidedHealth(serviceHosts, results, deferred))
+}
+
+// decidedHealth returns the results for the nodes of groups. It withholds
+// incomplete groups; independent groups can apply their results.
+func decidedHealth(
+	groups map[netip.Prefix][]types.NodeID,
+	results *xsync.Map[types.NodeID, HealthVerdict],
+	deferred *xsync.Map[types.NodeID, struct{}],
+) map[types.NodeID]HealthVerdict {
+	undecided := undecidedHANodes(groups, deferred)
+	decided := make(map[types.NodeID]HealthVerdict, results.Size())
+
+	for _, ids := range groups {
+		for _, id := range ids {
+			if v, ok := results.Load(id); ok && !undecided.Contains(id) {
+				decided[id] = v
+			}
+		}
+	}
+
+	return decided
 }
 
 // undecidedHANodes follows shared prefixes because one node's health affects

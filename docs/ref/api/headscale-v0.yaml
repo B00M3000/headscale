@@ -1390,6 +1390,9 @@ components:
           items:
             type: string
           type: array
+        servedBy:
+          $ref: "#/components/schemas/ServiceServer"
+          description: The node that new visitors of the Service go to, or null when no node serves it now.
       required:
         - name
         - defined
@@ -1399,6 +1402,7 @@ components:
         - ports
         - dnsName
         - nameHolder
+        - servedBy
         - hosts
         - created
       type: object
@@ -1411,7 +1415,7 @@ components:
           description: "Who let the node host the Service: nobody, autoApprovers.services of the policy, or an admin."
           x-go-type: ServiceHostApproval
         connectedToControl:
-          description: As on the node. A node that is not connected keeps the Service it serves.
+          description: As on the node.
           type: boolean
         id:
           description: The ID of the node.
@@ -1440,8 +1444,18 @@ components:
             type: string
           type: array
         serving:
-          description: The node has the addresses of the Service now. One node at a time serves a Service.
+          description: state is serving. One node at a time serves a Service.
           type: boolean
+        state:
+          anyOf:
+            - $ref: "#/components/schemas/ServiceHostState"
+            - type: string
+          description: "What the node is to the Service now. serving: new visitors go to it, and it answers. standby: it can take over. draining: another node serves, and this one keeps its visitors. notAnswering: it is connected and did not answer the last check, which is for nodes that share a Service. offline: it is not connected. notReady: see approval, offer and obstacles. When no node serves, the last one that did keeps the addresses, and connections to them time out. A client must accept a value it does not know."
+          x-go-type: ServiceHostState
+        visitors:
+          description: "While state is draining, how many nodes still go to this one, also with new connections: those that had the Service when the drain began. One leaves when it disconnects from Headscale for more than 15 seconds. 0 in any other state."
+          format: int64
+          type: integer
         withdrawn:
           description: An admin withdrew it. The policy does not approve it again until it stops offering the Service and offers it anew.
           type: boolean
@@ -1455,6 +1469,8 @@ components:
         - ports
         - obstacles
         - serving
+        - state
+        - visitors
       type: object
     ServiceHostApproval:
       description: "Who let the node host the Service: nobody, autoApprovers.services of the policy, or an admin."
@@ -1470,6 +1486,16 @@ components:
         - draining
         - none
         - unknown
+      type: string
+    ServiceHostState:
+      description: "What the node is to the Service now. serving: new visitors go to it, and it answers. standby: it can take over. draining: another node serves, and this one keeps its visitors. notAnswering: it is connected and did not answer the last check, which is for nodes that share a Service. offline: it is not connected. notReady: see approval, offer and obstacles. When no node serves, the last one that did keeps the addresses, and connections to them time out. A client must accept a value it does not know."
+      enum:
+        - serving
+        - standby
+        - draining
+        - notAnswering
+        - offline
+        - notReady
       type: string
     ServiceList:
       properties:
@@ -1509,6 +1535,20 @@ components:
         - node
         - dnsRecord
       type: string
+    ServiceServer:
+      properties:
+        id:
+          description: The ID of the node.
+          type: string
+        name:
+          description: The name of the node.
+          type: string
+      required:
+        - id
+        - name
+      type:
+        - object
+        - "null"
     SetNodeApprovalBody:
       additionalProperties: false
       properties:
