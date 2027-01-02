@@ -163,7 +163,9 @@ func TestServicesCommandStates(t *testing.T) {
 
 	waiting := n.join("waiting", "alice", nil, "tag:other")
 	n.offer(waiting, "grafana")
+	// The host too, as the answer to an approval says who serves.
 	shows(
+		"host     approved:auto  active  yes      yes     tcp:443",
 		"waiting  not-approved   active  no       yes     tcp:443",
 		"It waits for approval: headscale services approve grafana "+waiting.id.String(),
 	)
@@ -182,6 +184,7 @@ func TestServicesCommandStates(t *testing.T) {
 
 	untagged := n.join("untagged", "alice", nil)
 	n.offer(untagged, "grafana", "loki")
+	requireServices(t, n.srv, untagged.id, "grafana", "loki")
 	assert.Contains(
 		t,
 		run("services approve grafana untagged"),
