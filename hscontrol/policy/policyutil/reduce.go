@@ -25,7 +25,8 @@ func ReduceFilterRules(
 	rules []tailcfg.FilterRule,
 ) []tailcfg.FilterRule {
 	ret := []tailcfg.FilterRule{}
-	nodeIPs := node.IPs()
+	// S0: hosted VIPs are destinations like the node's own addresses.
+	nodeIPs := slices.Concat(node.IPs(), node.S0HostedVIPs())
 	subnetRoutes := node.SubnetRoutes()
 	exitRoutes := node.ExitRoutes()
 

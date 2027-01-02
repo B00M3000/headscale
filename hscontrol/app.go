@@ -176,6 +176,13 @@ func NewHeadscale(ctx context.Context, cfg *types.Config) (_ *Headscale, err err
 
 	cfg.StartDNS(provider)
 
+	types.S0Enable(cfg.Services.Enabled)
+
+	err = s0OpenServicesDB(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	s, err := state.NewState(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("init state: %w", err)

@@ -1036,6 +1036,24 @@ in
       };
     };
   };
+  services = {
+    enabled = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Turns on the one hard-coded Service.
+      '';
+      example = true;
+    };
+    sqlite_path = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        The second database file, beside the main one.
+      '';
+      example = "/var/lib/headscale/services.sqlite";
+    };
+  };
   tuning = {
     batch_change_delay = lib.mkOption {
       type = t.duration;

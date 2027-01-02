@@ -521,7 +521,7 @@ func (node *Node) canAccess(
 			continue
 		}
 
-		if m.DestsContainsIP(allowedIPs...) {
+		if m.DestsContainsIP(allowedIPs...) || m.DestsContainsIP(node2.s0HostedVIPs()...) {
 			return true
 		}
 

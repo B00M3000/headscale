@@ -73,6 +73,7 @@ type serverConfig struct {
 	revokedRetention *time.Duration
 	policyFile       string
 	connectedSeen    func() time.Time
+	s0Service        bool
 }
 
 func defaultServerConfig() *serverConfig {
@@ -90,6 +91,12 @@ func defaultServerConfig() *serverConfig {
 // node, so the minute a test expects is the one the server prints.
 func WithConnectedSeen(now func() time.Time) ServerOption {
 	return func(c *serverConfig) { c.connectedSeen = now }
+}
+
+// WithS0Service turns on the hard-coded Service of the S0 prototype, for the
+// whole process: such tests cannot run in parallel.
+func WithS0Service() ServerOption {
+	return func(c *serverConfig) { c.s0Service = true }
 }
 
 // WithPolicyFile reads the policy from path, and watches it as a server does.
@@ -219,6 +226,7 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 	cfg.API.RateLimit.Requests = 0
 	cfg.Taildrop.Enabled = sc.taildropEnabled
 	cfg.LogTail.Enabled = sc.logTailEnabled
+	cfg.Services.Enabled = sc.s0Service
 	cfg.Tuning.BatchChangeDelay = sc.batchDelay
 	cfg.Tuning.BatcherWorkers = sc.batcherWorkers
 	cfg.Tuning.NodeMapSessionBufferedChanSize = sc.bufferedChanSize

@@ -592,6 +592,15 @@ api:
     # window and a weighted share of the previous one.
     window: 10s
 
+# The S0 prototype of Tailscale Services. Never merge.
+services:
+
+  # Turns on the one hard-coded Service.
+  enabled: false
+
+  # The second database file, beside the main one.
+  sqlite_path: ""
+
 # Holds performance settings that rarely need changing.
 tuning:
 

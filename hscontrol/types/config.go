@@ -124,6 +124,15 @@ type RouteConfig struct {
 	HA HARouteConfig `koanf:"ha"`
 }
 
+// ServicesConfig is the S0 prototype of Tailscale Services.
+type ServicesConfig struct {
+	// Enabled turns on the one hard-coded Service.
+	Enabled bool `koanf:"enabled"`
+
+	// SqlitePath is the second database file, beside the main one.
+	SqlitePath string `example:"\"/var/lib/headscale/services.sqlite\"" koanf:"sqlite_path"`
+}
+
 // CredentialsConfig contains configuration for the end of auth keys, API keys
 // and OAuth clients.
 type CredentialsConfig struct {
@@ -294,6 +303,9 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	// API covers the HTTP APIs the server answers. See
 	// [API](https://headscale.net/stable/ref/api/).
 	API APIConfig `koanf:"api"`
+
+	// Services is the S0 prototype of Tailscale Services. Never merge.
+	Services ServicesConfig `koanf:"services"`
 
 	// Tuning holds performance settings that rarely need changing.
 	Tuning Tuning `koanf:"tuning"`

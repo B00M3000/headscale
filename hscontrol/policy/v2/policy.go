@@ -1119,7 +1119,8 @@ func (pm *PolicyManager) BuildPeerMap(
 					capSrc[i] = capSrc[i] || m.CapDestsIsTheInternet()
 				}
 
-				if matcherReachesDestination(m, ips, ri.subnet, ri.isExit) {
+				if matcherReachesDestination(m, ips, ri.subnet, ri.isExit) ||
+					m.DestsContainsIP(n.S0HostedVIPs()...) {
 					if dstOf[i] == nil {
 						dstOf[i] = make([]uint64, words)
 					}

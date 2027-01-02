@@ -979,6 +979,8 @@ func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Reque
 	}
 
 	name, err := validateSetDNS(setDNS, nv, ns.headscale.cfg)
+	types.S0RecordSetDNS(nv, setDNS, err)
+
 	if err != nil {
 		httpError(writer, err)
 
@@ -1063,6 +1065,12 @@ func validateSetDNS(
 	// The client sends the name built from CertDomains, so it matches
 	// exactly; folding case would let lookalike Unicode letters match.
 	name := types.ACMEChallengePrefix + domain
+
+	s0Domain, s0OK := nv.S0CertDomain(cfg)
+	if s0OK && req.Name == types.ACMEChallengePrefix+s0Domain {
+		name = req.Name
+	}
+
 	if req.Name != name {
 		return "", NewHTTPError(
 			http.StatusForbidden,

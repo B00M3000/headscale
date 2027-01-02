@@ -115,6 +115,8 @@ func (b *MapResponseBuilder) WithSelfNode() *MapResponseBuilder {
 		func(p netip.Prefix) bool { return !b.mapper.cfg.ServesRoute(p) },
 	)
 
+	b.s0SelfNode(nv, tailnode)
+
 	// As on Tailscale SaaS, only a node's own entry is authorised, and an
 	// expired node's stays so and unmarked; the client reads its expiry from
 	// the past KeyExpiry.
@@ -209,6 +211,7 @@ func (b *MapResponseBuilder) WithDNSConfig() *MapResponseBuilder {
 		node,
 		b.mapper.state.NodeCapMap(node.ID()),
 	)
+	b.s0DNS(node, b.resp.DNSConfig)
 
 	return b
 }
@@ -381,6 +384,7 @@ func (b *MapResponseBuilder) buildTailPeers(
 		// peers. [policyv2.PeerCapMap] encodes those conditions.
 		tn.CapMap = policyv2.PeerCapMap(peer, peerCapMaps[peer.ID()])
 		tn.Hostinfo = types.PeerHostinfo(tn.Hostinfo)
+		s0PeerNode(node, peer, matchers, tn)
 
 		// A disable-ipv4 holder sees its peers over IPv6 only, as on SaaS, so
 		// their 100.x addresses stay off its interface. Routes stay.

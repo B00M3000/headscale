@@ -3466,6 +3466,72 @@ At least 1s. The server estimates the sliding count from the current window and 
     services.headscale.settings.api.rate_limit.window = "1m";
     ```
 
+## `services` { #services data-toc-label="services" }
+
+The S0 prototype of Tailscale Services. Never merge.
+
+??? example "All `services` keys and defaults"
+
+    ```yaml
+    services:
+      enabled: false
+      sqlite_path: ""
+    ```
+
+### `services.enabled` { #services.enabled data-toc-label="enabled" }
+
+- **Type:** [boolean](#type-boolean)
+- **Default:** `false`
+- **Env:** `HEADSCALE_SERVICES_ENABLED`
+
+Turns on the one hard-coded Service.
+
+=== "YAML"
+
+    ```yaml
+    services:
+      enabled: true
+    ```
+
+=== "Environment"
+
+    ```shell
+    export HEADSCALE_SERVICES_ENABLED=true
+    ```
+
+=== "NixOS"
+
+    ```nix
+    services.headscale.settings.services.enabled = true;
+    ```
+
+### `services.sqlite_path` { #services.sqlite_path data-toc-label="sqlite_path" }
+
+- **Type:** [string](#type-string)
+- **Default:** `""`
+- **Env:** `HEADSCALE_SERVICES_SQLITE_PATH`
+
+The second database file, beside the main one.
+
+=== "YAML"
+
+    ```yaml
+    services:
+      sqlite_path: /var/lib/headscale/services.sqlite
+    ```
+
+=== "Environment"
+
+    ```shell
+    export HEADSCALE_SERVICES_SQLITE_PATH=/var/lib/headscale/services.sqlite
+    ```
+
+=== "NixOS"
+
+    ```nix
+    services.headscale.settings.services.sqlite_path = "/var/lib/headscale/services.sqlite";
+    ```
+
 ## `tuning` { #tuning data-toc-label="tuning" }
 
 Holds performance settings that rarely need changing.
